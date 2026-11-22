@@ -136,6 +136,9 @@ pub(crate) async fn process_uplink_packet_at(
         } else if pt == SRTLA_TYPE_ACK {
             let ack_list = SrtlaAck::parse(data);
             if !ack_list.is_empty() {
+                if conn.connected {
+                    conn.note_uplink_delivery();
+                }
                 debug!(
                     "🎯 SRTLA ACK received from {}: {} sequences",
                     conn.label,
