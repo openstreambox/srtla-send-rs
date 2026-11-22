@@ -141,6 +141,15 @@ pub(crate) fn apply_link_feedback(
         // RTT sample or window growth from it (`handle_srtla_ack_foreign`).
         let found_on_arrival =
             connections[idx].handle_srtla_ack_specific(*srtla_ack as i32, classic, current_time_ms);
+        // Probation ends on an ACK for something this socket sent. A faster
+        // sibling can prune this link's packet with a cumulative SRT ACK before
+        // its own SRTLA ACK arrives; the sequence tracker still names the
+        // owner. An ACK that matches neither admits nothing.
+        if found_on_arrival
+            || seq_tracker.get(*srtla_ack, current_time_ms) == Some(connections[idx].conn_id)
+        {
+            connections[idx].note_uplink_delivery(current_time_ms);
+        }
         if !found_on_arrival {
             for (i, c) in connections.iter_mut().enumerate() {
                 if i == idx {
