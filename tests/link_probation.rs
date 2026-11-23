@@ -136,6 +136,11 @@ fn probation_requires_batched_delivery_after_reload_and_falls_back_to_the_last_l
     exercise_probation_after_reload(450, 1000);
 }
 
+#[test]
+fn probation_retains_the_first_ack_batch_across_a_three_second_delay() {
+    exercise_probation_after_reload(3000, 6000);
+}
+
 fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
     use std::collections::HashMap;
 
@@ -234,7 +239,7 @@ fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
                                 batch.clone(),
                             ));
                         }
-                    } else if ip != REMAINDER {
+                    } else if ip == INITIAL || (ip == REPLACEMENT_IP && stage > 1) {
                         if ip == INITIAL {
                             // Let the cumulative ACK prune the send log before the
                             // per-link ACK arrives. Socket ownership must still prove A.
