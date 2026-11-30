@@ -80,8 +80,9 @@ impl ReloadDialer {
     /// [`super::connections::pinned_remotes`] say now.
     ///
     /// A bond that came alive meanwhile wins over the answer, so new links
-    /// never split from it, and so does a re-home since the lookup began: the
-    /// pool was just pinned to a newer answer than this one. Otherwise new
+    /// never split from it, and so do the pinned addresses after a re-home
+    /// since the lookup began: the pool was just pinned to a newer answer than
+    /// this one (its addresses in another family still follow them). Otherwise new
     /// links stay on the pinned addresses the answer still lists, the rule
     /// re-home uses to tell a moved receiver from a reordered answer, so a dead
     /// bond on an address the name no longer lists follows the answer. Answer
@@ -100,9 +101,17 @@ impl ReloadDialer {
         let rehomed = epoch != self.lookup_epoch && !pinned.is_empty();
         let dial = match (bond, answer) {
             (Some(remotes), _) => ReceiverAddr::Known(remotes),
-            (None, _) if rehomed => ReceiverAddr::Known(pinned),
+            (None, Ok(answer)) if rehomed => {
+                ReceiverAddr::Known(with_other_families(pinned, &answer))
+            }
+            (None, Err(_)) if rehomed => ReceiverAddr::Known(pinned),
             (None, Ok(answer)) if !answer.is_empty() => {
-                ReceiverAddr::Known(keep_pinned(&pinned, &answer))
+                let listed = pinned
+                    .iter()
+                    .filter(|remote| answer.contains(remote))
+                    .copied()
+                    .collect();
+                ReceiverAddr::Known(with_other_families(listed, &answer))
             }
             (None, Ok(_)) => fallback(
                 format!("no DNS result for {}", changes.receiver_host),
@@ -114,14 +123,10 @@ impl ReloadDialer {
     }
 }
 
-/// The pinned addresses `answer` still lists, then the answer's addresses in
-/// any family none of those covers. With no pinned address listed, the answer.
-fn keep_pinned(pinned: &[SocketAddr], answer: &[SocketAddr]) -> ReceiverAddrs {
-    let kept: ReceiverAddrs = pinned
-        .iter()
-        .filter(|remote| answer.contains(remote))
-        .copied()
-        .collect();
+/// `kept`, then the answer's addresses in any family none of `kept` covers,
+/// so a fresh socket in that family still has one. With nothing kept, the
+/// whole answer.
+fn with_other_families(kept: ReceiverAddrs, answer: &[SocketAddr]) -> ReceiverAddrs {
     let covered = |remote: &SocketAddr| kept.iter().any(|k| k.is_ipv4() == remote.is_ipv4());
     let others: ReceiverAddrs = answer.iter().filter(|r| !covered(r)).copied().collect();
     kept.iter().chain(&others).copied().collect()
@@ -338,6 +343,28 @@ mod tests {
             .answer(Ok(addrs(&[addr(7)])), 5, |_| (None, addrs(&[addr(2)])))
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(2)])));
+    }
+
+    /// A re-home during the lookup keeps its pin, but a replacement uplink in
+    /// the other family still gets the answer's address in that family.
+    #[test]
+    fn a_rehome_keeps_its_pin_without_hiding_the_other_family() {
+        let v6 = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9)),
+            5000,
+        );
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), None, 0);
+        let (_, dial) = dialer
+            .answer(Ok(addrs(&[addr(7)])), 1, |_| (None, addrs(&[v6])))
+            .expect("waiting reload");
+        assert_eq!(dial, ReceiverAddr::Known(addrs(&[v6, addr(7)])));
+
+        let _ = dialer.queue(changes(&[1]), None, 1);
+        let (_, dial) = dialer
+            .answer(Err("dns lookup".into()), 2, |_| (None, addrs(&[v6])))
+            .expect("waiting reload");
+        assert_eq!(dial, ReceiverAddr::Known(addrs(&[v6])));
     }
 
     /// Keeping the listed pinned address must not leave a fresh socket in the
