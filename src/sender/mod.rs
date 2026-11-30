@@ -723,7 +723,7 @@ async fn reload_queued(
     tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
     pool: &mut ReloadPool<'_>,
     changes: PendingConnectionChanges,
-    epoch: (u64, Option<SocketAddr>),
+    epoch: rehome::RehomeEpoch,
 ) {
     if changes.new_links.is_none() {
         return;
@@ -742,7 +742,7 @@ async fn reload_answered(
     pool: &mut ReloadPool<'_>,
     pending: &mut Option<PendingConnectionChanges>,
     batch: ResolvedLinks,
-    epoch: (u64, Option<SocketAddr>),
+    epoch: rehome::RehomeEpoch,
 ) {
     if let Some(newer) = pending.take() {
         reload_queued(dialer, lookup, tx, pool, newer, epoch).await;
@@ -998,11 +998,7 @@ mod reload_loop_tests {
             self.lookup.asked.lock().unwrap().clone()
         }
 
-        async fn queued(
-            &mut self,
-            changes: PendingConnectionChanges,
-            epoch: (u64, Option<SocketAddr>),
-        ) {
+        async fn queued(&mut self, changes: PendingConnectionChanges, epoch: rehome::RehomeEpoch) {
             let mut pool = ReloadPool {
                 connections: &mut self.connections,
                 conn_io: &mut self.conn_io,
@@ -1024,11 +1020,7 @@ mod reload_loop_tests {
             .await;
         }
 
-        async fn answered(
-            &mut self,
-            answers: &[(u8, SocketAddr)],
-            epoch: (u64, Option<SocketAddr>),
-        ) {
+        async fn answered(&mut self, answers: &[(u8, SocketAddr)], epoch: rehome::RehomeEpoch) {
             let batch = answers
                 .iter()
                 .map(|(l, a)| (lookup_key(&uplink(*l)), Ok(*a)))

@@ -14,17 +14,19 @@
 //! the waiting one's place: the batch's failures are not held against it (it
 //! asks again, as a second inline reload would have), and its links the batch
 //! did not cover are looked up next; so does a reload queued after one that
-//! applied at once while the batch ran. An answer from a batch that began
-//! before a re-home is replaced by the address the bond moved to: the inline
-//! path would have installed that link first, and the re-home would then
-//! have moved it there with the rest of the pool.
+//! applied at once while the batch ran. When the bond re-homes while a batch
+//! runs, every answer held for the waiting reload in the new address's family
+//! is replaced by that address: the inline path would have installed those
+//! links first, and the re-home would then have moved them there with the
+//! rest of the pool.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use smallvec::SmallVec;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::connections::{LookupKey, PendingConnectionChanges, ReceiverAddr, ResolvedLinks};
+use super::rehome::RehomeEpoch;
 
 /// What the event loop does with a reload, or with a lookup batch's answer.
 #[derive(Debug)]
@@ -68,7 +70,7 @@ impl ReloadDialer {
         &mut self,
         changes: PendingConnectionChanges,
         fresh: &[LookupKey],
-        epoch: (u64, Option<SocketAddr>),
+        epoch: RehomeEpoch,
     ) -> ReloadStep {
         if fresh.is_empty() || changes.receiver_host.parse::<IpAddr>().is_ok() {
             // Anything still waiting on a lookup is older than this reload,
@@ -95,24 +97,31 @@ impl ReloadDialer {
     pub fn answer(
         &mut self,
         batch: ResolvedLinks,
-        epoch: (u64, Option<SocketAddr>),
+        epoch: RehomeEpoch,
         fresh: impl FnOnce(&PendingConnectionChanges) -> SmallVec<LookupKey, 4>,
     ) -> ReloadStep {
         self.in_flight = false;
         let superseded = std::mem::take(&mut self.superseded);
+        self.resolved.extend(
+            batch
+                .into_iter()
+                .filter(|(_, answer)| !(superseded && answer.is_err())),
+        );
         let (rehomes, rehomed_to) = epoch;
-        let moved = (rehomes != self.batch_epoch)
-            .then_some(rehomed_to)
-            .flatten();
-        let batch = batch.into_iter().filter_map(|(key, answer)| match answer {
-            // The bond re-homed while this batch ran, maybe off this very
-            // address: the link goes where the re-home moved the pool.
-            Ok(_) if moved.is_some() => moved.map(|to| (key, Ok(to))),
-            Ok(remote) => Some((key, Ok(remote))),
-            Err(_) if superseded => None,
-            Err(reason) => Some((key, Err(reason))),
-        });
-        self.resolved.extend(batch);
+        if rehomes != self.batch_epoch
+            && let Some(to) = rehomed_to
+        {
+            // The bond re-homed while this batch ran, maybe off the very
+            // address these lookups gave: a link the inline path would have
+            // installed first is one the re-home would have moved with the
+            // pool. Only links of the new address's family move; another
+            // family's answer is the only one such a link can use.
+            for ((socket, _), answer) in &mut self.resolved {
+                if answer.is_ok() && socket.ip.is_ipv4() == to.is_ipv4() {
+                    *answer = Ok(to);
+                }
+            }
+        }
         let Some(changes) = self.waiting.as_ref() else {
             self.resolved.clear();
             return ReloadStep::Idle;
@@ -123,7 +132,7 @@ impl ReloadDialer {
 
     /// Apply the waiting reload if every fresh socket has its answer, or look
     /// up the ones that do not.
-    fn next(&mut self, fresh: &[LookupKey], epoch: (u64, Option<SocketAddr>)) -> ReloadStep {
+    fn next(&mut self, fresh: &[LookupKey], epoch: RehomeEpoch) -> ReloadStep {
         let missing: Vec<LookupKey> = fresh
             .iter()
             .filter(|key| !self.resolved.contains_key(key))
@@ -222,7 +231,7 @@ fn lookup_batch(host: &str, port: u16, keys: Vec<LookupKey>) -> ResolvedLinks {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
     use crate::net::UplinkSpec;
@@ -359,6 +368,41 @@ mod tests {
         assert_eq!(
             dial,
             ReceiverAddr::Resolved(batch(&[(1, Ok(addr(9))), (2, Err("dns lookup"))]))
+        );
+    }
+
+    /// A link in the other family keeps its own answer: the re-homed address
+    /// is one it cannot send to.
+    #[test]
+    fn a_rehome_moves_only_links_of_its_family() {
+        let v6 = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9)),
+            5000,
+        );
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), (0, None));
+        let (_, dial) =
+            applied(dialer.answer(batch(&[(1, Ok(addr(7)))]), (1, Some(v6)), |_| keys(&[1])));
+        assert_eq!(dial, ReceiverAddr::Resolved(batch(&[(1, Ok(addr(7)))])));
+    }
+
+    /// Answers cached from an earlier batch move too, not just the batch
+    /// that answered after the re-home.
+    #[test]
+    fn a_rehome_moves_answers_cached_from_an_earlier_batch() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), (0, None));
+        let _ = dialer.queue(changes(&[1, 2]), &keys(&[1, 2]), (0, None));
+        let _ =
+            resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), (0, None), |_| keys(&[1, 2])));
+        let (_, dial) = applied(dialer.answer(
+            batch(&[(2, Ok(addr(7)))]),
+            (1, Some(addr(9))),
+            |_| keys(&[1, 2]),
+        ));
+        assert_eq!(
+            dial,
+            ReceiverAddr::Resolved(batch(&[(1, Ok(addr(9))), (2, Ok(addr(9)))]))
         );
     }
 

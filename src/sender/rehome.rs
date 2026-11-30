@@ -78,6 +78,10 @@ pub const REHOME_MIN_INTERVAL_MS: u64 = 60_000;
 /// briefly.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How many times the bond has been re-homed, and where the latest re-home
+/// moved it ([`RehomeGate::epoch`]).
+pub type RehomeEpoch = (u64, Option<SocketAddr>);
+
 /// Addresses a receiver hostname currently answers with.
 pub type ResolvedAddrs = SmallVec<SocketAddr, 4>;
 
@@ -151,7 +155,7 @@ impl RehomeGate {
     /// How many times the bond has been re-homed, and where the latest
     /// re-home moved it. A reload's lookups that began before a re-home may
     /// name the address the bond left (see [`super::reload_dial`]).
-    pub fn epoch(&self) -> (u64, Option<SocketAddr>) {
+    pub fn epoch(&self) -> RehomeEpoch {
         (self.rehomes, self.rehomed_to)
     }
 
@@ -539,6 +543,7 @@ mod tests {
         assert!(run_try_rehome(&mut bond, &mut gate, t0).await);
         assert_eq!(bond.remotes(), vec![new], "every uplink moved together");
         assert_eq!(gate.rehome_count(), 1);
+        assert_eq!(gate.epoch(), (1, Some(new)));
 
         // Still drifting (the stub would answer again), but inside the window.
         assert!(!run_try_rehome(&mut bond, &mut gate, t0 + 1_000).await);
