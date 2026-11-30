@@ -538,7 +538,7 @@ pub async fn run_sender_with_config(
                                 srtla_core::utils::now_ms(),
                             );
                             let uplinks = changes.new_links.as_ref().map_or(0, |l| l.len());
-                            match reload_dialer.queue(changes, bond) {
+                            match reload_dialer.queue(changes, bond, rehome.epoch()) {
                                 reload_dial::ReloadStep::Apply(changes, dial) => {
                                     apply_reload(
                                         &mut connections,
@@ -613,7 +613,7 @@ pub async fn run_sender_with_config(
                                 now,
                             );
                             if let reload_dial::ReloadStep::Apply(changes, dial) =
-                                reload_dialer.queue(newer, bond)
+                                reload_dialer.queue(newer, bond, rehome.epoch())
                             {
                                 apply_reload(
                                     &mut connections,
@@ -632,7 +632,7 @@ pub async fn run_sender_with_config(
                                 .await;
                             }
                         }
-                        let applied = reload_dialer.answer(answer, |waiting| {
+                        let applied = reload_dialer.answer(answer, rehome.epoch(), |waiting| {
                             let links = waiting.new_links.as_deref().unwrap_or_default();
                             (
                                 reload_receiver(

@@ -142,6 +142,13 @@ impl RehomeGate {
         }
     }
 
+    /// How many times the bond has been re-homed. A reload's off-loop lookup
+    /// that began before the latest re-home answered for an address the bond
+    /// has since left (see [`super::reload_dial`]).
+    pub fn epoch(&self) -> u64 {
+        self.rehomes
+    }
+
     /// Claim this tick's probe slot, or report that the rate limit (or the
     /// opt-out) forbids one. Pure aside from the stamp it records.
     fn claim_probe(&mut self, now: u64) -> bool {

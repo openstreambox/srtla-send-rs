@@ -101,7 +101,8 @@
   use (staying links first, its own family first); with no live link a hostname
   is resolved on a detached thread and the reload is applied when it answers (a
   newer reload takes the waiting one's place; new links keep a pinned address the
-  answer still lists, re-home's drift rule; a failed lookup falls back to the
+  answer still lists, re-home's drift rule, plus answer addresses in families the
+  kept ones miss; a re-home during the lookup keeps the pinned addresses; a failed lookup falls back to the
   pinned addresses, else fails the new links as before). A reload that needs no
   fresh socket is applied at once. `reload_receiver`,
   `src/sender/connections.rs`; `src/sender/reload_dial.rs`. Startup still
