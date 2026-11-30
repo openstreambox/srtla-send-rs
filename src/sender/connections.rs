@@ -748,6 +748,37 @@ mod tests {
         assert_eq!(conn_io.len(), 2);
     }
 
+    /// An answer is for one link: a new link that takes over a socket key (a
+    /// swapped modem with a new link id) does not dial the old link's answer.
+    #[tokio::test]
+    async fn an_answer_for_another_link_on_the_same_socket_is_not_used() {
+        let mapped = |id: &str| UplinkSpec {
+            ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            iface: None,
+            link_id: Some(crate::bind_map::LinkId::parse(id).unwrap()),
+            weight: 1,
+        };
+        let (old, new) = (mapped("modem-a"), mapped("modem-b"));
+        assert_eq!(old.socket_key(), new.socket_key());
+        let mut connections: SmallVec<SrtlaConnection, 4> = SmallVec::new();
+        let mut conn_io = ConnIoMap::new();
+        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+        let (_, new_indices) = apply_connection_changes(
+            &mut connections,
+            &mut conn_io,
+            std::slice::from_ref(&new),
+            "receiver.invalid",
+            5000,
+            &resolved(&[(old, Ok(addr(7)))]),
+            &mut None,
+            &mut SequenceTracker::new(),
+            &binder,
+        )
+        .await;
+        assert!(new_indices.is_empty());
+        assert!(connections.is_empty());
+    }
+
     #[test]
     fn dns_drift_needs_a_fresh_answer_that_excludes_the_cached_address() {
         // The receiver still answers with the address we are pinned to.

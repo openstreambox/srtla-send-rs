@@ -11,14 +11,13 @@
 //! A reload that opens no fresh socket (a weight change, a reorder, a removal)
 //! and a reload to an IP-literal receiver need no DNS, and apply at once. At
 //! most one lookup batch runs at a time. A reload queued while it runs takes
-//! the waiting one's place: the batch's failures are not held against it (it
-//! asks again, as a second inline reload would have), and its links the batch
-//! did not cover are looked up next; so does a reload queued after one that
-//! applied at once while the batch ran. When the bond re-homes while a batch
-//! runs, every answer held for the waiting reload in the new address's family
-//! is replaced by that address: the inline path would have installed those
-//! links first, and the re-home would then have moved them there with the
-//! rest of the pool.
+//! the waiting one's place, and nothing that batch answers counts for it: it
+//! gets lookups of its own once the batch is done, as a second inline reload
+//! would have asked DNS again; so does a reload queued after one that applied
+//! at once while the batch ran. When the bond re-homes while a batch runs, its
+//! answers in the new address's family are replaced by that address: the
+//! inline path would have installed those links first, and the re-home would
+//! then have moved them there with the rest of the pool.
 
 use std::net::IpAddr;
 
@@ -74,15 +73,16 @@ impl ReloadDialer {
     ) -> ReloadStep {
         if fresh.is_empty() || changes.receiver_host.parse::<IpAddr>().is_ok() {
             // Anything still waiting on a lookup is older than this reload,
-            // and so are the running batch's failures.
+            // and so is the running batch.
             self.waiting = None;
             self.resolved.clear();
             self.superseded |= self.in_flight;
             return ReloadStep::Apply(Box::new(changes), ReceiverAddr::Lookup);
         }
         if self.waiting.replace(changes).is_some() {
-            // A second inline reload would have asked DNS again: the running
-            // batch's failures will not count for this one.
+            // A second inline reload would have asked DNS again: nothing the
+            // running batch answers counts for this one.
+            self.resolved.clear();
             self.superseded |= self.in_flight;
         }
         if self.in_flight {
@@ -101,12 +101,9 @@ impl ReloadDialer {
         fresh: impl FnOnce(&PendingConnectionChanges) -> SmallVec<LookupKey, 4>,
     ) -> ReloadStep {
         self.in_flight = false;
-        let superseded = std::mem::take(&mut self.superseded);
-        self.resolved.extend(
-            batch
-                .into_iter()
-                .filter(|(_, answer)| !(superseded && answer.is_err())),
-        );
+        if !std::mem::take(&mut self.superseded) {
+            self.resolved.extend(batch);
+        }
         let (rehomes, rehomed_to) = epoch;
         if rehomes != self.batch_epoch
             && let Some(to) = rehomed_to
@@ -117,7 +114,7 @@ impl ReloadDialer {
             // pool. Only links of the new address's family move; another
             // family's answer is the only one such a link can use.
             for ((socket, _), answer) in &mut self.resolved {
-                if answer.is_ok() && socket.ip.is_ipv4() == to.is_ipv4() {
+                if answer.is_ok() && same_family(socket.ip, to.ip()) {
                     *answer = Ok(to);
                 }
             }
@@ -160,6 +157,12 @@ impl ReloadDialer {
             keys: missing,
         }
     }
+}
+
+/// Whether a socket bound to `source` can send to `remote`. An IPv4-mapped
+/// IPv6 source counts as IPv4.
+fn same_family(source: IpAddr, remote: IpAddr) -> bool {
+    source.to_canonical().is_ipv4() == remote.to_canonical().is_ipv4()
 }
 
 /// Starts a reload's lookup batch off the event loop; a test seam.
@@ -313,8 +316,8 @@ mod tests {
     }
 
     /// A reload queued while a batch runs takes the waiting one's place and
-    /// starts no second batch; its links the batch did not cover are looked
-    /// up next, and only the applied reload's answers are passed on.
+    /// starts no second batch; nothing that batch answers counts for it, and
+    /// it gets lookups of its own once the batch is done.
     #[test]
     fn a_newer_reload_waits_for_the_running_batch_and_then_its_own_lookups() {
         let mut dialer = ReloadDialer::new();
@@ -323,15 +326,12 @@ mod tests {
             dialer.queue(changes(&[1, 2]), &keys(&[1, 2]), (0, None)),
             ReloadStep::Wait
         ));
-        let missing =
+        let again =
             resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), (0, None), |_| keys(&[1, 2])));
-        assert_eq!(missing, keys(&[2]).to_vec());
-        let (_, dial) =
-            applied(dialer.answer(batch(&[(2, Ok(addr(8)))]), (0, None), |_| keys(&[1, 2])));
-        assert_eq!(
-            dial,
-            ReceiverAddr::Resolved(batch(&[(1, Ok(addr(7))), (2, Ok(addr(8)))]))
-        );
+        assert_eq!(again, keys(&[1, 2]).to_vec());
+        let answers = batch(&[(1, Ok(addr(8))), (2, Ok(addr(8)))]);
+        let (_, dial) = applied(dialer.answer(answers.clone(), (0, None), |_| keys(&[1, 2])));
+        assert_eq!(dial, ReceiverAddr::Resolved(answers));
     }
 
     /// A second SIGHUP while a lookup is failing asks DNS again, as a second
@@ -386,23 +386,22 @@ mod tests {
         assert_eq!(dial, ReceiverAddr::Resolved(batch(&[(1, Ok(addr(7)))])));
     }
 
-    /// Answers cached from an earlier batch move too, not just the batch
-    /// that answered after the re-home.
+    /// An IPv4-mapped IPv6 source sends to IPv4 addresses: a re-home to an
+    /// IPv4 address moves it like a native IPv4 link.
     #[test]
-    fn a_rehome_moves_answers_cached_from_an_earlier_batch() {
+    fn a_mapped_ipv4_source_moves_with_an_ipv4_rehome() {
+        let mapped = UplinkSpec::unmapped("::ffff:10.0.0.1".parse().unwrap());
+        let mut c = changes(&[]);
+        c.new_links = Some(std::iter::once(mapped.clone()).collect());
         let mut dialer = ReloadDialer::new();
-        let _ = dialer.queue(changes(&[1]), &keys(&[1]), (0, None));
-        let _ = dialer.queue(changes(&[1, 2]), &keys(&[1, 2]), (0, None));
-        let _ =
-            resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), (0, None), |_| keys(&[1, 2])));
-        let (_, dial) = applied(dialer.answer(
-            batch(&[(2, Ok(addr(7)))]),
-            (1, Some(addr(9))),
-            |_| keys(&[1, 2]),
-        ));
+        let _ = dialer.queue(c, &[lookup_key(&mapped)], (0, None));
+        let answered: ResolvedLinks = std::iter::once((lookup_key(&mapped), Ok(addr(7)))).collect();
+        let (_, dial) = applied(dialer.answer(answered, (1, Some(addr(9))), |_| {
+            std::iter::once(lookup_key(&mapped)).collect()
+        }));
         assert_eq!(
             dial,
-            ReceiverAddr::Resolved(batch(&[(1, Ok(addr(9))), (2, Ok(addr(9)))]))
+            ReceiverAddr::Resolved(std::iter::once((lookup_key(&mapped), Ok(addr(9)))).collect())
         );
     }
 
@@ -427,34 +426,6 @@ mod tests {
                 })
             ),
             keys(&[1]).to_vec()
-        );
-    }
-
-    /// A new link that takes over a socket key (a swapped modem with a new
-    /// link id) gets a lookup of its own, not the old link's answer.
-    #[test]
-    fn a_swapped_modem_gets_its_own_lookup() {
-        let mapped = |id: &str| UplinkSpec {
-            ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            iface: Some(crate::bind_map::IfaceName::parse("wwan0").unwrap()),
-            link_id: Some(crate::bind_map::LinkId::parse(id).unwrap()),
-            weight: 1,
-        };
-        let (old, new) = (mapped("modem-a"), mapped("modem-b"));
-        assert_eq!(old.socket_key(), new.socket_key());
-        let mut dialer = ReloadDialer::new();
-        let mut first = changes(&[]);
-        first.new_links = Some(std::iter::once(old.clone()).collect());
-        let _ = dialer.queue(first, &[lookup_key(&old)], (0, None));
-        let mut second = changes(&[]);
-        second.new_links = Some(std::iter::once(new.clone()).collect());
-        let _ = dialer.queue(second, &[lookup_key(&new)], (0, None));
-        let answered: ResolvedLinks = std::iter::once((lookup_key(&old), Ok(addr(7)))).collect();
-        assert_eq!(
-            resolve_keys(dialer.answer(answered, (0, None), |_| {
-                std::iter::once(lookup_key(&new)).collect()
-            })),
-            vec![lookup_key(&new)]
         );
     }
 

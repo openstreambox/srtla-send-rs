@@ -1064,8 +1064,9 @@ mod reload_loop_tests {
         assert_eq!(lp.asked().len(), 1);
     }
 
-    /// A reload queued before the answer takes the waiting one's place: its
-    /// link the batch did not cover is looked up next, then both join.
+    /// A reload queued before the answer takes the waiting one's place: the
+    /// running batch's answer does not count for it, it gets lookups of its
+    /// own, and then both new links join.
     #[tokio::test]
     async fn a_reload_queued_before_the_answer_takes_the_waiting_ones_place() {
         let mut lp = Loop::new().await;
@@ -1074,10 +1075,14 @@ mod reload_loop_tests {
         lp.pending = Some(lp.reload(&[1, 2]));
         lp.answered(&[(1, remote(1))], (0, None)).await;
         assert_eq!(lp.asked().len(), 2);
-        assert_eq!(lp.asked()[1], vec![lookup_key(&uplink(2))]);
+        assert_eq!(
+            lp.asked()[1],
+            vec![lookup_key(&uplink(1)), lookup_key(&uplink(2))]
+        );
         assert_eq!(lp.connections.len(), 1);
 
-        lp.answered(&[(2, remote(2))], (0, None)).await;
+        lp.answered(&[(1, remote(1)), (2, remote(2))], (0, None))
+            .await;
         assert_eq!(lp.connections.len(), 3);
     }
 
