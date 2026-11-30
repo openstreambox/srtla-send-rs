@@ -15,13 +15,63 @@ use super::uplink::{ConnIo, ConnIoMap};
 use crate::bind_map::EffectiveLink;
 use crate::net::{
     BatchUdpSocket, EgressLifecycle, RouteHealth, SocketKey, SystemIfaceResolver, UplinkBinder,
-    UplinkSpec, create_uplink_socket, resolve_remote, resolve_remote_all,
+    UplinkSpec, create_uplink_socket, resolve_remote,
 };
 
+#[derive(Debug)]
 pub struct PendingConnectionChanges {
     pub new_links: Option<SmallVec<UplinkSpec, 4>>,
     pub receiver_host: String,
     pub receiver_port: u16,
+}
+
+/// A fresh socket's lookup, named by its socket key and link identity: a new
+/// link that takes over a socket key (a swapped modem) gets a lookup of its
+/// own.
+pub type LookupKey = (SocketKey, Option<crate::bind_map::LinkId>);
+
+/// The lookup key of `spec`'s socket.
+#[must_use]
+pub fn lookup_key(spec: &UplinkSpec) -> LookupKey {
+    (spec.socket_key(), spec.link_id.clone())
+}
+
+/// The receiver address each fresh socket dials: what
+/// [`crate::net::resolve_remote`] answered for it, or why it failed.
+pub type ResolvedLinks = HashMap<LookupKey, Result<SocketAddr, String>>;
+
+/// Where a fresh uplink socket gets its receiver address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiverAddr {
+    /// Resolve the receiver hostname for each socket, inline. Startup does
+    /// this, and so does a reload to an IP-literal receiver, which a lookup
+    /// answers without asking DNS.
+    Lookup,
+    /// One lookup per fresh socket, already made off the packet loop (see
+    /// [`super::reload_dial`]). A socket missing from the map fails.
+    Resolved(ResolvedLinks),
+}
+
+/// The links in `new_links` that no surviving socket covers, in file order:
+/// the ones a reload has to dial, each with a receiver lookup. Matched exactly
+/// as [`apply_connection_changes`] matches them.
+#[must_use]
+pub fn fresh_lookup_keys(
+    connections: &[SrtlaConnection],
+    conn_io: &ConnIoMap,
+    new_links: &[UplinkSpec],
+) -> SmallVec<LookupKey, 4> {
+    let mut pool = Survivors::build(
+        connections
+            .iter()
+            .enumerate()
+            .map(|(idx, conn)| (spec_of(conn, conn_io), idx)),
+    );
+    dedup_links(new_links)
+        .iter()
+        .filter(|spec| pool.claim(spec).is_none())
+        .map(lookup_key)
+        .collect()
 }
 
 /// Legacy shape: uplinks identified by source IP alone, no bind-map.
@@ -61,6 +111,10 @@ pub fn specs_from_effective_links(links: &[EffectiveLink]) -> SmallVec<UplinkSpe
 /// survives as a *fresh socket*, because every piece of state the old socket
 /// held is scoped to an ifindex that no longer describes it. Returns the old
 /// socket IDs in file order and the new indices of freshly opened sockets.
+///
+/// Fresh sockets get their receiver address from `dial`. The event loop passes
+/// [`ReceiverAddr::Resolved`] for a hostname receiver, so it never waits on a
+/// lookup here.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_connection_changes(
     connections: &mut SmallVec<SrtlaConnection, 4>,
@@ -68,6 +122,7 @@ pub async fn apply_connection_changes(
     new_links: &[UplinkSpec],
     receiver_host: &str,
     receiver_port: u16,
+    dial: &ReceiverAddr,
     last_selected_idx: &mut Option<usize>,
     seq_tracker: &mut SequenceTracker,
     binder: &Arc<dyn UplinkBinder>,
@@ -75,12 +130,7 @@ pub async fn apply_connection_changes(
     // Dedup on the SOCKET KEY, not on the IP: that is what tells two twin
     // modems sharing 192.168.8.100 apart. Without a bind-map the key has no
     // interface and degenerates to the IP, which is the legacy behavior.
-    let mut seen = HashSet::<SocketKey>::new();
-    let desired: SmallVec<UplinkSpec, 4> = new_links
-        .iter()
-        .filter(|spec| seen.insert(spec.socket_key()))
-        .cloned()
-        .collect();
+    let desired = dedup_links(new_links);
 
     let previous_order: SmallVec<u64, 4> = connections.iter().map(|c| c.conn_id).collect();
     let mut survivors = Survivors::take(connections, conn_io);
@@ -96,6 +146,7 @@ pub async fn apply_connection_changes(
         &claimed,
         receiver_host,
         receiver_port,
+        dial,
         binder,
         conn_io,
     )
@@ -148,28 +199,45 @@ pub async fn apply_connection_changes(
     (previous_order, new_indices)
 }
 
-/// The pre-reload pool, indexed both ways so a link can be matched by identity
-/// first and by socket key second.
-struct Survivors {
-    by_link_id: HashMap<String, (SocketKey, SrtlaConnection)>,
-    by_key: HashMap<SocketKey, SrtlaConnection>,
+fn dedup_links(new_links: &[UplinkSpec]) -> SmallVec<UplinkSpec, 4> {
+    // Dedup on the SOCKET KEY, not on the IP: that is what tells two twin
+    // modems sharing 192.168.8.100 apart. Without a bind-map the key has no
+    // interface and degenerates to the IP, which is the legacy behavior.
+    let mut seen = HashSet::<SocketKey>::new();
+    new_links
+        .iter()
+        .filter(|spec| seen.insert(spec.socket_key()))
+        .cloned()
+        .collect()
 }
 
-impl Survivors {
-    fn take(connections: &mut SmallVec<SrtlaConnection, 4>, conn_io: &ConnIoMap) -> Self {
+fn spec_of(conn: &SrtlaConnection, conn_io: &ConnIoMap) -> UplinkSpec {
+    conn_io
+        .get(&conn.conn_id)
+        .map_or_else(|| UplinkSpec::unmapped(conn.local_ip), |io| io.spec.clone())
+}
+
+/// The pre-reload pool, indexed both ways so a link can be matched by identity
+/// first and by socket key second. `T` is the connection itself when a reload
+/// is applied, or its pool index when [`fresh_lookup_keys`] only plans one;
+/// both match through the same [`Survivors::claim`].
+struct Survivors<T> {
+    by_link_id: HashMap<String, (SocketKey, T)>,
+    by_key: HashMap<SocketKey, T>,
+}
+
+impl<T> Survivors<T> {
+    fn build(entries: impl Iterator<Item = (UplinkSpec, T)>) -> Self {
         let mut by_link_id = HashMap::new();
         let mut by_key = HashMap::new();
-        for conn in std::mem::take(connections) {
-            let spec = conn_io
-                .get(&conn.conn_id)
-                .map_or_else(|| UplinkSpec::unmapped(conn.local_ip), |io| io.spec.clone());
+        for (spec, entry) in entries {
             let key = spec.socket_key();
             match spec.link_id {
                 Some(id) => {
-                    by_link_id.insert(id.as_str().to_string(), (key, conn));
+                    by_link_id.insert(id.as_str().to_string(), (key, entry));
                 }
                 None => {
-                    by_key.insert(key, conn);
+                    by_key.insert(key, entry);
                 }
             }
         }
@@ -183,7 +251,7 @@ impl Survivors {
     /// its window, packet log, in-flight count, and registration are all scoped
     /// to the interface it was bound to, so carrying them onto a new interface
     /// would credit the new link with the old one's history.
-    fn claim(&mut self, spec: &UplinkSpec) -> Option<SrtlaConnection> {
+    fn claim(&mut self, spec: &UplinkSpec) -> Option<T> {
         let key = spec.socket_key();
         let Some(id) = spec.link_id.as_ref() else {
             // Legacy identity: the socket key IS the link. A previously-mapped
@@ -195,14 +263,24 @@ impl Survivors {
                     .iter()
                     .find(|(_, (existing_key, _))| *existing_key == key)
                     .map(|(id, _)| id.clone())?;
-                self.by_link_id.remove(&matched).map(|(_, conn)| conn)
+                self.by_link_id.remove(&matched).map(|(_, entry)| entry)
             });
         };
         let (existing_key, _) = self.by_link_id.get(id.as_str())?;
         (*existing_key == key)
             .then(|| self.by_link_id.remove(id.as_str()))
             .flatten()
-            .map(|(_, conn)| conn)
+            .map(|(_, entry)| entry)
+    }
+}
+
+impl Survivors<SrtlaConnection> {
+    fn take(connections: &mut SmallVec<SrtlaConnection, 4>, conn_io: &ConnIoMap) -> Self {
+        Self::build(
+            std::mem::take(connections)
+                .into_iter()
+                .map(|conn| (spec_of(&conn, conn_io), conn)),
+        )
     }
 
     /// Retire everything left unclaimed, returning how many links left the pool.
@@ -228,6 +306,7 @@ async fn create_missing(
     claimed: &[Option<SrtlaConnection>],
     receiver_host: &str,
     receiver_port: u16,
+    dial: &ReceiverAddr,
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> HashMap<SocketKey, SrtlaConnection> {
@@ -240,9 +319,15 @@ async fn create_missing(
     if missing.is_empty() {
         return HashMap::new();
     }
-    let created =
-        create_connections_from_links(&missing, receiver_host, receiver_port, binder, conn_io)
-            .await;
+    let created = create_connections(
+        &missing,
+        receiver_host,
+        receiver_port,
+        dial,
+        binder,
+        conn_io,
+    )
+    .await;
     created
         .into_iter()
         .map(|conn| {
@@ -273,6 +358,7 @@ pub async fn create_connections_from_ips(
     .await
 }
 
+/// Dial `links`, resolving the receiver for each one (the startup path).
 pub async fn create_connections_from_links(
     links: &[UplinkSpec],
     receiver_host: &str,
@@ -280,9 +366,28 @@ pub async fn create_connections_from_links(
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> SmallVec<SrtlaConnection, 4> {
+    create_connections(
+        links,
+        receiver_host,
+        receiver_port,
+        &ReceiverAddr::Lookup,
+        binder,
+        conn_io,
+    )
+    .await
+}
+
+async fn create_connections(
+    links: &[UplinkSpec],
+    receiver_host: &str,
+    receiver_port: u16,
+    dial: &ReceiverAddr,
+    binder: &Arc<dyn UplinkBinder>,
+    conn_io: &mut ConnIoMap,
+) -> SmallVec<SrtlaConnection, 4> {
     let mut connections = SmallVec::new();
     for spec in links {
-        match connect_uplink(spec, receiver_host, receiver_port, binder).await {
+        match connect_uplink(spec, receiver_host, receiver_port, dial, binder).await {
             Ok((mut conn, io)) => {
                 conn.link_weight = spec.weight;
                 info!("added uplink {} (weight {})", conn.label, conn.link_weight);
@@ -308,11 +413,19 @@ async fn connect_uplink(
     spec: &UplinkSpec,
     receiver_host: &str,
     receiver_port: u16,
+    dial: &ReceiverAddr,
     binder: &Arc<dyn UplinkBinder>,
 ) -> Result<(SrtlaConnection, ConnIo)> {
     use rand::RngCore;
 
-    let remote = resolve_remote(receiver_host, receiver_port).await?;
+    let remote = match dial {
+        ReceiverAddr::Lookup => resolve_remote(receiver_host, receiver_port).await?,
+        ReceiverAddr::Resolved(links) => match links.get(&lookup_key(spec)) {
+            Some(Ok(remote)) => *remote,
+            Some(Err(reason)) => anyhow::bail!("{reason}"),
+            None => anyhow::bail!("dns lookup"),
+        },
+    };
     let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
     // Re-resolve the interface by NAME before every socket creation: a replug
     // leaves the old ifindex describing nothing, and SO_BINDTODEVICE freezes
@@ -511,14 +624,18 @@ pub(super) fn receiver_moved(current: &[SocketAddr], fresh: &[SocketAddr]) -> bo
 ///
 /// Runs detached so a slow or hanging resolver cannot delay the reconnect it was
 /// triggered by — the reconnect is on the housekeeping tick of the main event
-/// loop, and this is diagnostics.
+/// loop, and this is diagnostics. It runs on a thread of its own rather than
+/// tokio's blocking pool, which the runtime waits for at shutdown, so a lookup
+/// that does not answer never holds a SIGTERM exit.
 fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: u64) {
     let host = receiver_host.to_string();
-    tokio::spawn(async move {
+    let check = move || {
         // A failed lookup is not a reconnect failure: DNS is often the first
         // thing to break when an uplink flaps, and the cached address is still
         // the best guess we have. Log at debug and stay put.
-        match resolve_remote_all(&host, cached.port()).await {
+        let answer = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), cached.port()))
+            .map(|addrs| addrs.collect::<SmallVec<SocketAddr, 4>>());
+        match answer {
             Ok(fresh) => {
                 if dns_drift_detected(cached, &fresh) && claim_dns_drift_warning(now) {
                     let answers: SmallVec<String, 4> =
@@ -533,7 +650,11 @@ fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: 
             }
             Err(e) => debug!("could not re-resolve {host} on reconnect ({e}); keeping {cached}"),
         }
-    });
+    };
+    // Diagnostics only: if no thread can be started, skip the check.
+    let _ = std::thread::Builder::new()
+        .name("srtla-drift-dns".into())
+        .spawn(check);
 }
 
 #[cfg(test)]
@@ -544,6 +665,126 @@ mod tests {
 
     fn addr(last: u8) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)), 5000)
+    }
+
+    fn spec(last: u8) -> UplinkSpec {
+        UplinkSpec::unmapped(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)))
+    }
+
+    /// A pool of loopback links, one per entry, pinned to `remotes[i]`.
+    async fn pool(remotes: &[SocketAddr]) -> (SmallVec<SrtlaConnection, 4>, ConnIoMap) {
+        let mut connections: SmallVec<SrtlaConnection, 4> = SmallVec::new();
+        for (i, _) in remotes.iter().enumerate() {
+            let mut conn = crate::test_helpers::create_test_connection().await;
+            conn.local_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10 + i as u8));
+            connections.push(conn);
+        }
+        let mut conn_io = crate::test_helpers::create_test_conn_io_map(&connections);
+        for (conn, remote) in connections.iter().zip(remotes) {
+            conn_io.get_mut(&conn.conn_id).unwrap().remote = *remote;
+        }
+        (connections, conn_io)
+    }
+
+    fn kept_spec(conn_io: &ConnIoMap, conn: &SrtlaConnection) -> UplinkSpec {
+        conn_io[&conn.conn_id].spec.clone()
+    }
+
+    /// The plan matches survivors exactly as a reload does: a kept, reordered
+    /// or re-weighted link needs no lookup, a new or duplicated one does once.
+    #[tokio::test]
+    async fn only_links_without_a_surviving_socket_need_a_lookup() {
+        let (connections, conn_io) = pool(&[addr(1), addr(1)]).await;
+        let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
+        links.push(kept_spec(&conn_io, &connections[1]));
+        links.push(UplinkSpec {
+            weight: 7,
+            ..kept_spec(&conn_io, &connections[0])
+        });
+        assert!(fresh_lookup_keys(&connections, &conn_io, &links).is_empty());
+
+        links.push(spec(1));
+        links.push(spec(1));
+        assert_eq!(
+            fresh_lookup_keys(&connections, &conn_io, &links).as_slice(),
+            &[lookup_key(&spec(1))]
+        );
+    }
+
+    fn resolved(answers: &[(UplinkSpec, Result<SocketAddr, &str>)]) -> ReceiverAddr {
+        ReceiverAddr::Resolved(
+            answers
+                .iter()
+                .map(|(spec, a)| (lookup_key(spec), a.map_err(str::to_string)))
+                .collect(),
+        )
+    }
+
+    /// The packet-loop half of the fix: a fresh socket dials the address its
+    /// off-loop lookup answered, and the hostname is never looked up here.
+    /// `.invalid` never resolves (RFC 6761), so a lookup would fail the link.
+    /// A link whose lookup failed is left out with that reason, as inline.
+    #[tokio::test]
+    async fn fresh_sockets_dial_what_their_own_lookup_answered() {
+        let (mut connections, mut conn_io) = pool(&[addr(1)]).await;
+        let survivor = connections[0].conn_id;
+        let survivor_socket = conn_io[&survivor].socket.clone();
+        let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
+        links.push(kept_spec(&conn_io, &connections[0]));
+        links.push(spec(1));
+        links.push(spec(2));
+        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+
+        let (_, new_indices) = apply_connection_changes(
+            &mut connections,
+            &mut conn_io,
+            &links,
+            "receiver.invalid",
+            5000,
+            &resolved(&[(spec(1), Ok(addr(7))), (spec(2), Err("dns lookup"))]),
+            &mut None,
+            &mut SequenceTracker::new(),
+            &binder,
+        )
+        .await;
+
+        assert_eq!(new_indices.as_slice(), &[1]);
+        assert_eq!(connections.len(), 2);
+        assert_eq!(connections[0].conn_id, survivor);
+        assert!(Arc::ptr_eq(&conn_io[&survivor].socket, &survivor_socket));
+        assert_eq!(conn_io[&connections[1].conn_id].remote, addr(7));
+        assert_eq!(conn_io.len(), 2);
+    }
+
+    /// An answer is for one link: a new link that takes over a socket key (a
+    /// swapped modem with a new link id) does not dial the old link's answer.
+    #[tokio::test]
+    async fn an_answer_for_another_link_on_the_same_socket_is_not_used() {
+        let mapped = |id: &str| UplinkSpec {
+            ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            iface: None,
+            link_id: Some(crate::bind_map::LinkId::parse(id).unwrap()),
+            weight: 1,
+        };
+        let (old, new) = (mapped("modem-a"), mapped("modem-b"));
+        assert_eq!(old.socket_key(), new.socket_key());
+        let mut connections: SmallVec<SrtlaConnection, 4> = SmallVec::new();
+        let mut conn_io = ConnIoMap::new();
+        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+        let (_, new_indices) = apply_connection_changes(
+            &mut connections,
+            &mut conn_io,
+            std::slice::from_ref(&new),
+            "receiver.invalid",
+            5000,
+            &resolved(&[(old, Ok(addr(7)))]),
+            &mut None,
+            &mut SequenceTracker::new(),
+            &binder,
+        )
+        .await;
+        assert!(new_indices.is_empty());
+        assert!(connections.is_empty());
     }
 
     #[test]

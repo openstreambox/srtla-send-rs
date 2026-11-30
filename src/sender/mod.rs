@@ -6,6 +6,7 @@ mod links;
 mod packet_handler;
 mod rehome;
 mod reload;
+mod reload_dial;
 pub(crate) use reload::{normalise_link_weights, parse_ip_line};
 mod sequence;
 mod status;
@@ -22,8 +23,9 @@ pub(crate) use client_dedup::ClientDedup;
 // Re-export connection management functions for tests
 #[allow(unused_imports)]
 pub use connections::{
-    PendingConnectionChanges, apply_connection_changes, create_connections_from_ips,
-    create_connections_from_links, recover_connection, specs_from_effective_links, specs_from_ips,
+    PendingConnectionChanges, ReceiverAddr, ResolvedLinks, apply_connection_changes,
+    create_connections_from_ips, create_connections_from_links, fresh_lookup_keys,
+    recover_connection, specs_from_effective_links, specs_from_ips,
 };
 // Re-export public items used by tests
 #[allow(unused_imports)]
@@ -350,6 +352,16 @@ pub async fn run_sender_with_config(
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
     let mut pending_changes: Option<PendingConnectionChanges> = None;
+    // A reload never resolves the receiver on this loop: `reload_dialer` holds
+    // a reload whose fresh sockets need lookups while one batch runs on its
+    // own thread and answers on `reload_lookup_rx` (see `reload_dial`).
+    let (reload_lookup_tx, mut reload_lookup_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ResolvedLinks>();
+    let mut reload_dialer = reload_dial::ReloadDialer::new();
+    let reload_lookup = reload_dial::ThreadLookup;
+    // A SIGHUP that arrived while a reload's lookups ran, read once they answer.
+    #[cfg_attr(not(unix), allow(unused_mut, unused_assignments))]
+    let mut hup_deferred = false;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -383,6 +395,70 @@ pub async fn run_sender_with_config(
         {
             warn!("initial housekeeping failed: {err}");
         }
+    }
+
+    // Read the IP list (or start the bind-map pair read) for a SIGHUP.
+    #[cfg(unix)]
+    macro_rules! read_ip_reload {
+        () => {{
+            if let Some((ips_path, sidecar, prior)) = link_source.read_args() {
+                let tx = bind_map_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(links::read_bind_map(ips_path, sidecar, prior).await);
+                });
+            } else {
+                // Legacy reload guard: refuse a reload that resolves to zero
+                // usable IPs (missing, empty, or all-garbage file) and keep the
+                // current links up rather than queuing an empty list, which
+                // would tear down every connection. Mirrors the C sender.
+                match reload::analyze_ip_reload(ips_file) {
+                    reload::IpReload::Apply {
+                        ips,
+                        weights,
+                        first_invalid_line,
+                    } => {
+                        if let Some(line) = first_invalid_line {
+                            warn!(
+                                "ips file has an invalid entry starting at line {line}; applying \
+                                 valid IPs only"
+                            );
+                        }
+                        pending_changes = Some(PendingConnectionChanges {
+                            new_links: Some(specs_from_ips(&ips, &weights)),
+                            receiver_host: receiver_host.to_string(),
+                            receiver_port,
+                        });
+                        info!(
+                            "uplink IP changes queued for next processing cycle: {}",
+                            describe_weights(&ips, &weights)
+                        );
+                    }
+                    reload::IpReload::Refuse(reason) => {
+                        warn!("refusing SIGHUP reload ({reason:?}); keeping current connections");
+                    }
+                }
+            }
+        }};
+    }
+    #[cfg(not(unix))]
+    macro_rules! read_ip_reload {
+        () => {{}};
+    }
+
+    // The pool a reload changes, borrowed from the loop's own state.
+    macro_rules! reload_pool {
+        () => {
+            ReloadPool {
+                connections: &mut connections,
+                conn_io: &mut conn_io,
+                reg: &mut reg,
+                seq_tracker: &mut seq_tracker,
+                last_selected_idx: &mut last_selected_idx,
+                reader_handles: &mut reader_handles,
+                packet_tx: &packet_tx,
+                binder: &binder,
+            }
+        };
     }
 
     // Use a macro to avoid duplicating the event loop for Unix/non-Unix
@@ -517,48 +593,21 @@ pub async fn run_sender_with_config(
                             subscription_hub.publish("stats", value).await;
                         }
 
-                        if let Some(changes) = pending_changes.take()
-                            && let Some(new_links) = changes.new_links
+                        if hup_deferred && !reload_dialer.busy() {
+                            hup_deferred = false;
+                            read_ip_reload!();
+                        }
                         {
-                            info!("applying queued connection changes: {} uplinks", new_links.len());
-                            let (previous_order, new_indices) = apply_connection_changes(
-                                &mut connections,
-                                &mut conn_io,
-                                &new_links,
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &mut last_selected_idx,
-                                &mut seq_tracker,
-                                &binder,
-                            ).await;
-                            reg.remap_connections(&previous_order, &connections);
-                            info!("connection changes applied successfully");
-                            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-                            housekeeping::register_reloaded_links(
-                                &mut connections,
-                                &conn_io,
-                                &mut reg,
-                                &new_indices,
-                                srtla_core::utils::now_ms(),
-                            ).await;
-                            // Bootstrap registration when a reload populated an
-                            // empty pool. `start_probing` self-guards (no-op once
-                            // probing has begun), so this only fires on the
-                            // empty-pool -> first-uplinks transition and never
-                            // disturbs an established bond's reload.
-                            if !connections.is_empty() {
-                                let probes = reg.start_probing(
-                                    &mut connections,
-                                    srtla_core::utils::now_ms(),
-                                );
-                                for (idx, pkt) in probes {
-                                    if let Some(conn) = connections.get(idx)
-                                        && let Some(io) = conn_io.get(&conn.conn_id)
-                                    {
-                                        let _ = io.send_control_padded(&pkt).await;
-                                    }
-                                }
-                            }
+                            let mut pool = reload_pool!();
+                            reload_tick(
+                                &mut reload_dialer,
+                                &reload_lookup,
+                                &reload_lookup_tx,
+                                &mut pool,
+                                &mut pending_changes,
+                                &mut rehome,
+                            )
+                            .await;
                         }
 
                         status_elapsed_ms = status_elapsed_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
@@ -584,6 +633,10 @@ pub async fn run_sender_with_config(
                         )
                         .await;
                     }
+                    Some(batch) = reload_lookup_rx.recv() => {
+                        let mut pool = reload_pool!();
+                        reload_answered(&mut reload_dialer, &mut pool, batch, &mut rehome).await;
+                    }
                     $($sighup_branch)*
                     _ = batch_flush_timer.tick() => {
                         flush_all_batches(&mut connections, &mut conn_io, &mut seq_tracker).await;
@@ -601,40 +654,13 @@ pub async fn run_sender_with_config(
             // bounded hash-mismatch retry can take up to 2 s. Holding the event
             // loop for that long would stall packet forwarding, so the read goes
             // to a spawned task and answers back through `bind_map_rx`.
-            if let Some((ips_path, sidecar, prior)) = link_source.read_args() {
-                let tx = bind_map_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(links::read_bind_map(ips_path, sidecar, prior).await);
-                });
+            if reload_dialer.busy() {
+                // Behind the inline lookups this signal would have waited for
+                // the reload and been read then, coalesced with any later one.
+                info!("deferring it until the running reload's receiver lookups answer");
+                hup_deferred = true;
             } else {
-                // Legacy reload guard: refuse a reload that resolves to zero
-                // usable IPs (missing, empty, or all-garbage file) and keep the
-                // current links up rather than queuing an empty list, which
-                // would tear down every connection. Mirrors the C sender.
-                match reload::analyze_ip_reload(ips_file) {
-                    reload::IpReload::Apply { ips, weights, first_invalid_line } => {
-                        if let Some(line) = first_invalid_line {
-                            warn!(
-                                "ips file has an invalid entry starting at line {line}; applying valid IPs only"
-                            );
-                        }
-                        pending_changes = Some(PendingConnectionChanges {
-                            new_links: Some(specs_from_ips(&ips, &weights)),
-                            receiver_host: receiver_host.to_string(),
-                            receiver_port,
-                        });
-                        info!(
-                            "uplink IP changes queued for next processing cycle: {}",
-                            describe_weights(&ips, &weights)
-                        );
-                    }
-                    reload::IpReload::Refuse(reason) => {
-                        warn!(
-                            "refusing SIGHUP reload ({reason:?}); keeping current connections"
-                        );
-                    }
-
-                }
+                read_ip_reload!();
             }
             let config_snap = config.snapshot();
             drain_packet_queue(
@@ -684,6 +710,139 @@ pub async fn run_sender_with_config(
 
     #[cfg(not(unix))]
     event_loop! {}
+}
+
+/// What a reload changes: the pool and the per-link state that follows it.
+struct ReloadPool<'a> {
+    connections: &'a mut SmallVec<srtla_core::connection::SrtlaConnection, 4>,
+    conn_io: &'a mut ConnIoMap,
+    reg: &'a mut SrtlaRegistrationManager,
+    seq_tracker: &'a mut SequenceTracker,
+    last_selected_idx: &'a mut Option<usize>,
+    reader_handles: &'a mut HashMap<ConnectionId, ReaderHandle>,
+    packet_tx: &'a tokio::sync::mpsc::UnboundedSender<uplink::UplinkPacket>,
+    binder: &'a Arc<dyn crate::net::UplinkBinder>,
+}
+
+impl ReloadPool<'_> {
+    fn fresh(&self, changes: &PendingConnectionChanges) -> SmallVec<connections::LookupKey, 4> {
+        fresh_lookup_keys(
+            self.connections,
+            self.conn_io,
+            changes.new_links.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+/// The housekeeping tick's reload step: take the queued reload, never
+/// awaiting a receiver lookup (see [`reload_dial`]). While another reload's
+/// lookups run, the queued one waits for them, as it waited behind the
+/// blocked loop.
+async fn reload_tick(
+    dialer: &mut reload_dial::ReloadDialer,
+    lookup: &dyn reload_dial::ReloadLookup,
+    tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
+    pool: &mut ReloadPool<'_>,
+    pending: &mut Option<PendingConnectionChanges>,
+    rehome: &mut RehomeGate,
+) {
+    if dialer.busy() {
+        return;
+    }
+    let Some(changes) = pending.take() else {
+        return;
+    };
+    if changes.new_links.is_none() {
+        return;
+    }
+    let fresh = pool.fresh(&changes);
+    match dialer.queue(changes, &fresh) {
+        reload_dial::ReloadStep::Apply(changes, dial) => apply_reload(pool, &changes, &dial).await,
+        reload_dial::ReloadStep::Resolve { host, port, keys } => {
+            info!(
+                "resolving {host} off the packet loop for {} new uplink(s)",
+                keys.len()
+            );
+            lookup.spawn(host, port, keys, tx.clone());
+        }
+    }
+    // No re-home between a reload's lookups and its apply, as behind the
+    // inline lookups.
+    rehome.hold(dialer.busy());
+}
+
+/// The event loop's handling of a reload's lookup answers: apply the reload
+/// that waited for them.
+async fn reload_answered(
+    dialer: &mut reload_dial::ReloadDialer,
+    pool: &mut ReloadPool<'_>,
+    batch: ResolvedLinks,
+    rehome: &mut RehomeGate,
+) {
+    if let Some((changes, dial)) = dialer.answer(batch) {
+        apply_reload(pool, &changes, &dial).await;
+    }
+    rehome.hold(dialer.busy());
+}
+
+/// Apply a reload to the pool and bring its fresh links into the bond:
+/// readers, the fast REG2 for links that join a live bond, and the first
+/// probe when the reload populated an empty pool.
+async fn apply_reload(
+    pool: &mut ReloadPool<'_>,
+    changes: &PendingConnectionChanges,
+    dial: &ReceiverAddr,
+) {
+    let new_links = changes.new_links.as_deref().unwrap_or_default();
+    info!(
+        "applying queued connection changes: {} uplinks",
+        new_links.len()
+    );
+    let (previous_order, new_indices) = apply_connection_changes(
+        pool.connections,
+        pool.conn_io,
+        new_links,
+        &changes.receiver_host,
+        changes.receiver_port,
+        dial,
+        pool.last_selected_idx,
+        pool.seq_tracker,
+        pool.binder,
+    )
+    .await;
+    pool.reg
+        .remap_connections(&previous_order, pool.connections);
+    info!("connection changes applied successfully");
+    sync_readers(
+        pool.connections,
+        pool.conn_io,
+        pool.reader_handles,
+        pool.packet_tx,
+    );
+    housekeeping::register_reloaded_links(
+        pool.connections,
+        pool.conn_io,
+        pool.reg,
+        &new_indices,
+        srtla_core::utils::now_ms(),
+    )
+    .await;
+    // Bootstrap registration when a reload populated an empty pool.
+    // `start_probing` self-guards (no-op once probing has begun), so this only
+    // fires on the empty-pool -> first-uplinks transition and never disturbs an
+    // established bond's reload.
+    if !pool.connections.is_empty() {
+        let probes = pool
+            .reg
+            .start_probing(pool.connections, srtla_core::utils::now_ms());
+        for (idx, pkt) in probes {
+            if let Some(conn) = pool.connections.get(idx)
+                && let Some(io) = pool.conn_io.get(&conn.conn_id)
+            {
+                let _ = io.send_control_padded(&pkt).await;
+            }
+        }
+    }
 }
 
 /// The ADR-003 identity echo for every live uplink, keyed by `conn_id`.
@@ -754,6 +913,194 @@ pub async fn read_weighted_ip_list(path: &str) -> Result<(SmallVec<IpAddr, 4>, S
             Ok((ips, weights))
         }
         reload::IpReload::Refuse(_) => Ok((SmallVec::new(), SmallVec::new())),
+    }
+}
+
+#[cfg(test)]
+mod reload_loop_tests {
+    //! The event loop's reload arms, driven with a lookup that only records
+    //! what it was asked: a reload must never resolve on the loop.
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::net::{SourceIpBinder, UplinkSpec};
+    use crate::sender::connections::{LookupKey, lookup_key};
+    use crate::sender::rehome::RehomeGate;
+    use crate::test_helpers::{create_test_conn_io_map, create_test_connection};
+
+    #[derive(Default)]
+    struct RecordingLookup {
+        asked: Mutex<Vec<Vec<LookupKey>>>,
+    }
+
+    impl reload_dial::ReloadLookup for RecordingLookup {
+        fn spawn(
+            &self,
+            _host: String,
+            _port: u16,
+            keys: Vec<LookupKey>,
+            _tx: tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
+        ) {
+            self.asked.lock().unwrap().push(keys);
+        }
+    }
+
+    struct Loop {
+        connections: SmallVec<srtla_core::connection::SrtlaConnection, 4>,
+        conn_io: ConnIoMap,
+        reg: SrtlaRegistrationManager,
+        seq_tracker: SequenceTracker,
+        last_selected_idx: Option<usize>,
+        reader_handles: HashMap<ConnectionId, ReaderHandle>,
+        packet_tx: tokio::sync::mpsc::UnboundedSender<uplink::UplinkPacket>,
+        binder: Arc<dyn crate::net::UplinkBinder>,
+        dialer: reload_dial::ReloadDialer,
+        lookup: RecordingLookup,
+        tx: tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
+        pending: Option<PendingConnectionChanges>,
+        rehome: RehomeGate,
+    }
+
+    fn uplink(last: u8) -> UplinkSpec {
+        UplinkSpec::unmapped(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)))
+    }
+
+    fn remote(last: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)), 9)
+    }
+
+    impl Loop {
+        /// One live link on 127.0.0.10.
+        async fn new() -> Self {
+            let mut conn = create_test_connection().await;
+            conn.local_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+            let mut connections = SmallVec::new();
+            connections.push(conn);
+            let conn_io = create_test_conn_io_map(&connections);
+            let (packet_tx, _) = uplink::create_uplink_channel();
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                connections,
+                conn_io,
+                reg: SrtlaRegistrationManager::new(),
+                seq_tracker: SequenceTracker::new(),
+                last_selected_idx: None,
+                reader_handles: HashMap::new(),
+                packet_tx,
+                binder: Arc::new(SourceIpBinder),
+                dialer: reload_dial::ReloadDialer::new(),
+                lookup: RecordingLookup::default(),
+                tx,
+                pending: None,
+                rehome: RehomeGate::new(true),
+            }
+        }
+
+        /// The live link plus `extra`, to a hostname that never resolves.
+        fn reload(&self, extra: &[u8]) -> PendingConnectionChanges {
+            let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
+            links.push(self.conn_io[&self.connections[0].conn_id].spec.clone());
+            links.extend(extra.iter().map(|&l| uplink(l)));
+            PendingConnectionChanges {
+                new_links: Some(links),
+                receiver_host: "receiver.invalid".into(),
+                receiver_port: 9,
+            }
+        }
+
+        fn asked(&self) -> Vec<Vec<LookupKey>> {
+            self.lookup.asked.lock().unwrap().clone()
+        }
+
+        fn pool(&mut self) -> ReloadPool<'_> {
+            ReloadPool {
+                connections: &mut self.connections,
+                conn_io: &mut self.conn_io,
+                reg: &mut self.reg,
+                seq_tracker: &mut self.seq_tracker,
+                last_selected_idx: &mut self.last_selected_idx,
+                reader_handles: &mut self.reader_handles,
+                packet_tx: &self.packet_tx,
+                binder: &self.binder,
+            }
+        }
+
+        async fn tick(&mut self) {
+            let mut dialer = std::mem::take(&mut self.dialer);
+            let lookup = std::mem::take(&mut self.lookup);
+            let mut pending = self.pending.take();
+            let tx = self.tx.clone();
+            let mut rehome = std::mem::replace(&mut self.rehome, RehomeGate::new(true));
+            reload_tick(
+                &mut dialer,
+                &lookup,
+                &tx,
+                &mut self.pool(),
+                &mut pending,
+                &mut rehome,
+            )
+            .await;
+            self.rehome = rehome;
+            self.dialer = dialer;
+            self.lookup = lookup;
+            self.pending = pending;
+        }
+
+        async fn answered(&mut self, answers: &[(u8, SocketAddr)]) {
+            let batch = answers
+                .iter()
+                .map(|(l, a)| (lookup_key(&uplink(*l)), Ok(*a)))
+                .collect();
+            let mut dialer = std::mem::take(&mut self.dialer);
+            let mut rehome = std::mem::replace(&mut self.rehome, RehomeGate::new(true));
+            reload_answered(&mut dialer, &mut self.pool(), batch, &mut rehome).await;
+            self.rehome = rehome;
+            self.dialer = dialer;
+        }
+    }
+
+    /// The fix itself: the reload hands the new link's lookup to the lookup
+    /// thread and leaves the pool as it is until the answer arrives.
+    #[tokio::test]
+    async fn a_reload_with_a_new_link_never_resolves_on_the_loop() {
+        let mut lp = Loop::new().await;
+        lp.pending = Some(lp.reload(&[1]));
+        lp.tick().await;
+        assert_eq!(lp.asked(), vec![vec![lookup_key(&uplink(1))]]);
+        assert_eq!(lp.connections.len(), 1);
+        assert!(lp.dialer.busy());
+        assert!(lp.rehome.is_held(), "re-home waits for the reload");
+
+        lp.answered(&[(1, remote(1))]).await;
+        assert_eq!(lp.connections.len(), 2);
+        assert_eq!(lp.conn_io[&lp.connections[1].conn_id].remote, remote(1));
+        assert!(!lp.dialer.busy());
+        assert!(!lp.rehome.is_held());
+    }
+
+    /// A reload queued while another's lookups run waits for it, as it waited
+    /// behind the blocked loop: the first reload's links are installed with
+    /// their answers, and only then is the newer one looked at, against the
+    /// pool the first one left.
+    // A second loopback source (127.0.0.2) exists only on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reload_queued_while_lookups_run_waits_for_them() {
+        let mut lp = Loop::new().await;
+        lp.pending = Some(lp.reload(&[1]));
+        lp.tick().await;
+        lp.pending = Some(lp.reload(&[1, 2]));
+        lp.tick().await;
+        assert_eq!(lp.asked().len(), 1);
+        assert!(lp.pending.is_some());
+
+        lp.answered(&[(1, remote(1))]).await;
+        assert_eq!(lp.connections.len(), 2);
+        lp.tick().await;
+        assert_eq!(lp.asked()[1], vec![lookup_key(&uplink(2))]);
+        lp.answered(&[(2, remote(2))]).await;
+        assert_eq!(lp.connections.len(), 3);
     }
 }
 

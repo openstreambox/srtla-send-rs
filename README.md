@@ -239,8 +239,9 @@ The control dialect is upstream's JSON-RPC 2.0 exactly as documented in [docs/CO
 - The local `SRT_LISTEN_PORT` listener is bound before the IP list is read and before any uplink is dialed, so an encoder that connects immediately after spawn never hits a closed port.
 - A missing, empty, or all-invalid `BIND_IPS_FILE` at startup is not fatal: the sender starts with no uplinks and waits for a `SIGHUP`.
 - A `SIGHUP` reload that resolves to zero valid source IPs is refused with a specific log line and the existing links keep running.
+- A `SIGHUP` reload never waits for a receiver lookup on the forwarding loop. Each link it adds or re-creates still gets a lookup of its own and dials the first answer, and a failed lookup still leaves that link out, but the lookups run on a thread of their own while the existing links keep sending, and the reload is applied once they answer. A `SIGHUP` that arrives while lookups run is read once that reload is applied (coalesced with any later one, as before), and a whole-bond re-home waits for it too, as both waited behind the blocked loop. A reload that adds no link, or one to an IP-literal receiver, is applied at once.
 - `SIGTERM`/`SIGINT` exit `0` promptly and remove the stats file.
-- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a lookup already in progress still finishes first. Any other signal that arrives during startup is handled once startup finishes.
+- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a startup lookup already in progress still finishes first. A reload's lookups run on a thread of their own and do not delay the exit (unless no thread could be started, when they fall back to the blocking pool the exit waits for). Any other signal that arrives during startup is handled once startup finishes.
 - Control-plane frames (keepalive, REG1/REG2) are zero-padded to at least 32 bytes so carrier NATs do not drop them. Data is never padded.
 
 ### CI and packaging
@@ -379,6 +380,8 @@ Send SIGHUP to trigger an IP list reload without restarting:
 ```bash
 kill -HUP <pid_of_srtla_send>
 ```
+
+Links that stay in the list keep their sockets and registration. Links that are added, or whose socket has to be re-created, resolve the receiver off the forwarding loop, so the other links keep sending while DNS is slow or down.
 
 On Windows this arm is disabled; restart the process after editing the IP list.
 
