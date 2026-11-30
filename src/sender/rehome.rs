@@ -40,10 +40,9 @@
 //! Re-home rebuilds whatever uplinks the bond currently has, so it always runs
 //! against the local-IP set that the last accepted reload installed. In the
 //! other direction, a reload that lands *after* a re-home dials any newly added
-//! uplink at the first answer of its own lookup (made off the event loop by
-//! [`super::reload_dial`], as [`crate::net::resolve_remote`] would; a lookup
-//! that began before the re-home is replaced by the address the bond moved
-//! to, where the inline path's re-home would have moved that link) —
+//! uplink at the first answer of its own lookup, as [`crate::net::resolve_remote`]
+//! picks it (made off the event loop by [`super::reload_dial`], which holds
+//! re-home until the reload is applied) —
 //! the same deterministic pick this module makes — so the added link joins the
 //! bond at the address the bond just moved to. Neither order can leave uplinks
 //! split across two receivers.
@@ -77,10 +76,6 @@ pub const REHOME_MIN_INTERVAL_MS: u64 = 60_000;
 /// dead here, which is why blocking the tick at all is acceptable — but only
 /// briefly.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// How many times the bond has been re-homed, and where the latest re-home
-/// moved it ([`RehomeGate::epoch`]).
-pub type RehomeEpoch = (u64, Option<SocketAddr>);
 
 /// Addresses a receiver hostname currently answers with.
 pub type ResolvedAddrs = SmallVec<SocketAddr, 4>;
@@ -137,8 +132,8 @@ pub struct RehomeGate {
     /// is a published JSON/Prometheus contract and this counter is not worth
     /// widening it for.
     rehomes: u64,
-    /// Where the latest re-home moved the bond.
-    rehomed_to: Option<SocketAddr>,
+    /// A reload's receiver lookups are pending (see [`super::reload_dial`]).
+    held: bool,
 }
 
 impl RehomeGate {
@@ -148,21 +143,23 @@ impl RehomeGate {
             resolver: Arc::new(DnsResolver),
             last_probe_ms: None,
             rehomes: 0,
-            rehomed_to: None,
+            held: false,
         }
     }
 
-    /// How many times the bond has been re-homed, and where the latest
-    /// re-home moved it. A reload's lookups that began before a re-home may
-    /// name the address the bond left (see [`super::reload_dial`]).
-    pub fn epoch(&self) -> RehomeEpoch {
-        (self.rehomes, self.rehomed_to)
+    /// Hold re-home while a reload's receiver lookups are pending. The inline
+    /// path resolved a reload on the event loop, so no re-home could run
+    /// between a reload's lookups and its apply; the off-loop lookups keep
+    /// that order: the reload's links are installed first and a re-home that
+    /// follows moves them with the rest of the pool.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Claim this tick's probe slot, or report that the rate limit (or the
     /// opt-out) forbids one. Pure aside from the stamp it records.
     fn claim_probe(&mut self, now: u64) -> bool {
-        if !self.enabled {
+        if !self.enabled || self.held {
             return false;
         }
         if let Some(last) = self.last_probe_ms
@@ -185,7 +182,7 @@ impl RehomeGate {
             resolver,
             last_probe_ms: None,
             rehomes: 0,
-            rehomed_to: None,
+            held: false,
         }
     }
 
@@ -313,7 +310,6 @@ pub(super) async fn try_rehome(
     )
     .await;
     gate.rehomes = gate.rehomes.saturating_add(1);
-    gate.rehomed_to = Some(new_remote);
     true
 }
 
@@ -543,7 +539,6 @@ mod tests {
         assert!(run_try_rehome(&mut bond, &mut gate, t0).await);
         assert_eq!(bond.remotes(), vec![new], "every uplink moved together");
         assert_eq!(gate.rehome_count(), 1);
-        assert_eq!(gate.epoch(), (1, Some(new)));
 
         // Still drifting (the stub would answer again), but inside the window.
         assert!(!run_try_rehome(&mut bond, &mut gate, t0 + 1_000).await);
@@ -626,5 +621,16 @@ mod tests {
             bond.connections.len(),
             "every re-homed uplink gets a fresh reader"
         );
+    }
+
+    /// While a reload's lookups are pending, re-home waits, as it did while
+    /// the inline path resolved on the loop, and spends no probe slot.
+    #[test]
+    fn a_held_gate_never_probes_and_keeps_its_slot() {
+        let mut gate = RehomeGate::new(true);
+        gate.hold(true);
+        assert!(!gate.claim_probe(1_000));
+        gate.hold(false);
+        assert!(gate.claim_probe(1_000));
     }
 }

@@ -482,6 +482,9 @@ pub async fn run_sender_with_config(
                     }
                     _ = housekeeping_timer.tick() => {
                         let classic = config.mode().is_classic();
+                        // No re-home between a reload's lookups and its apply,
+                        // as behind the inline lookups (see `reload_dial`).
+                        rehome.hold(reload_dialer.busy());
                         if let Err(err) = handle_housekeeping(
                             &mut connections,
                             &mut conn_io,
@@ -542,15 +545,14 @@ pub async fn run_sender_with_config(
                             subscription_hub.publish("stats", value).await;
                         }
 
-                        if let Some(changes) = pending_changes.take() {
+                        {
                             let mut pool = reload_pool!();
-                            reload_queued(
+                            reload_tick(
                                 &mut reload_dialer,
                                 &reload_lookup,
                                 &reload_lookup_tx,
                                 &mut pool,
-                                changes,
-                                rehome.epoch(),
+                                &mut pending_changes,
                             )
                             .await;
                         }
@@ -580,16 +582,7 @@ pub async fn run_sender_with_config(
                     }
                     Some(batch) = reload_lookup_rx.recv() => {
                         let mut pool = reload_pool!();
-                        reload_answered(
-                            &mut reload_dialer,
-                            &reload_lookup,
-                            &reload_lookup_tx,
-                            &mut pool,
-                            &mut pending_changes,
-                            batch,
-                            rehome.epoch(),
-                        )
-                        .await;
+                        reload_answered(&mut reload_dialer, &mut pool, batch).await;
                     }
                     $($sighup_branch)*
                     _ = batch_flush_timer.tick() => {
@@ -715,49 +708,28 @@ impl ReloadPool<'_> {
     }
 }
 
-/// The event loop's handling of a queued reload: never awaits a receiver
-/// lookup (see [`reload_dial`]).
-async fn reload_queued(
-    dialer: &mut reload_dial::ReloadDialer,
-    lookup: &dyn reload_dial::ReloadLookup,
-    tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
-    pool: &mut ReloadPool<'_>,
-    changes: PendingConnectionChanges,
-    epoch: rehome::RehomeEpoch,
-) {
-    if changes.new_links.is_none() {
-        return;
-    }
-    let fresh = pool.fresh(&changes);
-    let step = dialer.queue(changes, &fresh, epoch);
-    reload_step(step, lookup, tx, pool).await;
-}
-
-/// The event loop's handling of a lookup batch's answer. A reload queued since
-/// the last tick is newer than the one waiting, so it takes its place first.
-async fn reload_answered(
+/// The housekeeping tick's reload step: take the queued reload, never
+/// awaiting a receiver lookup (see [`reload_dial`]). While another reload's
+/// lookups run, the queued one waits for them, as it waited behind the
+/// blocked loop.
+async fn reload_tick(
     dialer: &mut reload_dial::ReloadDialer,
     lookup: &dyn reload_dial::ReloadLookup,
     tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
     pool: &mut ReloadPool<'_>,
     pending: &mut Option<PendingConnectionChanges>,
-    batch: ResolvedLinks,
-    epoch: rehome::RehomeEpoch,
 ) {
-    if let Some(newer) = pending.take() {
-        reload_queued(dialer, lookup, tx, pool, newer, epoch).await;
+    if dialer.busy() {
+        return;
     }
-    let step = dialer.answer(batch, epoch, |waiting| pool.fresh(waiting));
-    reload_step(step, lookup, tx, pool).await;
-}
-
-async fn reload_step(
-    step: reload_dial::ReloadStep,
-    lookup: &dyn reload_dial::ReloadLookup,
-    tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
-    pool: &mut ReloadPool<'_>,
-) {
-    match step {
+    let Some(changes) = pending.take() else {
+        return;
+    };
+    if changes.new_links.is_none() {
+        return;
+    }
+    let fresh = pool.fresh(&changes);
+    match dialer.queue(changes, &fresh) {
         reload_dial::ReloadStep::Apply(changes, dial) => apply_reload(pool, &changes, &dial).await,
         reload_dial::ReloadStep::Resolve { host, port, keys } => {
             info!(
@@ -766,10 +738,18 @@ async fn reload_step(
             );
             lookup.spawn(host, port, keys, tx.clone());
         }
-        reload_dial::ReloadStep::Wait => {
-            info!("uplink changes wait for the receiver lookup already running");
-        }
-        reload_dial::ReloadStep::Idle => {}
+    }
+}
+
+/// The event loop's handling of a reload's lookup answers: apply the reload
+/// that waited for them.
+async fn reload_answered(
+    dialer: &mut reload_dial::ReloadDialer,
+    pool: &mut ReloadPool<'_>,
+    batch: ResolvedLinks,
+) {
+    if let Some((changes, dial)) = dialer.answer(batch) {
+        apply_reload(pool, &changes, &dial).await;
     }
 }
 
@@ -998,8 +978,8 @@ mod reload_loop_tests {
             self.lookup.asked.lock().unwrap().clone()
         }
 
-        async fn queued(&mut self, changes: PendingConnectionChanges, epoch: rehome::RehomeEpoch) {
-            let mut pool = ReloadPool {
+        fn pool(&mut self) -> ReloadPool<'_> {
+            ReloadPool {
                 connections: &mut self.connections,
                 conn_io: &mut self.conn_io,
                 reg: &mut self.reg,
@@ -1008,95 +988,68 @@ mod reload_loop_tests {
                 reader_handles: &mut self.reader_handles,
                 packet_tx: &self.packet_tx,
                 binder: &self.binder,
-            };
-            reload_queued(
-                &mut self.dialer,
-                &self.lookup,
-                &self.tx,
-                &mut pool,
-                changes,
-                epoch,
-            )
-            .await;
+            }
         }
 
-        async fn answered(&mut self, answers: &[(u8, SocketAddr)], epoch: rehome::RehomeEpoch) {
+        async fn tick(&mut self) {
+            let mut dialer = std::mem::take(&mut self.dialer);
+            let lookup = std::mem::take(&mut self.lookup);
+            let mut pending = self.pending.take();
+            let tx = self.tx.clone();
+            reload_tick(&mut dialer, &lookup, &tx, &mut self.pool(), &mut pending).await;
+            self.dialer = dialer;
+            self.lookup = lookup;
+            self.pending = pending;
+        }
+
+        async fn answered(&mut self, answers: &[(u8, SocketAddr)]) {
             let batch = answers
                 .iter()
                 .map(|(l, a)| (lookup_key(&uplink(*l)), Ok(*a)))
                 .collect();
-            let mut pool = ReloadPool {
-                connections: &mut self.connections,
-                conn_io: &mut self.conn_io,
-                reg: &mut self.reg,
-                seq_tracker: &mut self.seq_tracker,
-                last_selected_idx: &mut self.last_selected_idx,
-                reader_handles: &mut self.reader_handles,
-                packet_tx: &self.packet_tx,
-                binder: &self.binder,
-            };
-            reload_answered(
-                &mut self.dialer,
-                &self.lookup,
-                &self.tx,
-                &mut pool,
-                &mut self.pending,
-                batch,
-                epoch,
-            )
-            .await;
+            let mut dialer = std::mem::take(&mut self.dialer);
+            reload_answered(&mut dialer, &mut self.pool(), batch).await;
+            self.dialer = dialer;
         }
     }
 
-    /// The fix itself: the reload arm hands the new link's lookup to the
-    /// lookup thread and leaves the pool as it is until the answer arrives.
+    /// The fix itself: the reload hands the new link's lookup to the lookup
+    /// thread and leaves the pool as it is until the answer arrives.
     #[tokio::test]
     async fn a_reload_with_a_new_link_never_resolves_on_the_loop() {
         let mut lp = Loop::new().await;
-        let changes = lp.reload(&[1]);
-        lp.queued(changes, (0, None)).await;
+        lp.pending = Some(lp.reload(&[1]));
+        lp.tick().await;
         assert_eq!(lp.asked(), vec![vec![lookup_key(&uplink(1))]]);
         assert_eq!(lp.connections.len(), 1);
+        assert!(lp.dialer.busy());
 
-        lp.answered(&[(1, remote(1))], (0, None)).await;
+        lp.answered(&[(1, remote(1))]).await;
         assert_eq!(lp.connections.len(), 2);
         assert_eq!(lp.conn_io[&lp.connections[1].conn_id].remote, remote(1));
-        assert_eq!(lp.asked().len(), 1);
+        assert!(!lp.dialer.busy());
     }
 
-    /// A reload queued before the answer takes the waiting one's place: the
-    /// running batch's answer does not count for it, it gets lookups of its
-    /// own, and then both new links join.
+    /// A reload queued while another's lookups run waits for it, as it waited
+    /// behind the blocked loop: the first reload's links are installed with
+    /// their answers, and only then is the newer one looked at, against the
+    /// pool the first one left.
     #[tokio::test]
-    async fn a_reload_queued_before_the_answer_takes_the_waiting_ones_place() {
+    async fn a_reload_queued_while_lookups_run_waits_for_them() {
         let mut lp = Loop::new().await;
-        let first = lp.reload(&[1]);
-        lp.queued(first, (0, None)).await;
+        lp.pending = Some(lp.reload(&[1]));
+        lp.tick().await;
         lp.pending = Some(lp.reload(&[1, 2]));
-        lp.answered(&[(1, remote(1))], (0, None)).await;
-        assert_eq!(lp.asked().len(), 2);
-        assert_eq!(
-            lp.asked()[1],
-            vec![lookup_key(&uplink(1)), lookup_key(&uplink(2))]
-        );
-        assert_eq!(lp.connections.len(), 1);
-
-        lp.answered(&[(1, remote(1)), (2, remote(2))], (0, None))
-            .await;
-        assert_eq!(lp.connections.len(), 3);
-    }
-
-    /// A batch that began before a re-home dials where the re-home moved the
-    /// pool, as the inline path's re-home would have moved the link.
-    #[tokio::test]
-    async fn a_rehome_during_the_lookup_sends_the_link_where_the_bond_moved() {
-        let mut lp = Loop::new().await;
-        let changes = lp.reload(&[1]);
-        lp.queued(changes, (0, None)).await;
-        lp.answered(&[(1, remote(1))], (1, Some(remote(5)))).await;
+        lp.tick().await;
         assert_eq!(lp.asked().len(), 1);
+        assert!(lp.pending.is_some());
+
+        lp.answered(&[(1, remote(1))]).await;
         assert_eq!(lp.connections.len(), 2);
-        assert_eq!(lp.conn_io[&lp.connections[1].conn_id].remote, remote(5));
+        lp.tick().await;
+        assert_eq!(lp.asked()[1], vec![lookup_key(&uplink(2))]);
+        lp.answered(&[(2, remote(2))]).await;
+        assert_eq!(lp.connections.len(), 3);
     }
 }
 
