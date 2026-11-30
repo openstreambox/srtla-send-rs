@@ -98,10 +98,12 @@
   source IPs is refused with a specific log and the stream keeps running on the
   existing links (`src/sender/reload.rs`). A reload never looks the receiver up on
   the packet loop: a fresh socket joins an address the bond's live links already
-  use (its own family first); with no live link a hostname is resolved on a
-  detached thread and the reload is applied when it answers (a newer reload takes
-  the waiting one's place; a failed lookup falls back to the pool's pinned
-  addresses, else fails the new links as before). `reload_receiver`,
+  use (staying links first, its own family first); with no live link a hostname
+  is resolved on a detached thread and the reload is applied when it answers (a
+  newer reload takes the waiting one's place; new links keep a pinned address the
+  answer still lists, re-home's drift rule; a failed lookup falls back to the
+  pinned addresses, else fails the new links as before). A reload that needs no
+  fresh socket is applied at once. `reload_receiver`,
   `src/sender/connections.rs`; `src/sender/reload_dial.rs`. Startup still
   resolves per uplink.
 - **IPs-file lines may carry an optional upstream weight, `<ip> <weight>`** (integer

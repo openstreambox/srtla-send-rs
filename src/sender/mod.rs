@@ -532,6 +532,7 @@ pub async fn run_sender_with_config(
                             let bond = reload_receiver(
                                 &connections,
                                 &conn_io,
+                                changes.new_links.as_deref().unwrap_or_default(),
                                 &changes.receiver_host,
                                 changes.receiver_port,
                                 srtla_core::utils::now_ms(),
@@ -596,40 +597,56 @@ pub async fn run_sender_with_config(
                     }
                     Some(answer) = reload_lookup_rx.recv() => {
                         let now = srtla_core::utils::now_ms();
-                        let bond = reload_receiver(
-                            &connections,
-                            &conn_io,
-                            receiver_host,
-                            receiver_port,
-                            now,
-                        );
                         // A reload queued since the last tick is newer than
                         // the one waiting: it takes its place (or, with a
                         // live bond, is applied and drops it) before the
                         // answer is used.
                         if let Some(newer) = pending_changes.take()
                             && newer.new_links.is_some()
-                            && let reload_dial::ReloadStep::Apply(changes, dial) =
-                                reload_dialer.queue(newer, bond.clone())
                         {
-                            apply_reload(
-                                &mut connections,
-                                &mut conn_io,
-                                &mut reg,
-                                &mut seq_tracker,
-                                &mut last_selected_idx,
-                                &mut reader_handles,
-                                &packet_tx,
-                                &binder,
-                                changes.new_links.as_deref().unwrap_or_default(),
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &dial,
-                            )
-                            .await;
+                            let bond = reload_receiver(
+                                &connections,
+                                &conn_io,
+                                newer.new_links.as_deref().unwrap_or_default(),
+                                receiver_host,
+                                receiver_port,
+                                now,
+                            );
+                            if let reload_dial::ReloadStep::Apply(changes, dial) =
+                                reload_dialer.queue(newer, bond)
+                            {
+                                apply_reload(
+                                    &mut connections,
+                                    &mut conn_io,
+                                    &mut reg,
+                                    &mut seq_tracker,
+                                    &mut last_selected_idx,
+                                    &mut reader_handles,
+                                    &packet_tx,
+                                    &binder,
+                                    changes.new_links.as_deref().unwrap_or_default(),
+                                    &changes.receiver_host,
+                                    changes.receiver_port,
+                                    &dial,
+                                )
+                                .await;
+                            }
                         }
-                        let pinned = connections::pinned_remotes(&connections, &conn_io);
-                        if let Some((changes, dial)) = reload_dialer.answer(answer, bond, pinned) {
+                        let applied = reload_dialer.answer(answer, |waiting| {
+                            let links = waiting.new_links.as_deref().unwrap_or_default();
+                            (
+                                reload_receiver(
+                                    &connections,
+                                    &conn_io,
+                                    links,
+                                    receiver_host,
+                                    receiver_port,
+                                    now,
+                                ),
+                                connections::pinned_remotes(&connections, &conn_io, links),
+                            )
+                        });
+                        if let Some((changes, dial)) = applied {
                             apply_reload(
                                 &mut connections,
                                 &mut conn_io,

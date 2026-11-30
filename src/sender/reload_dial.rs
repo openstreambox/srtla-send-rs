@@ -64,20 +64,35 @@ impl ReloadDialer {
     }
 
     /// The off-loop lookup answered. Returns the reload to apply now, if one
-    /// is still waiting. A bond that came alive meanwhile wins over the
-    /// answer, so new links never split from it; `pinned` (every address the
-    /// pool's links use) stands in for a failed lookup.
+    /// is still waiting. `context` gives, for the waiting reload, what
+    /// [`super::connections::reload_receiver`] and
+    /// [`super::connections::pinned_remotes`] say now.
+    ///
+    /// A bond that came alive meanwhile wins over the answer, so new links
+    /// never split from it. Otherwise new links stay on the addresses the
+    /// pool is pinned to that the answer still lists, the rule re-home uses
+    /// to tell a moved receiver from a reordered answer: a bond re-homed a
+    /// moment ago is not split by a round-robin answer, while a dead bond on
+    /// an address the name no longer lists follows the answer. A failed
+    /// lookup falls back to the pinned addresses.
     pub fn answer(
         &mut self,
         answer: Result<ReceiverAddrs, String>,
-        bond: Option<ReceiverAddrs>,
-        pinned: ReceiverAddrs,
+        context: impl FnOnce(&PendingConnectionChanges) -> (Option<ReceiverAddrs>, ReceiverAddrs),
     ) -> Option<(PendingConnectionChanges, ReceiverAddr)> {
         self.in_flight = false;
         let changes = self.waiting.take()?;
+        let (bond, pinned) = context(&changes);
         let dial = match (bond, answer) {
             (Some(remotes), _) => ReceiverAddr::Known(remotes),
-            (None, Ok(answer)) if !answer.is_empty() => ReceiverAddr::Known(answer),
+            (None, Ok(answer)) if !answer.is_empty() => {
+                let kept: ReceiverAddrs = pinned
+                    .iter()
+                    .filter(|remote| answer.contains(remote))
+                    .copied()
+                    .collect();
+                ReceiverAddr::Known(if kept.is_empty() { answer } else { kept })
+            }
             (None, Ok(_)) => fallback(
                 format!("no DNS result for {}", changes.receiver_host),
                 pinned,
@@ -175,7 +190,7 @@ mod tests {
         }
         assert!(
             dialer
-                .answer(Ok(addrs(&[addr(9)])), None, addrs(&[]))
+                .answer(Ok(addrs(&[addr(9)])), |_| (None, addrs(&[])))
                 .is_none()
         );
     }
@@ -196,7 +211,7 @@ mod tests {
         ));
 
         let (c, dial) = dialer
-            .answer(Ok(addrs(&[addr(7), addr(8)])), None, addrs(&[]))
+            .answer(Ok(addrs(&[addr(7), addr(8)])), |_| (None, addrs(&[])))
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(7), addr(8)])));
         assert_eq!(link_ips(&c), vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
@@ -213,13 +228,13 @@ mod tests {
         let mut dialer = ReloadDialer::new();
         let _ = dialer.queue(changes(&[1]), None);
         let (_, dial) = dialer
-            .answer(Err("dns lookup".into()), None, addrs(&[]))
+            .answer(Err("dns lookup".into()), |_| (None, addrs(&[])))
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Failed("dns lookup".into()));
 
         let _ = dialer.queue(changes(&[1]), None);
         let (_, dial) = dialer
-            .answer(Ok(addrs(&[])), None, addrs(&[]))
+            .answer(Ok(addrs(&[])), |_| (None, addrs(&[])))
             .expect("waiting reload");
         assert_eq!(
             dial,
@@ -232,9 +247,52 @@ mod tests {
         let mut dialer = ReloadDialer::new();
         let _ = dialer.queue(changes(&[1]), None);
         let (_, dial) = dialer
-            .answer(Err("dns lookup".into()), None, addrs(&[addr(1), addr(2)]))
+            .answer(Err("dns lookup".into()), |_| {
+                (None, addrs(&[addr(1), addr(2)]))
+            })
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(1), addr(2)])));
+    }
+
+    /// The re-home rule: an answer that still lists a pinned address is a
+    /// reordered answer, not a move, so new links stay with the bond (a bond
+    /// re-homed a moment ago is not split by round-robin DNS).
+    #[test]
+    fn an_answer_that_still_lists_a_pinned_address_keeps_new_links_there() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), None);
+        let (_, dial) = dialer
+            .answer(Ok(addrs(&[addr(7), addr(2)])), |_| {
+                (None, addrs(&[addr(1), addr(2)]))
+            })
+            .expect("waiting reload");
+        assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(2)])));
+    }
+
+    /// A dead bond on an address the name no longer lists follows the answer.
+    #[test]
+    fn an_answer_without_any_pinned_address_moves_new_links_to_it() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), None);
+        let (_, dial) = dialer
+            .answer(Ok(addrs(&[addr(7)])), |_| (None, addrs(&[addr(1)])))
+            .expect("waiting reload");
+        assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(7)])));
+    }
+
+    /// The context is asked about the reload that is actually applied: the
+    /// newest one queued while the lookup ran.
+    #[test]
+    fn the_context_sees_the_reload_that_is_applied() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), None);
+        let _ = dialer.queue(changes(&[2]), None);
+        let mut seen = Vec::new();
+        let _ = dialer.answer(Ok(addrs(&[addr(7)])), |c| {
+            seen = link_ips(c);
+            (None, addrs(&[]))
+        });
+        assert_eq!(seen, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]);
     }
 
     #[test]
@@ -242,17 +300,17 @@ mod tests {
         let mut dialer = ReloadDialer::new();
         let _ = dialer.queue(changes(&[1]), None);
         let (_, dial) = dialer
-            .answer(Ok(addrs(&[addr(7)])), Some(addrs(&[addr(1)])), addrs(&[]))
+            .answer(Ok(addrs(&[addr(7)])), |_| {
+                (Some(addrs(&[addr(1)])), addrs(&[]))
+            })
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(1)])));
 
         let _ = dialer.queue(changes(&[1]), None);
         let (_, dial) = dialer
-            .answer(
-                Err("dns lookup".into()),
-                Some(addrs(&[addr(1)])),
-                addrs(&[]),
-            )
+            .answer(Err("dns lookup".into()), |_| {
+                (Some(addrs(&[addr(1)])), addrs(&[]))
+            })
             .expect("waiting reload");
         assert_eq!(dial, ReceiverAddr::Known(addrs(&[addr(1)])));
     }
@@ -268,7 +326,7 @@ mod tests {
         // The lookup still answers later; nothing is left to apply.
         assert!(
             dialer
-                .answer(Ok(addrs(&[addr(7)])), None, addrs(&[]))
+                .answer(Ok(addrs(&[addr(7)])), |_| (None, addrs(&[])))
                 .is_none()
         );
         // And it is no longer in flight.
