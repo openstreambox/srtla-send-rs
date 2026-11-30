@@ -99,7 +99,8 @@
   existing links (`src/sender/reload.rs`). A reload never resolves the receiver on
   the forwarding loop: each fresh socket still gets its own lookup and the first
   answer, made on a detached thread, and the reload applies when they answer (a
-  newer reload and re-home wait for that, as behind the blocked loop);
+  SIGHUP in the meantime is read afterwards, and re-home waits, as behind the
+  blocked loop);
   one with no fresh socket or an IP-literal receiver applies at once
   (`src/sender/reload_dial.rs`).
 - **IPs-file lines may carry an optional upstream weight, `<ip> <weight>`** (integer

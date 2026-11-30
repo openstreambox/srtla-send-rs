@@ -15,7 +15,7 @@ use super::uplink::{ConnIo, ConnIoMap};
 use crate::bind_map::EffectiveLink;
 use crate::net::{
     BatchUdpSocket, EgressLifecycle, RouteHealth, SocketKey, SystemIfaceResolver, UplinkBinder,
-    UplinkSpec, create_uplink_socket, resolve_remote, resolve_remote_all,
+    UplinkSpec, create_uplink_socket, resolve_remote,
 };
 
 #[derive(Debug)]
@@ -624,14 +624,18 @@ pub(super) fn receiver_moved(current: &[SocketAddr], fresh: &[SocketAddr]) -> bo
 ///
 /// Runs detached so a slow or hanging resolver cannot delay the reconnect it was
 /// triggered by — the reconnect is on the housekeeping tick of the main event
-/// loop, and this is diagnostics.
+/// loop, and this is diagnostics. It runs on a thread of its own rather than
+/// tokio's blocking pool, which the runtime waits for at shutdown, so a lookup
+/// that does not answer never holds a SIGTERM exit.
 fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: u64) {
     let host = receiver_host.to_string();
-    tokio::spawn(async move {
+    let check = move || {
         // A failed lookup is not a reconnect failure: DNS is often the first
         // thing to break when an uplink flaps, and the cached address is still
         // the best guess we have. Log at debug and stay put.
-        match resolve_remote_all(&host, cached.port()).await {
+        let answer = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), cached.port()))
+            .map(|addrs| addrs.collect::<SmallVec<SocketAddr, 4>>());
+        match answer {
             Ok(fresh) => {
                 if dns_drift_detected(cached, &fresh) && claim_dns_drift_warning(now) {
                     let answers: SmallVec<String, 4> =
@@ -646,7 +650,11 @@ fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: 
             }
             Err(e) => debug!("could not re-resolve {host} on reconnect ({e}); keeping {cached}"),
         }
-    });
+    };
+    // Diagnostics only: if no thread can be started, skip the check.
+    let _ = std::thread::Builder::new()
+        .name("srtla-drift-dns".into())
+        .spawn(check);
 }
 
 #[cfg(test)]

@@ -11,8 +11,9 @@
 //! Everything else keeps the inline order. A reload that opens no fresh
 //! socket (a weight change, a reorder, a removal) and a reload to an
 //! IP-literal receiver need no DNS and apply at once. While a reload's lookups
-//! run, a newer reload stays queued, as it did behind the blocked loop, and is
-//! taken once the first one is applied; re-home is held for that time too
+//! run, a SIGHUP is read only once they have answered and the reload is
+//! applied, and a reload queued before that waits for it, as both did behind
+//! the blocked loop; re-home is held for that time too
 //! ([`super::RehomeGate::hold`]).
 
 use std::net::IpAddr;

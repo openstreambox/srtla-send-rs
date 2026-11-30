@@ -156,6 +156,12 @@ impl RehomeGate {
         self.held = held;
     }
 
+    /// Whether re-home is held for a reload's lookups.
+    #[cfg(test)]
+    pub(crate) fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// Claim this tick's probe slot, or report that the rate limit (or the
     /// opt-out) forbids one. Pure aside from the stamp it records.
     fn claim_probe(&mut self, now: u64) -> bool {
