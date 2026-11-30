@@ -41,8 +41,9 @@
 //! against the local-IP set that the last accepted reload installed. In the
 //! other direction, a reload that lands *after* a re-home dials any newly added
 //! uplink at the first answer of its own lookup (made off the event loop by
-//! [`super::reload_dial`], as [`crate::net::resolve_remote`] would, and made
-//! again if it began before the re-home) —
+//! [`super::reload_dial`], as [`crate::net::resolve_remote`] would; a lookup
+//! that began before the re-home is replaced by the address the bond moved
+//! to, where the inline path's re-home would have moved that link) —
 //! the same deterministic pick this module makes — so the added link joins the
 //! bond at the address the bond just moved to. Neither order can leave uplinks
 //! split across two receivers.
@@ -132,6 +133,8 @@ pub struct RehomeGate {
     /// is a published JSON/Prometheus contract and this counter is not worth
     /// widening it for.
     rehomes: u64,
+    /// Where the latest re-home moved the bond.
+    rehomed_to: Option<SocketAddr>,
 }
 
 impl RehomeGate {
@@ -141,14 +144,15 @@ impl RehomeGate {
             resolver: Arc::new(DnsResolver),
             last_probe_ms: None,
             rehomes: 0,
+            rehomed_to: None,
         }
     }
 
-    /// How many times the bond has been re-homed. A reload's lookups that
-    /// began before the latest re-home may name the address the bond left
-    /// (see [`super::reload_dial`]).
-    pub fn epoch(&self) -> u64 {
-        self.rehomes
+    /// How many times the bond has been re-homed, and where the latest
+    /// re-home moved it. A reload's lookups that began before a re-home may
+    /// name the address the bond left (see [`super::reload_dial`]).
+    pub fn epoch(&self) -> (u64, Option<SocketAddr>) {
+        (self.rehomes, self.rehomed_to)
     }
 
     /// Claim this tick's probe slot, or report that the rate limit (or the
@@ -177,6 +181,7 @@ impl RehomeGate {
             resolver,
             last_probe_ms: None,
             rehomes: 0,
+            rehomed_to: None,
         }
     }
 
@@ -304,6 +309,7 @@ pub(super) async fn try_rehome(
     )
     .await;
     gate.rehomes = gate.rehomes.saturating_add(1);
+    gate.rehomed_to = Some(new_remote);
     true
 }
 

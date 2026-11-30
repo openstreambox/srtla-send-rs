@@ -394,6 +394,22 @@ pub async fn run_sender_with_config(
         }
     }
 
+    // The pool a reload changes, borrowed from the loop's own state.
+    macro_rules! reload_pool {
+        () => {
+            ReloadPool {
+                connections: &mut connections,
+                conn_io: &mut conn_io,
+                reg: &mut reg,
+                seq_tracker: &mut seq_tracker,
+                last_selected_idx: &mut last_selected_idx,
+                reader_handles: &mut reader_handles,
+                packet_tx: &packet_tx,
+                binder: &binder,
+            }
+        };
+    }
+
     // Use a macro to avoid duplicating the event loop for Unix/non-Unix
     // The only difference is SIGHUP handling on Unix
     macro_rules! event_loop {
@@ -527,16 +543,7 @@ pub async fn run_sender_with_config(
                         }
 
                         if let Some(changes) = pending_changes.take() {
-                            let mut pool = ReloadPool {
-                                connections: &mut connections,
-                                conn_io: &mut conn_io,
-                                reg: &mut reg,
-                                seq_tracker: &mut seq_tracker,
-                                last_selected_idx: &mut last_selected_idx,
-                                reader_handles: &mut reader_handles,
-                                packet_tx: &packet_tx,
-                                binder: &binder,
-                            };
+                            let mut pool = reload_pool!();
                             reload_queued(
                                 &mut reload_dialer,
                                 &reload_lookup,
@@ -572,16 +579,7 @@ pub async fn run_sender_with_config(
                         .await;
                     }
                     Some(batch) = reload_lookup_rx.recv() => {
-                        let mut pool = ReloadPool {
-                            connections: &mut connections,
-                                conn_io: &mut conn_io,
-                                reg: &mut reg,
-                                seq_tracker: &mut seq_tracker,
-                                last_selected_idx: &mut last_selected_idx,
-                                reader_handles: &mut reader_handles,
-                                packet_tx: &packet_tx,
-                                binder: &binder,
-                            };
+                        let mut pool = reload_pool!();
                         reload_answered(
                             &mut reload_dialer,
                             &reload_lookup,
@@ -725,7 +723,7 @@ async fn reload_queued(
     tx: &tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
     pool: &mut ReloadPool<'_>,
     changes: PendingConnectionChanges,
-    epoch: u64,
+    epoch: (u64, Option<SocketAddr>),
 ) {
     if changes.new_links.is_none() {
         return;
@@ -744,7 +742,7 @@ async fn reload_answered(
     pool: &mut ReloadPool<'_>,
     pending: &mut Option<PendingConnectionChanges>,
     batch: ResolvedLinks,
-    epoch: u64,
+    epoch: (u64, Option<SocketAddr>),
 ) {
     if let Some(newer) = pending.take() {
         reload_queued(dialer, lookup, tx, pool, newer, epoch).await;
@@ -1000,7 +998,11 @@ mod reload_loop_tests {
             self.lookup.asked.lock().unwrap().clone()
         }
 
-        async fn queued(&mut self, changes: PendingConnectionChanges, epoch: u64) {
+        async fn queued(
+            &mut self,
+            changes: PendingConnectionChanges,
+            epoch: (u64, Option<SocketAddr>),
+        ) {
             let mut pool = ReloadPool {
                 connections: &mut self.connections,
                 conn_io: &mut self.conn_io,
@@ -1022,7 +1024,11 @@ mod reload_loop_tests {
             .await;
         }
 
-        async fn answered(&mut self, answers: &[(u8, SocketAddr)], epoch: u64) {
+        async fn answered(
+            &mut self,
+            answers: &[(u8, SocketAddr)],
+            epoch: (u64, Option<SocketAddr>),
+        ) {
             let batch = answers
                 .iter()
                 .map(|(l, a)| (lookup_key(&uplink(*l)), Ok(*a)))
@@ -1056,11 +1062,11 @@ mod reload_loop_tests {
     async fn a_reload_with_a_new_link_never_resolves_on_the_loop() {
         let mut lp = Loop::new().await;
         let changes = lp.reload(&[1]);
-        lp.queued(changes, 0).await;
+        lp.queued(changes, (0, None)).await;
         assert_eq!(lp.asked(), vec![vec![lookup_key(&uplink(1))]]);
         assert_eq!(lp.connections.len(), 1);
 
-        lp.answered(&[(1, remote(1))], 0).await;
+        lp.answered(&[(1, remote(1))], (0, None)).await;
         assert_eq!(lp.connections.len(), 2);
         assert_eq!(lp.conn_io[&lp.connections[1].conn_id].remote, remote(1));
         assert_eq!(lp.asked().len(), 1);
@@ -1072,26 +1078,28 @@ mod reload_loop_tests {
     async fn a_reload_queued_before_the_answer_takes_the_waiting_ones_place() {
         let mut lp = Loop::new().await;
         let first = lp.reload(&[1]);
-        lp.queued(first, 0).await;
+        lp.queued(first, (0, None)).await;
         lp.pending = Some(lp.reload(&[1, 2]));
-        lp.answered(&[(1, remote(1))], 0).await;
+        lp.answered(&[(1, remote(1))], (0, None)).await;
         assert_eq!(lp.asked().len(), 2);
         assert_eq!(lp.asked()[1], vec![lookup_key(&uplink(2))]);
         assert_eq!(lp.connections.len(), 1);
 
-        lp.answered(&[(2, remote(2))], 0).await;
+        lp.answered(&[(2, remote(2))], (0, None)).await;
         assert_eq!(lp.connections.len(), 3);
     }
 
-    /// A batch that began before a re-home is asked again, not applied.
+    /// A batch that began before a re-home dials where the re-home moved the
+    /// pool, as the inline path's re-home would have moved the link.
     #[tokio::test]
-    async fn a_rehome_during_the_lookup_asks_again() {
+    async fn a_rehome_during_the_lookup_sends_the_link_where_the_bond_moved() {
         let mut lp = Loop::new().await;
         let changes = lp.reload(&[1]);
-        lp.queued(changes, 0).await;
-        lp.answered(&[(1, remote(1))], 1).await;
-        assert_eq!(lp.asked().len(), 2);
-        assert_eq!(lp.connections.len(), 1);
+        lp.queued(changes, (0, None)).await;
+        lp.answered(&[(1, remote(1))], (1, Some(remote(5)))).await;
+        assert_eq!(lp.asked().len(), 1);
+        assert_eq!(lp.connections.len(), 2);
+        assert_eq!(lp.conn_io[&lp.connections[1].conn_id].remote, remote(5));
     }
 }
 
