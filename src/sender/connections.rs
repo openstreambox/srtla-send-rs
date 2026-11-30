@@ -67,14 +67,14 @@ pub fn pick_remote(candidates: &[SocketAddr], source: IpAddr) -> Option<SocketAd
 /// to a link that shares a live peer's address, and re-home is the one place
 /// the bond moves to a new answer (see [`super::rehome`]). Live links that
 /// survive the reload come first, then live links it removes, so each fresh
-/// socket can take one in its own family. An IP-literal receiver needs no
-/// lookup either, and neither does a reload that keeps every socket (a weight
+/// socket can take one in its own family; they are used only when every fresh
+/// socket finds one. An IP-literal receiver needs no lookup either, and neither does a reload that keeps every socket (a weight
 /// change, a reorder, a removal): it returns `Some` with whatever is known,
 /// possibly nothing, since nothing will dial.
 ///
-/// `None` means a hostname receiver, a fresh socket to dial and no live link:
-/// nothing is sending, so a lookup cannot stall anything, and the caller
-/// resolves it off the packet loop and applies the reload when it answers
+/// `None` means a hostname receiver and a fresh socket that no live link's
+/// address can serve: the caller resolves it off the packet loop, so live
+/// links keep sending, and applies the reload when it answers
 /// (see [`super::reload_dial`] for how the answer meets the pinned addresses).
 #[must_use]
 pub fn reload_receiver(
@@ -87,13 +87,18 @@ pub fn reload_receiver(
 ) -> Option<ReceiverAddrs> {
     let plan = plan_reload(connections, conn_io, new_links);
     let live = |conn: &&SrtlaConnection| conn.connected && !conn.is_timed_out(now);
-    let mut remotes = remotes_of(survivors_first(connections, &plan).filter(live), conn_io);
-    if remotes.is_empty()
-        && let Some(literal) = receiver_literal(receiver_host, receiver_port)
-    {
-        remotes.push(literal);
+    let remotes = remotes_of(survivors_first(connections, &plan).filter(live), conn_io);
+    // Every fresh socket needs a live address in its own family; one the live
+    // links cannot serve (an IPv4 link joining an IPv6-only bond) takes the
+    // answer's address in its family, as a lookup would have given it.
+    let covered = plan
+        .fresh_sources
+        .iter()
+        .all(|src| remotes.iter().any(|r| r.is_ipv4() == src.is_ipv4()));
+    if !plan.fresh_needed || covered {
+        return Some(remotes);
     }
-    (!remotes.is_empty() || !plan.fresh_needed).then_some(remotes)
+    receiver_literal(receiver_host, receiver_port).map(|addr| smallvec::smallvec![addr])
 }
 
 /// Every address the pool's links are pinned to, live or not, links that
@@ -284,6 +289,8 @@ fn dedup_links(new_links: &[UplinkSpec]) -> SmallVec<UplinkSpec, 4> {
 struct ReloadPlan {
     /// At least one desired link has no surviving socket and needs a fresh one.
     fresh_needed: bool,
+    /// Source addresses of the links that need a fresh socket.
+    fresh_sources: SmallVec<IpAddr, 4>,
     /// Pool indices that survive the reload, in desired order.
     survivors: SmallVec<usize, 4>,
 }
@@ -300,12 +307,16 @@ fn plan_reload(
             .map(|(idx, conn)| (spec_of(conn, conn_io), idx)),
     );
     // Claim in the same two-pass order `apply_connection_changes` uses.
-    let claimed: SmallVec<Option<usize>, 4> = dedup_links(new_links)
-        .iter()
-        .map(|spec| pool.claim(spec))
-        .collect();
+    let desired = dedup_links(new_links);
+    let claimed: SmallVec<Option<usize>, 4> = desired.iter().map(|spec| pool.claim(spec)).collect();
     ReloadPlan {
         fresh_needed: claimed.iter().any(Option::is_none),
+        fresh_sources: desired
+            .iter()
+            .zip(&claimed)
+            .filter(|(_, survivor)| survivor.is_none())
+            .map(|(spec, _)| spec.ip)
+            .collect(),
         survivors: claimed.into_iter().flatten().collect(),
     }
 }
@@ -885,6 +896,40 @@ mod tests {
         assert_eq!(
             reload_receiver(&connections, &conn_io, &same, "receiver.example", 5000, now),
             Some(addrs(&[]))
+        );
+    }
+
+    /// A live bond only on IPv6 cannot serve a fresh IPv4 socket: that one
+    /// needs the answer's IPv4 address, from a lookup off the loop, while the
+    /// IPv6 links keep sending.
+    #[tokio::test]
+    async fn a_fresh_socket_in_a_family_no_live_link_uses_asks_for_a_lookup() {
+        let (connections, conn_io) = pool(&[v6(1)]).await;
+        let links = keep_all(&connections, &conn_io, &[1]);
+        assert_eq!(
+            reload_receiver(
+                &connections,
+                &conn_io,
+                &links,
+                "receiver.example",
+                5000,
+                now_ms()
+            ),
+            None
+        );
+        // The same reload with an IPv6 fresh socket joins the live link.
+        let mut v6_links = keep_all(&connections, &conn_io, &[]);
+        v6_links.push(UplinkSpec::unmapped("2001:db8::10".parse().unwrap()));
+        assert_eq!(
+            reload_receiver(
+                &connections,
+                &conn_io,
+                &v6_links,
+                "receiver.example",
+                5000,
+                now_ms()
+            ),
+            Some(addrs(&[v6(1)]))
         );
     }
 

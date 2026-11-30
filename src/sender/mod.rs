@@ -646,22 +646,29 @@ pub async fn run_sender_with_config(
                                 connections::pinned_remotes(&connections, &conn_io, links),
                             )
                         });
-                        if let Some((changes, dial)) = applied {
-                            apply_reload(
-                                &mut connections,
-                                &mut conn_io,
-                                &mut reg,
-                                &mut seq_tracker,
-                                &mut last_selected_idx,
-                                &mut reader_handles,
-                                &packet_tx,
-                                &binder,
-                                changes.new_links.as_deref().unwrap_or_default(),
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &dial,
-                            )
-                            .await;
+                        match applied {
+                            reload_dial::AnswerStep::Apply(changes, dial) => {
+                                apply_reload(
+                                    &mut connections,
+                                    &mut conn_io,
+                                    &mut reg,
+                                    &mut seq_tracker,
+                                    &mut last_selected_idx,
+                                    &mut reader_handles,
+                                    &packet_tx,
+                                    &binder,
+                                    changes.new_links.as_deref().unwrap_or_default(),
+                                    &changes.receiver_host,
+                                    changes.receiver_port,
+                                    &dial,
+                                )
+                                .await;
+                            }
+                            reload_dial::AnswerStep::Retry { host, port } => {
+                                info!("receiver lookup for a reload failed; asking {host} again");
+                                reload_dial::spawn_lookup(host, port, reload_lookup_tx.clone());
+                            }
+                            reload_dial::AnswerStep::Idle => {}
                         }
                     }
                     $($sighup_branch)*

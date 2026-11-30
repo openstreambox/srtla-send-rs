@@ -98,8 +98,9 @@
   source IPs is refused with a specific log and the stream keeps running on the
   existing links (`src/sender/reload.rs`). A reload never looks the receiver up on
   the packet loop: a fresh socket joins an address the bond's live links already
-  use (staying links first, its own family first); with no live link a hostname
-  is resolved on a detached thread and the reload is applied when it answers (a
+  use (staying links first, in its own family); when no live link serves a fresh
+  socket's family a hostname is resolved on a detached thread (retried up to once
+  per link in the reload) and the reload is applied when it answers (a
   newer reload takes the waiting one's place; new links keep a pinned address the
   answer still lists, re-home's drift rule, plus answer addresses in families the
   kept ones miss; a re-home during the lookup keeps the pinned addresses; a failed lookup falls back to the
