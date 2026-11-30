@@ -2,24 +2,26 @@
 //!
 //! A reload that opens a fresh socket used to resolve the receiver hostname
 //! inside the event loop, once per fresh socket, so every link that was
-//! already sending stopped until the resolver answered. The lookups are the
-//! same now (one per fresh socket, the first answer, the same failure for each
-//! socket whose lookup fails), but they run on a thread of their own, and the
-//! reload is applied once they have answered. The live links keep sending
-//! meanwhile.
+//! already sending stopped until the resolver answered. Each fresh socket
+//! still gets a lookup of its own and dials its first answer, and a failed
+//! lookup still leaves that link out with the same log, but the lookups run
+//! on a thread of their own and the reload is applied once they have
+//! answered. The live links keep sending meanwhile.
 //!
 //! A reload that opens no fresh socket (a weight change, a reorder, a removal)
 //! and a reload to an IP-literal receiver need no DNS, and apply at once. At
 //! most one lookup batch runs at a time. A reload queued while it runs takes
-//! the waiting one's place; its fresh sockets that the batch did not cover are
-//! looked up next.
+//! the waiting one's place: the batch's failures are not held against it (it
+//! asks again, as a second inline reload would have), and its links the batch
+//! did not cover are looked up next. A batch that began before a re-home is
+//! discarded, since it may name the address the bond just left.
 
 use std::net::IpAddr;
 
 use smallvec::SmallVec;
+use tokio::sync::mpsc::UnboundedSender;
 
-use super::connections::{PendingConnectionChanges, ReceiverAddr, ResolvedLinks};
-use crate::net::SocketKey;
+use super::connections::{LookupKey, PendingConnectionChanges, ReceiverAddr, ResolvedLinks};
 
 /// What the event loop does with a reload, or with a lookup batch's answer.
 #[derive(Debug)]
@@ -30,7 +32,7 @@ pub enum ReloadStep {
     Resolve {
         host: String,
         port: u16,
-        keys: SmallVec<SocketKey, 4>,
+        keys: Vec<LookupKey>,
     },
     /// A lookup batch is already running; the changes wait for it.
     Wait,
@@ -44,6 +46,10 @@ pub struct ReloadDialer {
     waiting: Option<PendingConnectionChanges>,
     in_flight: bool,
     resolved: ResolvedLinks,
+    /// The re-home epoch the running batch began in.
+    batch_epoch: u64,
+    /// A newer reload replaced the waiting one while the batch ran.
+    superseded: bool,
 }
 
 impl ReloadDialer {
@@ -53,43 +59,63 @@ impl ReloadDialer {
     }
 
     /// A reload was queued. `fresh` is
-    /// [`super::connections::fresh_socket_keys`] for it against the current
-    /// pool.
-    pub fn queue(&mut self, changes: PendingConnectionChanges, fresh: &[SocketKey]) -> ReloadStep {
+    /// [`super::connections::fresh_lookup_keys`] for it against the current
+    /// pool, and `epoch` is [`super::RehomeGate::epoch`] now.
+    pub fn queue(
+        &mut self,
+        changes: PendingConnectionChanges,
+        fresh: &[LookupKey],
+        epoch: u64,
+    ) -> ReloadStep {
         if fresh.is_empty() || changes.receiver_host.parse::<IpAddr>().is_ok() {
             // Anything still waiting on a lookup is older than this reload.
             self.waiting = None;
             self.resolved.clear();
             return ReloadStep::Apply(Box::new(changes), ReceiverAddr::Lookup);
         }
-        self.waiting = Some(changes);
+        if self.waiting.replace(changes).is_some() {
+            // A second inline reload would have asked DNS again: the running
+            // batch's failures will not count for this one.
+            self.superseded |= self.in_flight;
+        }
         if self.in_flight {
             return ReloadStep::Wait;
         }
-        self.next(fresh)
+        self.next(fresh, epoch)
     }
 
-    /// A lookup batch answered. `fresh` gives the fresh socket keys of the
-    /// waiting reload against the current pool.
+    /// A lookup batch answered. `epoch` is [`super::RehomeGate::epoch`] now,
+    /// and `fresh` gives the fresh lookup keys of the waiting reload against
+    /// the current pool.
     pub fn answer(
         &mut self,
         batch: ResolvedLinks,
-        fresh: impl FnOnce(&PendingConnectionChanges) -> SmallVec<SocketKey, 4>,
+        epoch: u64,
+        fresh: impl FnOnce(&PendingConnectionChanges) -> SmallVec<LookupKey, 4>,
     ) -> ReloadStep {
         self.in_flight = false;
-        self.resolved.extend(batch);
+        if epoch != self.batch_epoch {
+            // The bond re-homed while this batch ran: what it answered may be
+            // the address the bond just left.
+            self.resolved.clear();
+        } else if std::mem::take(&mut self.superseded) {
+            self.resolved
+                .extend(batch.into_iter().filter(|(_, answer)| answer.is_ok()));
+        } else {
+            self.resolved.extend(batch);
+        }
         let Some(changes) = self.waiting.as_ref() else {
             self.resolved.clear();
             return ReloadStep::Idle;
         };
         let keys = fresh(changes);
-        self.next(&keys)
+        self.next(&keys, epoch)
     }
 
     /// Apply the waiting reload if every fresh socket has its answer, or look
     /// up the ones that do not.
-    fn next(&mut self, fresh: &[SocketKey]) -> ReloadStep {
-        let missing: SmallVec<SocketKey, 4> = fresh
+    fn next(&mut self, fresh: &[LookupKey], epoch: u64) -> ReloadStep {
+        let missing: Vec<LookupKey> = fresh
             .iter()
             .filter(|key| !self.resolved.contains_key(key))
             .cloned()
@@ -108,6 +134,8 @@ impl ReloadDialer {
             return ReloadStep::Idle;
         };
         self.in_flight = true;
+        self.batch_epoch = epoch;
+        self.superseded = false;
         ReloadStep::Resolve {
             host: changes.receiver_host.clone(),
             port: changes.receiver_port,
@@ -116,44 +144,70 @@ impl ReloadDialer {
     }
 }
 
-/// Look `host:port` up once for each of `keys`, one after another as the
-/// inline path did, on a thread of its own, and answer on `tx`.
+/// Starts a reload's lookup batch off the event loop; a test seam.
+pub trait ReloadLookup: Send + Sync {
+    /// Look `host:port` up once for each of `keys` and answer on `tx`.
+    fn spawn(
+        &self,
+        host: String,
+        port: u16,
+        keys: Vec<LookupKey>,
+        tx: UnboundedSender<ResolvedLinks>,
+    );
+}
+
+/// The production lookup: `getaddrinfo` once per key, one after another as
+/// the inline path did, on a detached thread.
 ///
 /// Not on tokio's blocking pool: the runtime waits for that pool when it shuts
 /// down, so a resolver that does not answer would hold a SIGTERM exit for as
-/// long as the lookups run. A detached thread ends with the process. Each
+/// long as the lookups run. A detached thread ends with the process. If no
+/// thread can be started, the blocking pool takes the batch instead. Each
 /// answer, and each error text, is what [`crate::net::resolve_remote`] gave
 /// the inline path: the first address, `dns lookup`, or `no DNS result`.
-pub fn spawn_lookup(
-    host: String,
-    port: u16,
-    keys: SmallVec<SocketKey, 4>,
-    tx: tokio::sync::mpsc::UnboundedSender<ResolvedLinks>,
-) {
-    let fail = (tx.clone(), keys.clone());
-    let spawned = std::thread::Builder::new()
-        .name("srtla-reload-dns".into())
-        .spawn(move || {
-            use std::net::ToSocketAddrs;
-            let batch = keys
-                .into_iter()
-                .map(|key| {
-                    let answer = match (host.as_str(), port).to_socket_addrs() {
-                        Ok(mut addrs) => addrs
-                            .next()
-                            .ok_or_else(|| format!("no DNS result for {host}")),
-                        Err(_) => Err("dns lookup".to_string()),
-                    };
-                    (key, answer)
-                })
-                .collect();
-            let _ = tx.send(batch);
-        });
-    if let Err(e) = spawned {
-        let (tx, keys) = fail;
-        let reason = format!("dns lookup thread: {e}");
-        let _ = tx.send(keys.into_iter().map(|k| (k, Err(reason.clone()))).collect());
+pub struct ThreadLookup;
+
+impl ReloadLookup for ThreadLookup {
+    fn spawn(
+        &self,
+        host: String,
+        port: u16,
+        keys: Vec<LookupKey>,
+        tx: UnboundedSender<ResolvedLinks>,
+    ) {
+        let job = std::sync::Arc::new(std::sync::Mutex::new(Some((host, port, keys, tx))));
+        let run = {
+            let job = job.clone();
+            move || {
+                if let Some((host, port, keys, tx)) = job.lock().ok().and_then(|mut j| j.take()) {
+                    let _ = tx.send(lookup_batch(&host, port, keys));
+                }
+            }
+        };
+        let fallback = run.clone();
+        if std::thread::Builder::new()
+            .name("srtla-reload-dns".into())
+            .spawn(run)
+            .is_err()
+        {
+            tokio::task::spawn_blocking(fallback);
+        }
     }
+}
+
+fn lookup_batch(host: &str, port: u16, keys: Vec<LookupKey>) -> ResolvedLinks {
+    use std::net::ToSocketAddrs;
+    keys.into_iter()
+        .map(|key| {
+            let answer = match (host, port).to_socket_addrs() {
+                Ok(mut addrs) => addrs
+                    .next()
+                    .ok_or_else(|| format!("no DNS result for {host}")),
+                Err(_) => Err("dns lookup".to_string()),
+            };
+            (key, answer)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -162,6 +216,7 @@ mod tests {
 
     use super::*;
     use crate::net::UplinkSpec;
+    use crate::sender::connections::lookup_key;
 
     fn addr(last: u8) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)), 5000)
@@ -171,11 +226,11 @@ mod tests {
         UplinkSpec::unmapped(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
     }
 
-    fn key(last: u8) -> SocketKey {
-        spec(last).socket_key()
+    fn key(last: u8) -> LookupKey {
+        lookup_key(&spec(last))
     }
 
-    fn keys(links: &[u8]) -> SmallVec<SocketKey, 4> {
+    fn keys(links: &[u8]) -> SmallVec<LookupKey, 4> {
         links.iter().map(|&l| key(l)).collect()
     }
 
@@ -198,7 +253,7 @@ mod tests {
             .collect()
     }
 
-    fn resolve_keys(step: ReloadStep) -> SmallVec<SocketKey, 4> {
+    fn resolve_keys(step: ReloadStep) -> Vec<LookupKey> {
         match step {
             ReloadStep::Resolve { host, port, keys } => {
                 assert_eq!((host.as_str(), port), ("receiver.example", 5000));
@@ -218,9 +273,9 @@ mod tests {
     #[test]
     fn a_reload_without_fresh_sockets_or_to_an_ip_literal_applies_at_once() {
         let mut dialer = ReloadDialer::new();
-        let (_, dial) = applied(dialer.queue(changes(&[1]), &[]));
+        let (_, dial) = applied(dialer.queue(changes(&[1]), &[], 0));
         assert_eq!(dial, ReceiverAddr::Lookup);
-        let (_, dial) = applied(dialer.queue(changes_to("203.0.113.7", &[1]), &keys(&[1])));
+        let (_, dial) = applied(dialer.queue(changes_to("203.0.113.7", &[1]), &keys(&[1]), 0));
         assert_eq!(dial, ReceiverAddr::Lookup);
     }
 
@@ -228,38 +283,62 @@ mod tests {
     fn fresh_sockets_wait_for_one_lookup_each_off_the_loop() {
         let mut dialer = ReloadDialer::new();
         assert_eq!(
-            resolve_keys(dialer.queue(changes(&[1, 2]), &keys(&[1, 2]))),
-            keys(&[1, 2])
+            resolve_keys(dialer.queue(changes(&[1, 2]), &keys(&[1, 2]), 0)),
+            keys(&[1, 2]).to_vec()
         );
         let answers = batch(&[(1, Ok(addr(7))), (2, Err("dns lookup"))]);
-        let (c, dial) = applied(dialer.answer(answers.clone(), |_| keys(&[1, 2])));
+        let (c, dial) = applied(dialer.answer(answers.clone(), 0, |_| keys(&[1, 2])));
         assert_eq!(c.new_links.unwrap().len(), 2);
         assert_eq!(dial, ReceiverAddr::Resolved(answers));
     }
 
     /// A reload queued while a batch runs takes the waiting one's place and
-    /// starts no second batch; its fresh sockets the batch did not cover are
-    /// looked up next, and only the applied reload's answers are passed on.
+    /// starts no second batch; its links the batch did not cover are looked
+    /// up next, and only the applied reload's answers are passed on.
     #[test]
     fn a_newer_reload_waits_for_the_running_batch_and_then_its_own_lookups() {
         let mut dialer = ReloadDialer::new();
-        let _ = dialer.queue(changes(&[1]), &keys(&[1]));
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), 0);
         assert!(matches!(
-            dialer.queue(changes(&[2, 3]), &keys(&[2, 3])),
+            dialer.queue(changes(&[1, 2]), &keys(&[1, 2]), 0),
             ReloadStep::Wait
         ));
-        let missing = resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), |_| keys(&[2, 3])));
-        assert_eq!(missing, keys(&[2, 3]));
-        let (c, dial) = applied(
-            dialer.answer(batch(&[(2, Ok(addr(7))), (3, Ok(addr(8)))]), |_| {
-                keys(&[2, 3])
-            }),
-        );
-        assert_eq!(c.new_links.unwrap().len(), 2);
+        let missing = resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), 0, |_| keys(&[1, 2])));
+        assert_eq!(missing, keys(&[2]).to_vec());
+        let (_, dial) = applied(dialer.answer(batch(&[(2, Ok(addr(8)))]), 0, |_| keys(&[1, 2])));
         assert_eq!(
             dial,
-            ReceiverAddr::Resolved(batch(&[(2, Ok(addr(7))), (3, Ok(addr(8)))]))
+            ReceiverAddr::Resolved(batch(&[(1, Ok(addr(7))), (2, Ok(addr(8)))]))
         );
+    }
+
+    /// A second SIGHUP while a lookup is failing asks DNS again, as a second
+    /// inline reload would have, instead of inheriting the failure.
+    #[test]
+    fn a_newer_reload_does_not_inherit_a_failed_lookup() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), 0);
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), 0);
+        assert_eq!(
+            resolve_keys(dialer.answer(batch(&[(1, Err("dns lookup"))]), 0, |_| keys(&[1]))),
+            keys(&[1]).to_vec()
+        );
+        let (_, dial) = applied(dialer.answer(batch(&[(1, Ok(addr(7)))]), 0, |_| keys(&[1])));
+        assert_eq!(dial, ReceiverAddr::Resolved(batch(&[(1, Ok(addr(7)))])));
+    }
+
+    /// A batch that began before a re-home may name the address the bond just
+    /// left: it is discarded and the lookups are made again.
+    #[test]
+    fn a_batch_from_before_a_rehome_is_asked_again() {
+        let mut dialer = ReloadDialer::new();
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), 3);
+        assert_eq!(
+            resolve_keys(dialer.answer(batch(&[(1, Ok(addr(7)))]), 4, |_| keys(&[1]))),
+            keys(&[1]).to_vec()
+        );
+        let (_, dial) = applied(dialer.answer(batch(&[(1, Ok(addr(8)))]), 4, |_| keys(&[1])));
+        assert_eq!(dial, ReceiverAddr::Resolved(batch(&[(1, Ok(addr(8)))])));
     }
 
     /// A reload that needs no lookup applies at once and drops one still
@@ -268,26 +347,27 @@ mod tests {
     #[test]
     fn a_reload_that_needs_no_lookup_drops_the_waiting_one() {
         let mut dialer = ReloadDialer::new();
-        let _ = dialer.queue(changes(&[1]), &keys(&[1]));
+        let _ = dialer.queue(changes(&[1]), &keys(&[1]), 0);
         assert!(matches!(
-            dialer.queue(changes(&[2]), &[]),
+            dialer.queue(changes(&[2]), &[], 0),
             ReloadStep::Apply(..)
         ));
         assert!(matches!(
-            dialer.answer(batch(&[(1, Ok(addr(7)))]), |_| keys(&[1])),
+            dialer.answer(batch(&[(1, Ok(addr(7)))]), 0, |_| keys(&[1])),
             ReloadStep::Idle
         ));
         assert_eq!(
-            resolve_keys(dialer.queue(changes(&[1]), &keys(&[1]))),
-            keys(&[1])
+            resolve_keys(dialer.queue(changes(&[1]), &keys(&[1]), 0)),
+            keys(&[1]).to_vec()
         );
     }
 
-    /// The batch answers on the channel (an IP literal, so no DNS is asked).
+    /// The batch answers on the channel, one entry per key (an IP literal, so
+    /// no DNS is asked).
     #[tokio::test]
     async fn the_lookup_answers_one_entry_per_key() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        spawn_lookup("127.0.0.1".into(), 5000, keys(&[1, 2]), tx);
+        ThreadLookup.spawn("127.0.0.1".into(), 5000, keys(&[1, 2]).to_vec(), tx);
         let answers = rx.recv().await.unwrap();
         assert_eq!(answers.len(), 2);
         assert_eq!(answers[&key(1)], Ok("127.0.0.1:5000".parse().unwrap()));

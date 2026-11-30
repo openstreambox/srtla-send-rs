@@ -41,7 +41,8 @@
 //! against the local-IP set that the last accepted reload installed. In the
 //! other direction, a reload that lands *after* a re-home dials any newly added
 //! uplink at the first answer of its own lookup (made off the event loop by
-//! [`super::reload_dial`], as [`crate::net::resolve_remote`] would) —
+//! [`super::reload_dial`], as [`crate::net::resolve_remote`] would, and made
+//! again if it began before the re-home) —
 //! the same deterministic pick this module makes — so the added link joins the
 //! bond at the address the bond just moved to. Neither order can leave uplinks
 //! split across two receivers.
@@ -141,6 +142,13 @@ impl RehomeGate {
             last_probe_ms: None,
             rehomes: 0,
         }
+    }
+
+    /// How many times the bond has been re-homed. A reload's lookups that
+    /// began before the latest re-home may name the address the bond left
+    /// (see [`super::reload_dial`]).
+    pub fn epoch(&self) -> u64 {
+        self.rehomes
     }
 
     /// Claim this tick's probe slot, or report that the rate limit (or the

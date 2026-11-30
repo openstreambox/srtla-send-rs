@@ -25,9 +25,20 @@ pub struct PendingConnectionChanges {
     pub receiver_port: u16,
 }
 
-/// The receiver address each fresh socket dials, keyed by its socket key: what
+/// A fresh socket's lookup, named by its socket key and link identity: a new
+/// link that takes over a socket key (a swapped modem) gets a lookup of its
+/// own.
+pub type LookupKey = (SocketKey, Option<crate::bind_map::LinkId>);
+
+/// The lookup key of `spec`'s socket.
+#[must_use]
+pub fn lookup_key(spec: &UplinkSpec) -> LookupKey {
+    (spec.socket_key(), spec.link_id.clone())
+}
+
+/// The receiver address each fresh socket dials: what
 /// [`crate::net::resolve_remote`] answered for it, or why it failed.
-pub type ResolvedLinks = HashMap<SocketKey, Result<SocketAddr, String>>;
+pub type ResolvedLinks = HashMap<LookupKey, Result<SocketAddr, String>>;
 
 /// Where a fresh uplink socket gets its receiver address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,15 +52,15 @@ pub enum ReceiverAddr {
     Resolved(ResolvedLinks),
 }
 
-/// The socket keys of the links in `new_links` that no surviving socket
-/// covers, in file order: the ones a reload has to dial, each with a receiver
-/// lookup. Matched exactly as [`apply_connection_changes`] matches them.
+/// The links in `new_links` that no surviving socket covers, in file order:
+/// the ones a reload has to dial, each with a receiver lookup. Matched exactly
+/// as [`apply_connection_changes`] matches them.
 #[must_use]
-pub fn fresh_socket_keys(
+pub fn fresh_lookup_keys(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
     new_links: &[UplinkSpec],
-) -> SmallVec<SocketKey, 4> {
+) -> SmallVec<LookupKey, 4> {
     let mut pool = Survivors::build(
         connections
             .iter()
@@ -59,7 +70,7 @@ pub fn fresh_socket_keys(
     dedup_links(new_links)
         .iter()
         .filter(|spec| pool.claim(spec).is_none())
-        .map(UplinkSpec::socket_key)
+        .map(lookup_key)
         .collect()
 }
 
@@ -208,7 +219,7 @@ fn spec_of(conn: &SrtlaConnection, conn_io: &ConnIoMap) -> UplinkSpec {
 
 /// The pre-reload pool, indexed both ways so a link can be matched by identity
 /// first and by socket key second. `T` is the connection itself when a reload
-/// is applied, or its pool index when [`fresh_socket_keys`] only plans one;
+/// is applied, or its pool index when [`fresh_lookup_keys`] only plans one;
 /// both match through the same [`Survivors::claim`].
 struct Survivors<T> {
     by_link_id: HashMap<String, (SocketKey, T)>,
@@ -409,7 +420,7 @@ async fn connect_uplink(
 
     let remote = match dial {
         ReceiverAddr::Lookup => resolve_remote(receiver_host, receiver_port).await?,
-        ReceiverAddr::Resolved(links) => match links.get(&spec.socket_key()) {
+        ReceiverAddr::Resolved(links) => match links.get(&lookup_key(spec)) {
             Some(Ok(remote)) => *remote,
             Some(Err(reason)) => anyhow::bail!("{reason}"),
             None => anyhow::bail!("dns lookup"),
@@ -682,13 +693,13 @@ mod tests {
             weight: 7,
             ..kept_spec(&conn_io, &connections[0])
         });
-        assert!(fresh_socket_keys(&connections, &conn_io, &links).is_empty());
+        assert!(fresh_lookup_keys(&connections, &conn_io, &links).is_empty());
 
         links.push(spec(1));
         links.push(spec(1));
         assert_eq!(
-            fresh_socket_keys(&connections, &conn_io, &links).as_slice(),
-            &[spec(1).socket_key()]
+            fresh_lookup_keys(&connections, &conn_io, &links).as_slice(),
+            &[lookup_key(&spec(1))]
         );
     }
 
@@ -696,7 +707,7 @@ mod tests {
         ReceiverAddr::Resolved(
             answers
                 .iter()
-                .map(|(spec, a)| (spec.socket_key(), a.map_err(str::to_string)))
+                .map(|(spec, a)| (lookup_key(spec), a.map_err(str::to_string)))
                 .collect(),
         )
     }

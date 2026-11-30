@@ -98,8 +98,9 @@
   source IPs is refused with a specific log and the stream keeps running on the
   existing links (`src/sender/reload.rs`). A reload never resolves the receiver on
   the forwarding loop: each fresh socket still gets its own lookup and the first
-  answer, made on a detached thread, and the reload applies when they answer; one
-  with no fresh socket or an IP-literal receiver applies at once
+  answer, made on a detached thread, and the reload applies when they answer (a
+  newer reload re-asks failed lookups; lookups from before a re-home are redone);
+  one with no fresh socket or an IP-literal receiver applies at once
   (`src/sender/reload_dial.rs`).
 - **IPs-file lines may carry an optional upstream weight, `<ip> <weight>`** (integer
   1..10, used in classic mode only). CeraUI's bare-IP lines read as weight 1. One shared
