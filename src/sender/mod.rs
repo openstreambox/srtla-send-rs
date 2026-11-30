@@ -6,6 +6,7 @@ mod links;
 mod packet_handler;
 mod rehome;
 mod reload;
+mod reload_dial;
 pub(crate) use reload::{normalise_link_weights, parse_ip_line};
 mod sequence;
 mod status;
@@ -351,14 +352,13 @@ pub async fn run_sender_with_config(
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
     let mut pending_changes: Option<PendingConnectionChanges> = None;
-    // A reload that has to dial a hostname receiver with no link to join waits
-    // here while the lookup runs off the packet loop (see `reload_receiver`).
-    // At most one lookup is in flight; a newer reload replaces the waiting
-    // links and is applied with that lookup's answer.
-    let (reload_lookup_tx, mut reload_lookup_rx) =
-        tokio::sync::mpsc::unbounded_channel::<std::result::Result<SocketAddr, String>>();
-    let mut reload_lookup_in_flight = false;
-    let mut awaiting_lookup: Option<PendingConnectionChanges> = None;
+    // A reload never awaits a receiver lookup on this loop: `reload_dialer`
+    // decides the address, or holds the reload while one lookup runs off the
+    // loop and answers on `reload_lookup_rx` (see `reload_dial`).
+    let (reload_lookup_tx, mut reload_lookup_rx) = tokio::sync::mpsc::unbounded_channel::<
+        std::result::Result<connections::ReceiverAddrs, String>,
+    >();
+    let mut reload_dialer = reload_dial::ReloadDialer::new();
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -527,19 +527,18 @@ pub async fn run_sender_with_config(
                         }
 
                         if let Some(changes) = pending_changes.take()
-                            && let Some(new_links) = changes.new_links.as_deref()
+                            && changes.new_links.is_some()
                         {
-                            match reload_receiver(
+                            let bond = reload_receiver(
                                 &connections,
                                 &conn_io,
                                 &changes.receiver_host,
                                 changes.receiver_port,
                                 srtla_core::utils::now_ms(),
-                            ) {
-                                Some(remote) => {
-                                    // Anything still waiting on a lookup is
-                                    // older than this reload.
-                                    awaiting_lookup = None;
+                            );
+                            let uplinks = changes.new_links.as_ref().map_or(0, |l| l.len());
+                            match reload_dialer.queue(changes, bond) {
+                                reload_dial::ReloadStep::Apply(changes, dial) => {
                                     apply_reload(
                                         &mut connections,
                                         &mut conn_io,
@@ -549,29 +548,25 @@ pub async fn run_sender_with_config(
                                         &mut reader_handles,
                                         &packet_tx,
                                         &binder,
-                                        new_links,
+                                        changes.new_links.as_deref().unwrap_or_default(),
                                         &changes.receiver_host,
                                         changes.receiver_port,
-                                        &ReceiverAddr::Known(remote),
+                                        &dial,
                                     )
                                     .await;
                                 }
-                                None => {
+                                reload_dial::ReloadStep::Resolve { host, port } => {
                                     info!(
-                                        "no uplink to join; resolving {} off the packet loop before \
-                                         adding {} uplink(s)",
-                                        changes.receiver_host,
-                                        new_links.len()
+                                        "no live uplink to join; resolving {host} off the packet loop \
+                                         before adding {uplinks} uplink(s)"
                                     );
-                                    if !reload_lookup_in_flight {
-                                        reload_lookup_in_flight = true;
-                                        spawn_reload_lookup(
-                                            changes.receiver_host.clone(),
-                                            changes.receiver_port,
-                                            reload_lookup_tx.clone(),
-                                        );
-                                    }
-                                    awaiting_lookup = Some(changes);
+                                    reload_dial::spawn_lookup(host, port, reload_lookup_tx.clone());
+                                }
+                                reload_dial::ReloadStep::Wait => {
+                                    info!(
+                                        "no live uplink to join; {uplinks} uplink(s) wait for the \
+                                         receiver lookup already running"
+                                    );
                                 }
                             }
                         }
@@ -600,24 +595,23 @@ pub async fn run_sender_with_config(
                         .await;
                     }
                     Some(answer) = reload_lookup_rx.recv() => {
-                        reload_lookup_in_flight = false;
-                        if let Some(changes) = awaiting_lookup.take()
-                            && let Some(new_links) = changes.new_links.as_deref()
+                        let now = srtla_core::utils::now_ms();
+                        let bond = reload_receiver(
+                            &connections,
+                            &conn_io,
+                            receiver_host,
+                            receiver_port,
+                            now,
+                        );
+                        // A reload queued since the last tick is newer than
+                        // the one waiting: it takes its place (or, with a
+                        // live bond, is applied and drops it) before the
+                        // answer is used.
+                        if let Some(newer) = pending_changes.take()
+                            && newer.new_links.is_some()
+                            && let reload_dial::ReloadStep::Apply(changes, dial) =
+                                reload_dialer.queue(newer, bond.clone())
                         {
-                            // A bond that formed meanwhile still decides
-                            // where new links go; the answer is for an empty
-                            // pool only.
-                            let bond = reload_receiver(
-                                &connections,
-                                &conn_io,
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                srtla_core::utils::now_ms(),
-                            );
-                            let dial = match (bond, answer) {
-                                (Some(remote), _) | (None, Ok(remote)) => ReceiverAddr::Known(remote),
-                                (None, Err(reason)) => ReceiverAddr::Failed(reason),
-                            };
                             apply_reload(
                                 &mut connections,
                                 &mut conn_io,
@@ -627,7 +621,25 @@ pub async fn run_sender_with_config(
                                 &mut reader_handles,
                                 &packet_tx,
                                 &binder,
-                                new_links,
+                                changes.new_links.as_deref().unwrap_or_default(),
+                                &changes.receiver_host,
+                                changes.receiver_port,
+                                &dial,
+                            )
+                            .await;
+                        }
+                        let pinned = connections::pinned_remotes(&connections, &conn_io);
+                        if let Some((changes, dial)) = reload_dialer.answer(answer, bond, pinned) {
+                            apply_reload(
+                                &mut connections,
+                                &mut conn_io,
+                                &mut reg,
+                                &mut seq_tracker,
+                                &mut last_selected_idx,
+                                &mut reader_handles,
+                                &packet_tx,
+                                &binder,
+                                changes.new_links.as_deref().unwrap_or_default(),
                                 &changes.receiver_host,
                                 changes.receiver_port,
                                 &dial,
@@ -796,22 +808,6 @@ async fn apply_reload(
             }
         }
     }
-}
-
-/// Resolve the receiver for a reload that has no link to join, off the packet
-/// loop, and answer on `tx`. The error text is what an inline lookup would
-/// have logged for each uplink it failed to add.
-fn spawn_reload_lookup(
-    receiver_host: String,
-    receiver_port: u16,
-    tx: tokio::sync::mpsc::UnboundedSender<std::result::Result<SocketAddr, String>>,
-) {
-    tokio::spawn(async move {
-        let answer = crate::net::resolve_remote(&receiver_host, receiver_port)
-            .await
-            .map_err(|e| e.to_string());
-        let _ = tx.send(answer);
-    });
 }
 
 /// The ADR-003 identity echo for every live uplink, keyed by `conn_id`.

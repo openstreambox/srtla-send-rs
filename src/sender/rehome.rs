@@ -40,7 +40,7 @@
 //! Re-home rebuilds whatever uplinks the bond currently has, so it always runs
 //! against the local-IP set that the last accepted reload installed. In the
 //! other direction, a reload that lands *after* a re-home dials any newly added
-//! uplink at the address the bond's links already use
+//! uplink at an address the bond's live links already use
 //! ([`super::connections::reload_receiver`]), with no lookup, so the added link
 //! joins the bond at the address the bond just moved to. Neither order can
 //! leave uplinks split across two receivers.

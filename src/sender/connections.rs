@@ -18,17 +18,21 @@ use crate::net::{
     UplinkSpec, create_uplink_socket, resolve_remote, resolve_remote_all,
 };
 
+#[derive(Debug)]
 pub struct PendingConnectionChanges {
     pub new_links: Option<SmallVec<UplinkSpec, 4>>,
     pub receiver_host: String,
     pub receiver_port: u16,
 }
 
+/// Receiver addresses in preference order, as a fresh socket chooses from them.
+pub type ReceiverAddrs = SmallVec<SocketAddr, 4>;
+
 /// Where a freshly opened uplink socket sends to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiverAddr {
-    /// Dial this address. No lookup.
-    Known(SocketAddr),
+    /// Dial one of these, chosen by [`pick_remote`]. No lookup. Never empty.
+    Known(ReceiverAddrs),
     /// Resolve the receiver hostname for each socket, inline. Startup dials
     /// this way, so its first lookup still decides where the bond goes.
     Lookup,
@@ -37,21 +41,37 @@ pub enum ReceiverAddr {
     Failed(String),
 }
 
-/// The address a reload's fresh sockets join, chosen without a lookup.
+/// The first candidate in the source's address family, else the first one.
+///
+/// A socket bound to an IPv4 source cannot send to an IPv6 receiver address
+/// or the other way round. With no candidate in its family the socket gets
+/// the first one anyway and fails as it would have before.
+#[must_use]
+pub fn pick_remote(candidates: &[SocketAddr], source: IpAddr) -> Option<SocketAddr> {
+    candidates
+        .iter()
+        .find(|remote| remote.is_ipv4() == source.is_ipv4())
+        .or_else(|| candidates.first())
+        .copied()
+}
+
+/// The addresses a reload's fresh sockets join, chosen without a lookup.
 ///
 /// A reload runs on the packet loop, so a lookup there would stall every link
-/// that is already sending until the resolver answers. It does not need one
-/// while the bond has a link: the bond is registered with the receiver at the
-/// address its links already use, and that is the only address a new link can
-/// join it at. [`super::housekeeping::register_reloaded_links`] sends the fast
-/// REG2 only to a link that shares a live peer's address, and re-home is the
-/// one place the bond moves to a new answer (see [`super::rehome`]). A link
-/// that is connected and not timed out is preferred; otherwise the first link
-/// with a socket. With no links at all, an IP-literal receiver needs no lookup
-/// either.
+/// that is already sending until the resolver answers. It needs none while the
+/// bond has a live link (connected, not timed out): the bond is registered
+/// with the receiver at the address its live links use, and that is the only
+/// address a new link can join it at.
+/// [`super::housekeeping::register_reloaded_links`] sends the fast REG2 only
+/// to a link that shares a live peer's address, and re-home is the one place
+/// the bond moves to a new answer (see [`super::rehome`]). The live links'
+/// addresses are returned in pool order, so each fresh socket can take one in
+/// its own family. An IP-literal receiver needs no lookup either.
 ///
-/// `None` means the pool is empty and the receiver is a hostname: the caller
-/// resolves it off the packet loop and applies the reload when it answers.
+/// `None` means a hostname receiver and no live link: nothing is sending, so a
+/// lookup cannot stall anything, and the caller resolves it off the packet
+/// loop and applies the reload when it answers. A bond whose links all died
+/// therefore follows a fresh answer, as before.
 #[must_use]
 pub fn reload_receiver(
     connections: &[SrtlaConnection],
@@ -59,19 +79,48 @@ pub fn reload_receiver(
     receiver_host: &str,
     receiver_port: u16,
     now: u64,
-) -> Option<SocketAddr> {
-    let remote_of = |conn: &SrtlaConnection| conn_io.get(&conn.conn_id).map(|io| io.remote);
-    connections
-        .iter()
-        .filter(|conn| conn.connected && !conn.is_timed_out(now))
-        .find_map(remote_of)
-        .or_else(|| connections.iter().find_map(remote_of))
-        .or_else(|| {
-            receiver_host
-                .parse::<IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, receiver_port))
-        })
+) -> Option<ReceiverAddrs> {
+    let live = remotes_of(
+        connections
+            .iter()
+            .filter(|conn| conn.connected && !conn.is_timed_out(now)),
+        conn_io,
+    );
+    if !live.is_empty() {
+        return Some(live);
+    }
+    receiver_literal(receiver_host, receiver_port).map(|addr| smallvec::smallvec![addr])
+}
+
+/// Every address the pool's links are pinned to, in pool order, live or not.
+/// The fallback when an off-loop lookup fails: the last address the bond used
+/// is a better guess than none.
+#[must_use]
+pub fn pinned_remotes(connections: &[SrtlaConnection], conn_io: &ConnIoMap) -> ReceiverAddrs {
+    remotes_of(connections.iter(), conn_io)
+}
+
+fn remotes_of<'a>(
+    connections: impl Iterator<Item = &'a SrtlaConnection>,
+    conn_io: &ConnIoMap,
+) -> ReceiverAddrs {
+    let mut remotes = ReceiverAddrs::new();
+    for remote in connections.filter_map(|conn| conn_io.get(&conn.conn_id).map(|io| io.remote)) {
+        if !remotes.contains(&remote) {
+            remotes.push(remote);
+        }
+    }
+    remotes
+}
+
+/// The receiver as an address if it is an IP literal (an IPv6 one may carry a
+/// numeric scope), which a lookup would answer without asking DNS.
+fn receiver_literal(receiver_host: &str, receiver_port: u16) -> Option<SocketAddr> {
+    receiver_host
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, receiver_port))
+        .or_else(|| format!("[{receiver_host}]:{receiver_port}").parse().ok())
 }
 
 /// Legacy shape: uplinks identified by source IP alone, no bind-map.
@@ -396,7 +445,8 @@ async fn connect_uplink(
     use rand::RngCore;
 
     let remote = match dial {
-        ReceiverAddr::Known(remote) => *remote,
+        ReceiverAddr::Known(candidates) => pick_remote(candidates, spec.ip)
+            .ok_or_else(|| anyhow::anyhow!("no receiver address for {}", receiver_host))?,
         ReceiverAddr::Lookup => resolve_remote(receiver_host, receiver_port).await?,
         ReceiverAddr::Failed(reason) => anyhow::bail!("{reason}"),
     };
@@ -654,27 +704,55 @@ mod tests {
         (connections, conn_io)
     }
 
+    fn addrs(list: &[SocketAddr]) -> ReceiverAddrs {
+        list.iter().copied().collect()
+    }
+
+    fn v6(last: u16) -> SocketAddr {
+        SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last)),
+            5000,
+        )
+    }
+
+    fn kill(conn: &mut SrtlaConnection) {
+        conn.connected = false;
+        conn.last_received = None;
+        conn.reconnection.connection_established_ms = 1;
+    }
+
     #[tokio::test]
-    async fn a_reload_joins_the_address_of_a_live_link_without_a_lookup() {
-        let (mut connections, conn_io) = pool(&[addr(1), addr(2)]).await;
+    async fn a_reload_joins_the_addresses_of_live_links_without_a_lookup() {
+        let (mut connections, conn_io) = pool(&[addr(1), addr(2), addr(2), addr(3)]).await;
         let now = now_ms();
-        // The first link stopped answering; the second is the live bond.
-        connections[0].connected = false;
-        connections[0].last_received = None;
-        connections[0].reconnection.connection_established_ms = 1;
+        // The first link stopped answering; the others are the live bond.
+        kill(&mut connections[0]);
         assert!(connections[0].is_timed_out(now));
         assert_eq!(
             reload_receiver(&connections, &conn_io, "receiver.invalid", 5000, now),
-            Some(addr(2))
+            Some(addrs(&[addr(2), addr(3)]))
         );
-
-        // With no live link, any link's address still beats a lookup.
-        connections[1].connected = false;
-        connections[1].last_received = None;
-        connections[1].reconnection.connection_established_ms = 1;
         assert_eq!(
-            reload_receiver(&connections, &conn_io, "receiver.invalid", 5000, now),
-            Some(addr(1))
+            pinned_remotes(&connections, &conn_io),
+            addrs(&[addr(1), addr(2), addr(3)])
+        );
+    }
+
+    /// With no live link nothing is sending, so a lookup stalls nothing: a
+    /// dead bond follows a fresh answer as it did before.
+    #[tokio::test]
+    async fn a_dead_bond_asks_for_a_lookup() {
+        let (mut connections, conn_io) = pool(&[addr(1), addr(2)]).await;
+        for conn in connections.iter_mut() {
+            kill(conn);
+        }
+        assert_eq!(
+            reload_receiver(&connections, &conn_io, "receiver.example", 5000, now_ms()),
+            None
+        );
+        assert_eq!(
+            reload_receiver(&connections, &conn_io, "203.0.113.7", 5000, now_ms()),
+            Some(addrs(&[addr(7)]))
         );
     }
 
@@ -683,11 +761,15 @@ mod tests {
         let conn_io = ConnIoMap::new();
         assert_eq!(
             reload_receiver(&[], &conn_io, "203.0.113.7", 5000, now_ms()),
-            Some(addr(7))
+            Some(addrs(&[addr(7)]))
         );
         assert_eq!(
             reload_receiver(&[], &conn_io, "::1", 5000, now_ms()),
-            Some("[::1]:5000".parse().unwrap())
+            Some(addrs(&["[::1]:5000".parse().unwrap()]))
+        );
+        assert_eq!(
+            reload_receiver(&[], &conn_io, "fe80::1%2", 5000, now_ms()),
+            Some(addrs(&["[fe80::1%2]:5000".parse().unwrap()]))
         );
         assert_eq!(
             reload_receiver(&[], &conn_io, "receiver.example", 5000, now_ms()),
@@ -695,8 +777,20 @@ mod tests {
         );
     }
 
-    /// The packet-loop half of the fix: with a known address the fresh socket
-    /// dials it, and the hostname is never looked up. `.invalid` never
+    #[test]
+    fn a_fresh_socket_takes_an_address_in_its_own_family() {
+        let v4_src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let v6_src: IpAddr = "2001:db8::10".parse().unwrap();
+        let mixed = [v6(1), addr(1), v6(2)];
+        assert_eq!(pick_remote(&mixed, v4_src), Some(addr(1)));
+        assert_eq!(pick_remote(&mixed, v6_src), Some(v6(1)));
+        // Nothing in its family: the first, which fails as it did before.
+        assert_eq!(pick_remote(&[addr(1)], v6_src), Some(addr(1)));
+        assert_eq!(pick_remote(&[], v4_src), None);
+    }
+
+    /// The packet-loop half of the fix: with known addresses the fresh socket
+    /// dials the one in its family, and the hostname is never looked up. `.invalid` never
     /// resolves (RFC 6761), so a lookup here would fail the new link.
     #[tokio::test]
     async fn a_known_address_dials_the_new_link_without_resolving_the_host() {
@@ -714,7 +808,7 @@ mod tests {
             &links,
             "receiver.invalid",
             5000,
-            &ReceiverAddr::Known(addr(1)),
+            &ReceiverAddr::Known(addrs(&[v6(1), addr(1)])),
             &mut None,
             &mut SequenceTracker::new(),
             &binder,

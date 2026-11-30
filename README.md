@@ -239,8 +239,9 @@ The control dialect is upstream's JSON-RPC 2.0 exactly as documented in [docs/CO
 - The local `SRT_LISTEN_PORT` listener is bound before the IP list is read and before any uplink is dialed, so an encoder that connects immediately after spawn never hits a closed port.
 - A missing, empty, or all-invalid `BIND_IPS_FILE` at startup is not fatal: the sender starts with no uplinks and waits for a `SIGHUP`.
 - A `SIGHUP` reload that resolves to zero valid source IPs is refused with a specific log line and the existing links keep running.
+- A `SIGHUP` reload never waits for a receiver lookup while links are sending. A link it adds or re-creates joins an address the bond's live links already use, in its own address family when there is one. With no live link, an IP-literal receiver is used as is, and a hostname is resolved in the background; the reload is applied once the lookup answers. If that lookup fails, new links take the address the existing links are pinned to, or fail when there is none.
 - `SIGTERM`/`SIGINT` exit `0` promptly and remove the stats file.
-- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a lookup already in progress still finishes first. Any other signal that arrives during startup is handled once startup finishes.
+- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a startup lookup already in progress still finishes before the process exits. A reload's background lookup never delays the exit. Any other signal that arrives during startup is handled once startup finishes.
 - Control-plane frames (keepalive, REG1/REG2) are zero-padded to at least 32 bytes so carrier NATs do not drop them. Data is never padded.
 
 ### CI and packaging
@@ -379,6 +380,8 @@ Send SIGHUP to trigger an IP list reload without restarting:
 ```bash
 kill -HUP <pid_of_srtla_send>
 ```
+
+Links that stay in the list keep their sockets and registration. A link that is added, or whose socket has to be re-created, dials an address the bond's live links already use, so the reload never waits for DNS while the bond is sending. With no live link, a hostname receiver is resolved in the background and the reload is applied when it answers.
 
 On Windows this arm is disabled; restart the process after editing the IP list.
 
