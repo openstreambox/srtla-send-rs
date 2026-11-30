@@ -25,131 +25,42 @@ pub struct PendingConnectionChanges {
     pub receiver_port: u16,
 }
 
-/// Receiver addresses in preference order, as a fresh socket chooses from them.
-pub type ReceiverAddrs = SmallVec<SocketAddr, 4>;
+/// The receiver address each fresh socket dials, keyed by its socket key: what
+/// [`crate::net::resolve_remote`] answered for it, or why it failed.
+pub type ResolvedLinks = HashMap<SocketKey, Result<SocketAddr, String>>;
 
-/// Where a freshly opened uplink socket sends to.
+/// Where a fresh uplink socket gets its receiver address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiverAddr {
-    /// Dial one of these, chosen by [`pick_remote`]. No lookup. Empty only
-    /// for a reload that dials nothing.
-    Known(ReceiverAddrs),
-    /// Resolve the receiver hostname for each socket, inline. Startup dials
-    /// this way, so its first lookup still decides where the bond goes.
+    /// Resolve the receiver hostname for each socket, inline. Startup does
+    /// this, and so does a reload to an IP-literal receiver, which a lookup
+    /// answers without asking DNS.
     Lookup,
-    /// A lookup made elsewhere failed. Every socket that needed it fails with
-    /// this reason, as it would have after an inline lookup.
-    Failed(String),
+    /// One lookup per fresh socket, already made off the packet loop (see
+    /// [`super::reload_dial`]). A socket missing from the map fails.
+    Resolved(ResolvedLinks),
 }
 
-/// The first candidate in the source's address family, else the first one.
-///
-/// A socket bound to an IPv4 source cannot send to an IPv6 receiver address
-/// or the other way round. With no candidate in its family the socket gets
-/// the first one anyway and fails as it would have before.
+/// The socket keys of the links in `new_links` that no surviving socket
+/// covers, in file order: the ones a reload has to dial, each with a receiver
+/// lookup. Matched exactly as [`apply_connection_changes`] matches them.
 #[must_use]
-pub fn pick_remote(candidates: &[SocketAddr], source: IpAddr) -> Option<SocketAddr> {
-    candidates
-        .iter()
-        .find(|remote| remote.is_ipv4() == source.is_ipv4())
-        .or_else(|| candidates.first())
-        .copied()
-}
-
-/// The addresses a reload's fresh sockets join, chosen without a lookup.
-///
-/// A reload runs on the packet loop, so a lookup there would stall every link
-/// that is already sending until the resolver answers. It needs none while the
-/// bond has a live link (connected, not timed out): the bond is registered
-/// with the receiver at the address its live links use, and that is the only
-/// address a new link can join it at.
-/// [`super::housekeeping::register_reloaded_links`] sends the fast REG2 only
-/// to a link that shares a live peer's address, and re-home is the one place
-/// the bond moves to a new answer (see [`super::rehome`]). Live links that
-/// survive the reload come first, then live links it removes, so each fresh
-/// socket can take one in its own family; they are used only when every fresh
-/// socket finds one. An IP-literal receiver needs no lookup either, and neither does a reload that keeps every socket (a weight
-/// change, a reorder, a removal): it returns `Some` with whatever is known,
-/// possibly nothing, since nothing will dial.
-///
-/// `None` means a hostname receiver and a fresh socket that no live link's
-/// address can serve: the caller resolves it off the packet loop, so live
-/// links keep sending, and applies the reload when it answers
-/// (see [`super::reload_dial`] for how the answer meets the pinned addresses).
-#[must_use]
-pub fn reload_receiver(
+pub fn fresh_socket_keys(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
     new_links: &[UplinkSpec],
-    receiver_host: &str,
-    receiver_port: u16,
-    now: u64,
-) -> Option<ReceiverAddrs> {
-    let plan = plan_reload(connections, conn_io, new_links);
-    let live = |conn: &&SrtlaConnection| conn.connected && !conn.is_timed_out(now);
-    let remotes = remotes_of(survivors_first(connections, &plan).filter(live), conn_io);
-    // Every fresh socket needs a live address in its own family; one the live
-    // links cannot serve (an IPv4 link joining an IPv6-only bond) takes the
-    // answer's address in its family, as a lookup would have given it.
-    let covered = plan
-        .fresh_sources
+) -> SmallVec<SocketKey, 4> {
+    let mut pool = Survivors::build(
+        connections
+            .iter()
+            .enumerate()
+            .map(|(idx, conn)| (spec_of(conn, conn_io), idx)),
+    );
+    dedup_links(new_links)
         .iter()
-        .all(|src| remotes.iter().any(|r| r.is_ipv4() == src.is_ipv4()));
-    if !plan.fresh_needed || covered {
-        return Some(remotes);
-    }
-    receiver_literal(receiver_host, receiver_port).map(|addr| smallvec::smallvec![addr])
-}
-
-/// Every address the pool's links are pinned to, live or not, links that
-/// survive `new_links` first. What an off-loop answer is checked against, and
-/// the fallback when it fails: the last address the bond used is a better
-/// guess than none.
-#[must_use]
-pub fn pinned_remotes(
-    connections: &[SrtlaConnection],
-    conn_io: &ConnIoMap,
-    new_links: &[UplinkSpec],
-) -> ReceiverAddrs {
-    let plan = plan_reload(connections, conn_io, new_links);
-    remotes_of(survivors_first(connections, &plan), conn_io)
-}
-
-/// The pool with the reload's survivors first (in desired order), then the
-/// links it removes (in pool order).
-fn survivors_first<'a>(
-    connections: &'a [SrtlaConnection],
-    plan: &ReloadPlan,
-) -> impl Iterator<Item = &'a SrtlaConnection> {
-    let leaving = (0..connections.len()).filter(|idx| !plan.survivors.contains(idx));
-    plan.survivors
-        .clone()
-        .into_iter()
-        .chain(leaving.collect::<SmallVec<usize, 4>>())
-        .map(move |idx| &connections[idx])
-}
-
-fn remotes_of<'a>(
-    connections: impl Iterator<Item = &'a SrtlaConnection>,
-    conn_io: &ConnIoMap,
-) -> ReceiverAddrs {
-    let mut remotes = ReceiverAddrs::new();
-    for remote in connections.filter_map(|conn| conn_io.get(&conn.conn_id).map(|io| io.remote)) {
-        if !remotes.contains(&remote) {
-            remotes.push(remote);
-        }
-    }
-    remotes
-}
-
-/// The receiver as an address if it is an IP literal (an IPv6 one may carry a
-/// numeric scope), which a lookup would answer without asking DNS.
-fn receiver_literal(receiver_host: &str, receiver_port: u16) -> Option<SocketAddr> {
-    receiver_host
-        .parse::<IpAddr>()
-        .ok()
-        .map(|ip| SocketAddr::new(ip, receiver_port))
-        .or_else(|| format!("[{receiver_host}]:{receiver_port}").parse().ok())
+        .filter(|spec| pool.claim(spec).is_none())
+        .map(UplinkSpec::socket_key)
+        .collect()
 }
 
 /// Legacy shape: uplinks identified by source IP alone, no bind-map.
@@ -190,8 +101,9 @@ pub fn specs_from_effective_links(links: &[EffectiveLink]) -> SmallVec<UplinkSpe
 /// held is scoped to an ifindex that no longer describes it. Returns the old
 /// socket IDs in file order and the new indices of freshly opened sockets.
 ///
-/// Fresh sockets dial `dial`. The event loop passes [`ReceiverAddr::Known`]
-/// from [`reload_receiver`], so a reload never waits on a lookup there.
+/// Fresh sockets get their receiver address from `dial`. The event loop passes
+/// [`ReceiverAddr::Resolved`] for a hostname receiver, so it never waits on a
+/// lookup here.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_connection_changes(
     connections: &mut SmallVec<SrtlaConnection, 4>,
@@ -277,6 +189,9 @@ pub async fn apply_connection_changes(
 }
 
 fn dedup_links(new_links: &[UplinkSpec]) -> SmallVec<UplinkSpec, 4> {
+    // Dedup on the SOCKET KEY, not on the IP: that is what tells two twin
+    // modems sharing 192.168.8.100 apart. Without a bind-map the key has no
+    // interface and degenerates to the IP, which is the legacy behavior.
     let mut seen = HashSet::<SocketKey>::new();
     new_links
         .iter()
@@ -285,46 +200,16 @@ fn dedup_links(new_links: &[UplinkSpec]) -> SmallVec<UplinkSpec, 4> {
         .collect()
 }
 
-/// What applying `new_links` to the pool would do, without doing it.
-struct ReloadPlan {
-    /// At least one desired link has no surviving socket and needs a fresh one.
-    fresh_needed: bool,
-    /// Source addresses of the links that need a fresh socket.
-    fresh_sources: SmallVec<IpAddr, 4>,
-    /// Pool indices that survive the reload, in desired order.
-    survivors: SmallVec<usize, 4>,
-}
-
-fn plan_reload(
-    connections: &[SrtlaConnection],
-    conn_io: &ConnIoMap,
-    new_links: &[UplinkSpec],
-) -> ReloadPlan {
-    let mut pool = Survivors::build(
-        connections
-            .iter()
-            .enumerate()
-            .map(|(idx, conn)| (spec_of(conn, conn_io), idx)),
-    );
-    // Claim in the same two-pass order `apply_connection_changes` uses.
-    let desired = dedup_links(new_links);
-    let claimed: SmallVec<Option<usize>, 4> = desired.iter().map(|spec| pool.claim(spec)).collect();
-    ReloadPlan {
-        fresh_needed: claimed.iter().any(Option::is_none),
-        fresh_sources: desired
-            .iter()
-            .zip(&claimed)
-            .filter(|(_, survivor)| survivor.is_none())
-            .map(|(spec, _)| spec.ip)
-            .collect(),
-        survivors: claimed.into_iter().flatten().collect(),
-    }
+fn spec_of(conn: &SrtlaConnection, conn_io: &ConnIoMap) -> UplinkSpec {
+    conn_io
+        .get(&conn.conn_id)
+        .map_or_else(|| UplinkSpec::unmapped(conn.local_ip), |io| io.spec.clone())
 }
 
 /// The pre-reload pool, indexed both ways so a link can be matched by identity
 /// first and by socket key second. `T` is the connection itself when a reload
-/// is applied, or its index in the pool when one is only planned
-/// ([`plan_reload`]); both go through the same [`Survivors::claim`].
+/// is applied, or its pool index when [`fresh_socket_keys`] only plans one;
+/// both match through the same [`Survivors::claim`].
 struct Survivors<T> {
     by_link_id: HashMap<String, (SocketKey, T)>,
     by_key: HashMap<SocketKey, T>,
@@ -376,12 +261,6 @@ impl<T> Survivors<T> {
             .flatten()
             .map(|(_, entry)| entry)
     }
-}
-
-fn spec_of(conn: &SrtlaConnection, conn_io: &ConnIoMap) -> UplinkSpec {
-    conn_io
-        .get(&conn.conn_id)
-        .map_or_else(|| UplinkSpec::unmapped(conn.local_ip), |io| io.spec.clone())
 }
 
 impl Survivors<SrtlaConnection> {
@@ -529,10 +408,12 @@ async fn connect_uplink(
     use rand::RngCore;
 
     let remote = match dial {
-        ReceiverAddr::Known(candidates) => pick_remote(candidates, spec.ip)
-            .ok_or_else(|| anyhow::anyhow!("no receiver address for {}", receiver_host))?,
         ReceiverAddr::Lookup => resolve_remote(receiver_host, receiver_port).await?,
-        ReceiverAddr::Failed(reason) => anyhow::bail!("{reason}"),
+        ReceiverAddr::Resolved(links) => match links.get(&spec.socket_key()) {
+            Some(Ok(remote)) => *remote,
+            Some(Err(reason)) => anyhow::bail!("{reason}"),
+            None => anyhow::bail!("dns lookup"),
+        },
     };
     let mut egress = EgressLifecycle::for_spec(spec.iface.as_ref());
     // Re-resolve the interface by NAME before every socket creation: a replug
@@ -771,15 +652,13 @@ mod tests {
         UplinkSpec::unmapped(IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)))
     }
 
-    /// A pool of `n` loopback links pinned to `remotes[i]`, all connected and
-    /// live unless the caller changes that.
+    /// A pool of loopback links, one per entry, pinned to `remotes[i]`.
     async fn pool(remotes: &[SocketAddr]) -> (SmallVec<SrtlaConnection, 4>, ConnIoMap) {
         let mut connections: SmallVec<SrtlaConnection, 4> = SmallVec::new();
-        for _ in remotes {
-            connections.push(crate::test_helpers::create_test_connection().await);
-        }
-        for (i, conn) in connections.iter_mut().enumerate() {
+        for (i, _) in remotes.iter().enumerate() {
+            let mut conn = crate::test_helpers::create_test_connection().await;
             conn.local_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10 + i as u8));
+            connections.push(conn);
         }
         let mut conn_io = crate::test_helpers::create_test_conn_io_map(&connections);
         for (conn, remote) in connections.iter().zip(remotes) {
@@ -788,196 +667,53 @@ mod tests {
         (connections, conn_io)
     }
 
-    fn addrs(list: &[SocketAddr]) -> ReceiverAddrs {
-        list.iter().copied().collect()
+    fn kept_spec(conn_io: &ConnIoMap, conn: &SrtlaConnection) -> UplinkSpec {
+        conn_io[&conn.conn_id].spec.clone()
     }
 
-    fn v6(last: u16) -> SocketAddr {
-        SocketAddr::new(
-            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last)),
-            5000,
+    /// The plan matches survivors exactly as a reload does: a kept, reordered
+    /// or re-weighted link needs no lookup, a new or duplicated one does once.
+    #[tokio::test]
+    async fn only_links_without_a_surviving_socket_need_a_lookup() {
+        let (connections, conn_io) = pool(&[addr(1), addr(1)]).await;
+        let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
+        links.push(kept_spec(&conn_io, &connections[1]));
+        links.push(UplinkSpec {
+            weight: 7,
+            ..kept_spec(&conn_io, &connections[0])
+        });
+        assert!(fresh_socket_keys(&connections, &conn_io, &links).is_empty());
+
+        links.push(spec(1));
+        links.push(spec(1));
+        assert_eq!(
+            fresh_socket_keys(&connections, &conn_io, &links).as_slice(),
+            &[spec(1).socket_key()]
+        );
+    }
+
+    fn resolved(answers: &[(UplinkSpec, Result<SocketAddr, &str>)]) -> ReceiverAddr {
+        ReceiverAddr::Resolved(
+            answers
+                .iter()
+                .map(|(spec, a)| (spec.socket_key(), a.map_err(str::to_string)))
+                .collect(),
         )
     }
 
-    fn kill(conn: &mut SrtlaConnection) {
-        conn.connected = false;
-        conn.last_received = None;
-        conn.reconnection.connection_established_ms = 1;
-    }
-
-    /// The specs of the pool's links, as a reload that keeps them all lists
-    /// them, plus `extra` fresh links.
-    fn keep_all(
-        connections: &[SrtlaConnection],
-        conn_io: &ConnIoMap,
-        extra: &[u8],
-    ) -> SmallVec<UplinkSpec, 4> {
-        connections
-            .iter()
-            .map(|conn| conn_io[&conn.conn_id].spec.clone())
-            .chain(extra.iter().map(|&l| spec(l)))
-            .collect()
-    }
-
+    /// The packet-loop half of the fix: a fresh socket dials the address its
+    /// off-loop lookup answered, and the hostname is never looked up here.
+    /// `.invalid` never resolves (RFC 6761), so a lookup would fail the link.
+    /// A link whose lookup failed is left out with that reason, as inline.
     #[tokio::test]
-    async fn a_reload_joins_the_addresses_of_live_links_without_a_lookup() {
-        let (mut connections, conn_io) = pool(&[addr(1), addr(2), addr(2), addr(3)]).await;
-        let now = now_ms();
-        // The first link stopped answering; the others are the live bond.
-        kill(&mut connections[0]);
-        assert!(connections[0].is_timed_out(now));
-        let links = keep_all(&connections, &conn_io, &[1]);
-        assert_eq!(
-            reload_receiver(
-                &connections,
-                &conn_io,
-                &links,
-                "receiver.invalid",
-                5000,
-                now
-            ),
-            Some(addrs(&[addr(2), addr(3)]))
-        );
-        assert_eq!(
-            pinned_remotes(&connections, &conn_io, &links),
-            addrs(&[addr(1), addr(2), addr(3)])
-        );
-    }
-
-    /// A fresh socket should join a live link that stays, not one the same
-    /// reload removes: only a staying peer confirms the group for it.
-    #[tokio::test]
-    async fn live_links_that_stay_come_before_live_links_that_leave() {
-        let (connections, conn_io) = pool(&[addr(1), addr(2)]).await;
-        // Drop the first link, keep the second, add a fresh one.
-        let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
-        links.push(conn_io[&connections[1].conn_id].spec.clone());
-        links.push(spec(1));
-        assert_eq!(
-            reload_receiver(
-                &connections,
-                &conn_io,
-                &links,
-                "receiver.invalid",
-                5000,
-                now_ms()
-            ),
-            Some(addrs(&[addr(2), addr(1)]))
-        );
-        assert_eq!(
-            pinned_remotes(&connections, &conn_io, &links),
-            addrs(&[addr(2), addr(1)])
-        );
-    }
-
-    /// With no live link nothing is sending, so a lookup stalls nothing: a
-    /// dead bond asks for one before it dials a fresh socket.
-    #[tokio::test]
-    async fn a_dead_bond_asks_for_a_lookup_only_to_dial_a_fresh_socket() {
-        let (mut connections, conn_io) = pool(&[addr(1), addr(2)]).await;
-        for conn in connections.iter_mut() {
-            kill(conn);
-        }
-        let now = now_ms();
-        let grow = keep_all(&connections, &conn_io, &[1]);
-        assert_eq!(
-            reload_receiver(&connections, &conn_io, &grow, "receiver.example", 5000, now),
-            None
-        );
-        assert_eq!(
-            reload_receiver(&connections, &conn_io, &grow, "203.0.113.7", 5000, now),
-            Some(addrs(&[addr(7)]))
-        );
-        // A weight change, a reorder or a removal keeps every socket: it is
-        // applied at once, with nothing to dial.
-        let mut same = keep_all(&connections, &conn_io, &[]);
-        same.reverse();
-        same.pop();
-        assert_eq!(
-            reload_receiver(&connections, &conn_io, &same, "receiver.example", 5000, now),
-            Some(addrs(&[]))
-        );
-    }
-
-    /// A live bond only on IPv6 cannot serve a fresh IPv4 socket: that one
-    /// needs the answer's IPv4 address, from a lookup off the loop, while the
-    /// IPv6 links keep sending.
-    #[tokio::test]
-    async fn a_fresh_socket_in_a_family_no_live_link_uses_asks_for_a_lookup() {
-        let (connections, conn_io) = pool(&[v6(1)]).await;
-        let links = keep_all(&connections, &conn_io, &[1]);
-        assert_eq!(
-            reload_receiver(
-                &connections,
-                &conn_io,
-                &links,
-                "receiver.example",
-                5000,
-                now_ms()
-            ),
-            None
-        );
-        // The same reload with an IPv6 fresh socket joins the live link.
-        let mut v6_links = keep_all(&connections, &conn_io, &[]);
-        v6_links.push(UplinkSpec::unmapped("2001:db8::10".parse().unwrap()));
-        assert_eq!(
-            reload_receiver(
-                &connections,
-                &conn_io,
-                &v6_links,
-                "receiver.example",
-                5000,
-                now_ms()
-            ),
-            Some(addrs(&[v6(1)]))
-        );
-    }
-
-    #[test]
-    fn an_empty_pool_needs_a_lookup_only_for_a_hostname() {
-        let conn_io = ConnIoMap::new();
-        let links = [spec(1)];
-        assert_eq!(
-            reload_receiver(&[], &conn_io, &links, "203.0.113.7", 5000, now_ms()),
-            Some(addrs(&[addr(7)]))
-        );
-        assert_eq!(
-            reload_receiver(&[], &conn_io, &links, "::1", 5000, now_ms()),
-            Some(addrs(&["[::1]:5000".parse().unwrap()]))
-        );
-        assert_eq!(
-            reload_receiver(&[], &conn_io, &links, "fe80::1%2", 5000, now_ms()),
-            Some(addrs(&["[fe80::1%2]:5000".parse().unwrap()]))
-        );
-        assert_eq!(
-            reload_receiver(&[], &conn_io, &links, "receiver.example", 5000, now_ms()),
-            None
-        );
-    }
-
-    #[test]
-    fn a_fresh_socket_takes_an_address_in_its_own_family() {
-        let v4_src = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        let v6_src: IpAddr = "2001:db8::10".parse().unwrap();
-        let mixed = [v6(1), addr(1), v6(2)];
-        assert_eq!(pick_remote(&mixed, v4_src), Some(addr(1)));
-        assert_eq!(pick_remote(&mixed, v6_src), Some(v6(1)));
-        // Nothing in its family: the first, which fails as it did before.
-        assert_eq!(pick_remote(&[addr(1)], v6_src), Some(addr(1)));
-        assert_eq!(pick_remote(&[], v4_src), None);
-    }
-
-    /// The packet-loop half of the fix: with known addresses the fresh socket
-    /// dials the one in its family, and the hostname is never looked up. `.invalid` never
-    /// resolves (RFC 6761), so a lookup here would fail the new link.
-    #[tokio::test]
-    async fn a_known_address_dials_the_new_link_without_resolving_the_host() {
+    async fn fresh_sockets_dial_what_their_own_lookup_answered() {
         let (mut connections, mut conn_io) = pool(&[addr(1)]).await;
         let survivor = connections[0].conn_id;
         let survivor_socket = conn_io[&survivor].socket.clone();
         let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
-        links.push(conn_io[&survivor].spec.clone());
+        links.push(kept_spec(&conn_io, &connections[0]));
         links.push(spec(1));
+        links.push(spec(2));
         let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
 
         let (_, new_indices) = apply_connection_changes(
@@ -986,48 +722,19 @@ mod tests {
             &links,
             "receiver.invalid",
             5000,
-            &ReceiverAddr::Known(addrs(&[v6(1), addr(1)])),
+            &resolved(&[(spec(1), Ok(addr(7))), (spec(2), Err("dns lookup"))]),
             &mut None,
             &mut SequenceTracker::new(),
             &binder,
         )
         .await;
 
-        assert_eq!(connections.len(), 2);
         assert_eq!(new_indices.as_slice(), &[1]);
+        assert_eq!(connections.len(), 2);
         assert_eq!(connections[0].conn_id, survivor);
         assert!(Arc::ptr_eq(&conn_io[&survivor].socket, &survivor_socket));
-        assert_eq!(conn_io[&connections[1].conn_id].remote, addr(1));
-    }
-
-    /// A failed off-loop lookup fails the links that needed it, as an inline
-    /// one did, and leaves the rest of the pool alone.
-    #[tokio::test]
-    async fn a_failed_lookup_adds_nothing_and_keeps_the_survivors() {
-        let (mut connections, mut conn_io) = pool(&[addr(1)]).await;
-        let survivor = connections[0].conn_id;
-        let mut links: SmallVec<UplinkSpec, 4> = SmallVec::new();
-        links.push(conn_io[&survivor].spec.clone());
-        links.push(spec(1));
-        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
-
-        let (_, new_indices) = apply_connection_changes(
-            &mut connections,
-            &mut conn_io,
-            &links,
-            "receiver.example",
-            5000,
-            &ReceiverAddr::Failed("dns lookup".into()),
-            &mut None,
-            &mut SequenceTracker::new(),
-            &binder,
-        )
-        .await;
-
-        assert!(new_indices.is_empty());
-        assert_eq!(connections.len(), 1);
-        assert_eq!(connections[0].conn_id, survivor);
-        assert_eq!(conn_io.len(), 1);
+        assert_eq!(conn_io[&connections[1].conn_id].remote, addr(7));
+        assert_eq!(conn_io.len(), 2);
     }
 
     #[test]

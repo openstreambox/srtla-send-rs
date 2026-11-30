@@ -23,9 +23,9 @@ pub(crate) use client_dedup::ClientDedup;
 // Re-export connection management functions for tests
 #[allow(unused_imports)]
 pub use connections::{
-    PendingConnectionChanges, ReceiverAddr, apply_connection_changes, create_connections_from_ips,
-    create_connections_from_links, recover_connection, reload_receiver, specs_from_effective_links,
-    specs_from_ips,
+    PendingConnectionChanges, ReceiverAddr, ResolvedLinks, apply_connection_changes,
+    create_connections_from_ips, create_connections_from_links, fresh_socket_keys,
+    recover_connection, specs_from_effective_links, specs_from_ips,
 };
 // Re-export public items used by tests
 #[allow(unused_imports)]
@@ -352,12 +352,11 @@ pub async fn run_sender_with_config(
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
     let mut pending_changes: Option<PendingConnectionChanges> = None;
-    // A reload never awaits a receiver lookup on this loop: `reload_dialer`
-    // decides the address, or holds the reload while one lookup runs off the
-    // loop and answers on `reload_lookup_rx` (see `reload_dial`).
-    let (reload_lookup_tx, mut reload_lookup_rx) = tokio::sync::mpsc::unbounded_channel::<
-        std::result::Result<connections::ReceiverAddrs, String>,
-    >();
+    // A reload never resolves the receiver on this loop: `reload_dialer` holds
+    // a reload whose fresh sockets need lookups while one batch runs on its
+    // own thread and answers on `reload_lookup_rx` (see `reload_dial`).
+    let (reload_lookup_tx, mut reload_lookup_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ResolvedLinks>();
     let mut reload_dialer = reload_dial::ReloadDialer::new();
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
@@ -527,18 +526,11 @@ pub async fn run_sender_with_config(
                         }
 
                         if let Some(changes) = pending_changes.take()
-                            && changes.new_links.is_some()
+                            && let Some(new_links) = changes.new_links.as_deref()
                         {
-                            let bond = reload_receiver(
-                                &connections,
-                                &conn_io,
-                                changes.new_links.as_deref().unwrap_or_default(),
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                srtla_core::utils::now_ms(),
-                            );
-                            let uplinks = changes.new_links.as_ref().map_or(0, |l| l.len());
-                            match reload_dialer.queue(changes, bond, rehome.epoch()) {
+                            let fresh = fresh_socket_keys(&connections, &conn_io, new_links);
+                            let step = reload_dialer.queue(changes, &fresh);
+                            match step {
                                 reload_dial::ReloadStep::Apply(changes, dial) => {
                                     apply_reload(
                                         &mut connections,
@@ -549,26 +541,22 @@ pub async fn run_sender_with_config(
                                         &mut reader_handles,
                                         &packet_tx,
                                         &binder,
-                                        changes.new_links.as_deref().unwrap_or_default(),
-                                        &changes.receiver_host,
-                                        changes.receiver_port,
+                                        &changes,
                                         &dial,
                                     )
                                     .await;
                                 }
-                                reload_dial::ReloadStep::Resolve { host, port } => {
+                                reload_dial::ReloadStep::Resolve { host, port, keys } => {
                                     info!(
-                                        "no live uplink to join; resolving {host} off the packet loop \
-                                         before adding {uplinks} uplink(s)"
+                                        "resolving {host} off the packet loop for {} new uplink(s)",
+                                        keys.len()
                                     );
-                                    reload_dial::spawn_lookup(host, port, reload_lookup_tx.clone());
+                                    reload_dial::spawn_lookup(host, port, keys, reload_lookup_tx.clone());
                                 }
                                 reload_dial::ReloadStep::Wait => {
-                                    info!(
-                                        "no live uplink to join; {uplinks} uplink(s) wait for the \
-                                         receiver lookup already running"
-                                    );
+                                    info!("uplink changes wait for the receiver lookup already running");
                                 }
+                                reload_dial::ReloadStep::Idle => {}
                             }
                         }
 
@@ -595,25 +583,16 @@ pub async fn run_sender_with_config(
                         )
                         .await;
                     }
-                    Some(answer) = reload_lookup_rx.recv() => {
-                        let now = srtla_core::utils::now_ms();
+                    Some(batch) = reload_lookup_rx.recv() => {
                         // A reload queued since the last tick is newer than
-                        // the one waiting: it takes its place (or, with a
-                        // live bond, is applied and drops it) before the
+                        // the one waiting: it takes its place before the
                         // answer is used.
                         if let Some(newer) = pending_changes.take()
-                            && newer.new_links.is_some()
+                            && let Some(new_links) = newer.new_links.as_deref()
                         {
-                            let bond = reload_receiver(
-                                &connections,
-                                &conn_io,
-                                newer.new_links.as_deref().unwrap_or_default(),
-                                receiver_host,
-                                receiver_port,
-                                now,
-                            );
+                            let fresh = fresh_socket_keys(&connections, &conn_io, new_links);
                             if let reload_dial::ReloadStep::Apply(changes, dial) =
-                                reload_dialer.queue(newer, bond, rehome.epoch())
+                                reload_dialer.queue(newer, &fresh)
                             {
                                 apply_reload(
                                     &mut connections,
@@ -624,52 +603,47 @@ pub async fn run_sender_with_config(
                                     &mut reader_handles,
                                     &packet_tx,
                                     &binder,
-                                    changes.new_links.as_deref().unwrap_or_default(),
-                                    &changes.receiver_host,
-                                    changes.receiver_port,
+                                    &changes,
                                     &dial,
                                 )
                                 .await;
                             }
                         }
-                        let applied = reload_dialer.answer(answer, rehome.epoch(), |waiting| {
-                            let links = waiting.new_links.as_deref().unwrap_or_default();
-                            (
-                                reload_receiver(
-                                    &connections,
-                                    &conn_io,
-                                    links,
-                                    receiver_host,
-                                    receiver_port,
-                                    now,
-                                ),
-                                connections::pinned_remotes(&connections, &conn_io, links),
+                        let step = reload_dialer.answer(batch, |waiting| {
+                            fresh_socket_keys(
+                                &connections,
+                                &conn_io,
+                                waiting.new_links.as_deref().unwrap_or_default(),
                             )
                         });
-                        match applied {
-                            reload_dial::AnswerStep::Apply(changes, dial) => {
-                                apply_reload(
-                                    &mut connections,
-                                    &mut conn_io,
-                                    &mut reg,
-                                    &mut seq_tracker,
-                                    &mut last_selected_idx,
-                                    &mut reader_handles,
-                                    &packet_tx,
-                                    &binder,
-                                    changes.new_links.as_deref().unwrap_or_default(),
-                                    &changes.receiver_host,
-                                    changes.receiver_port,
-                                    &dial,
-                                )
-                                .await;
+                            match step {
+                                reload_dial::ReloadStep::Apply(changes, dial) => {
+                                    apply_reload(
+                                        &mut connections,
+                                        &mut conn_io,
+                                        &mut reg,
+                                        &mut seq_tracker,
+                                        &mut last_selected_idx,
+                                        &mut reader_handles,
+                                        &packet_tx,
+                                        &binder,
+                                        &changes,
+                                        &dial,
+                                    )
+                                    .await;
+                                }
+                                reload_dial::ReloadStep::Resolve { host, port, keys } => {
+                                    info!(
+                                        "resolving {host} off the packet loop for {} new uplink(s)",
+                                        keys.len()
+                                    );
+                                    reload_dial::spawn_lookup(host, port, keys, reload_lookup_tx.clone());
+                                }
+                                reload_dial::ReloadStep::Wait => {
+                                    info!("uplink changes wait for the receiver lookup already running");
+                                }
+                                reload_dial::ReloadStep::Idle => {}
                             }
-                            reload_dial::AnswerStep::Retry { host, port } => {
-                                info!("receiver lookup for a reload failed; asking {host} again");
-                                reload_dial::spawn_lookup(host, port, reload_lookup_tx.clone());
-                            }
-                            reload_dial::AnswerStep::Idle => {}
-                        }
                     }
                     $($sighup_branch)*
                     _ = batch_flush_timer.tick() => {
@@ -773,7 +747,7 @@ pub async fn run_sender_with_config(
     event_loop! {}
 }
 
-/// Apply a queued reload to the pool and bring its fresh links into the bond:
+/// Apply a reload to the pool and bring its fresh links into the bond:
 /// readers, the fast REG2 for links that join a live bond, and the first
 /// probe when the reload populated an empty pool.
 #[allow(clippy::too_many_arguments)]
@@ -786,11 +760,10 @@ async fn apply_reload(
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
     packet_tx: &tokio::sync::mpsc::UnboundedSender<uplink::UplinkPacket>,
     binder: &Arc<dyn crate::net::UplinkBinder>,
-    new_links: &[crate::net::UplinkSpec],
-    receiver_host: &str,
-    receiver_port: u16,
+    changes: &PendingConnectionChanges,
     dial: &ReceiverAddr,
 ) {
+    let new_links = changes.new_links.as_deref().unwrap_or_default();
     info!(
         "applying queued connection changes: {} uplinks",
         new_links.len()
@@ -799,8 +772,8 @@ async fn apply_reload(
         connections,
         conn_io,
         new_links,
-        receiver_host,
-        receiver_port,
+        &changes.receiver_host,
+        changes.receiver_port,
         dial,
         last_selected_idx,
         seq_tracker,

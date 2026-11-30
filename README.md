@@ -239,9 +239,9 @@ The control dialect is upstream's JSON-RPC 2.0 exactly as documented in [docs/CO
 - The local `SRT_LISTEN_PORT` listener is bound before the IP list is read and before any uplink is dialed, so an encoder that connects immediately after spawn never hits a closed port.
 - A missing, empty, or all-invalid `BIND_IPS_FILE` at startup is not fatal: the sender starts with no uplinks and waits for a `SIGHUP`.
 - A `SIGHUP` reload that resolves to zero valid source IPs is refused with a specific log line and the existing links keep running.
-- A `SIGHUP` reload never waits for a receiver lookup while links are sending. A link it adds or re-creates joins an address the bond's live links already use (links that stay first, in its own address family). When no live link can serve a new link's family, or no link is live, an IP-literal receiver is used as is, and a hostname is resolved in the background while the live links keep sending; the reload is applied once the lookup answers, and a failed lookup is asked again up to once per link in the reload. New links stay on an address the existing links are pinned to while the answer still lists it (or when the bond was re-homed while the lookup ran), and move to the answer only when it lists none of them; answer addresses in a family no kept address covers stay available. If the lookup fails, they take the pinned address, or fail when there is none. A reload that needs no new socket (a weight change, a reorder, a removal) is applied at once.
+- A `SIGHUP` reload never waits for a receiver lookup on the forwarding loop. A link it adds or re-creates is looked up exactly as before (one lookup per new link, first answer), but on a thread of its own while the existing links keep sending; the reload is applied once those lookups answer. A reload that adds no link, or one to an IP-literal receiver, is applied at once.
 - `SIGTERM`/`SIGINT` exit `0` promptly and remove the stats file.
-- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a startup lookup already in progress still finishes before the process exits. A reload's background lookup never delays the exit. Any other signal that arrives during startup is handled once startup finishes.
+- The `SIGHUP`, `SIGTERM` and `SIGINT` handlers are installed before the sender binds a listener, opens the control socket or publishes the stats file, so a supervisor may signal it as soon as it sees any of them. A `SIGTERM`/`SIGINT` during uplink setup (which resolves the receiver once per uplink) cancels it and exits `0`; a startup lookup already in progress still finishes first. A reload's lookups never delay the exit. Any other signal that arrives during startup is handled once startup finishes.
 - Control-plane frames (keepalive, REG1/REG2) are zero-padded to at least 32 bytes so carrier NATs do not drop them. Data is never padded.
 
 ### CI and packaging
@@ -381,7 +381,7 @@ Send SIGHUP to trigger an IP list reload without restarting:
 kill -HUP <pid_of_srtla_send>
 ```
 
-Links that stay in the list keep their sockets and registration. A link that is added, or whose socket has to be re-created, dials an address the bond's live links already use, so the reload never waits for DNS while the bond is sending. With no live link, a hostname receiver is resolved in the background and the reload is applied when it answers.
+Links that stay in the list keep their sockets and registration. Links that are added, or whose socket has to be re-created, resolve the receiver off the forwarding loop, so the other links keep sending while DNS is slow or down.
 
 On Windows this arm is disabled; restart the process after editing the IP list.
 
