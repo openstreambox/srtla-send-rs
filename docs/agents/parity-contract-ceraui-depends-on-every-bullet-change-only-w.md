@@ -96,7 +96,12 @@
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
-  existing links (`src/sender/reload.rs`).
+  existing links (`src/sender/reload.rs`). A reload never looks the receiver up on
+  the packet loop: a fresh socket joins the address the bond's links already use,
+  and with no link to join a hostname is resolved off the loop and the reload is
+  applied when it answers; a failed lookup fails the new links as before
+  (`reload_receiver`, `src/sender/connections.rs`). Startup still resolves per
+  uplink.
 - **IPs-file lines may carry an optional upstream weight, `<ip> <weight>`** (integer
   1..10, used in classic mode only). CeraUI's bare-IP lines read as weight 1. One shared
   parser (`parse_ip_line`, `src/sender/reload.rs`) serves startup, `SIGHUP`, `--dry-run`

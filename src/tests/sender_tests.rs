@@ -504,6 +504,7 @@ mod tests {
             &crate::sender::specs_from_ips(&new_ips, &[]),
             "127.0.0.1",
             8080,
+            &crate::sender::ReceiverAddr::Lookup,
             &mut last_selected_idx,
             &mut seq_tracker,
             &binder,

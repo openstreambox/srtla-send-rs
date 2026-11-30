@@ -40,10 +40,10 @@
 //! Re-home rebuilds whatever uplinks the bond currently has, so it always runs
 //! against the local-IP set that the last accepted reload installed. In the
 //! other direction, a reload that lands *after* a re-home dials any newly added
-//! uplink through [`crate::net::resolve_remote`], which picks the first answer —
-//! the same deterministic pick this module makes — so the added link joins the
-//! bond at the address the bond just moved to. Neither order can leave uplinks
-//! split across two receivers.
+//! uplink at the address the bond's links already use
+//! ([`super::connections::reload_receiver`]), with no lookup, so the added link
+//! joins the bond at the address the bond just moved to. Neither order can
+//! leave uplinks split across two receivers.
 
 use std::collections::HashMap;
 use std::future::Future;

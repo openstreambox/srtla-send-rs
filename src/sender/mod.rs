@@ -22,8 +22,9 @@ pub(crate) use client_dedup::ClientDedup;
 // Re-export connection management functions for tests
 #[allow(unused_imports)]
 pub use connections::{
-    PendingConnectionChanges, apply_connection_changes, create_connections_from_ips,
-    create_connections_from_links, recover_connection, specs_from_effective_links, specs_from_ips,
+    PendingConnectionChanges, ReceiverAddr, apply_connection_changes, create_connections_from_ips,
+    create_connections_from_links, recover_connection, reload_receiver, specs_from_effective_links,
+    specs_from_ips,
 };
 // Re-export public items used by tests
 #[allow(unused_imports)]
@@ -350,6 +351,14 @@ pub async fn run_sender_with_config(
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
     let mut pending_changes: Option<PendingConnectionChanges> = None;
+    // A reload that has to dial a hostname receiver with no link to join waits
+    // here while the lookup runs off the packet loop (see `reload_receiver`).
+    // At most one lookup is in flight; a newer reload replaces the waiting
+    // links and is applied with that lookup's answer.
+    let (reload_lookup_tx, mut reload_lookup_rx) =
+        tokio::sync::mpsc::unbounded_channel::<std::result::Result<SocketAddr, String>>();
+    let mut reload_lookup_in_flight = false;
+    let mut awaiting_lookup: Option<PendingConnectionChanges> = None;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -518,45 +527,51 @@ pub async fn run_sender_with_config(
                         }
 
                         if let Some(changes) = pending_changes.take()
-                            && let Some(new_links) = changes.new_links
+                            && let Some(new_links) = changes.new_links.as_deref()
                         {
-                            info!("applying queued connection changes: {} uplinks", new_links.len());
-                            let (previous_order, new_indices) = apply_connection_changes(
-                                &mut connections,
-                                &mut conn_io,
-                                &new_links,
+                            match reload_receiver(
+                                &connections,
+                                &conn_io,
                                 &changes.receiver_host,
                                 changes.receiver_port,
-                                &mut last_selected_idx,
-                                &mut seq_tracker,
-                                &binder,
-                            ).await;
-                            reg.remap_connections(&previous_order, &connections);
-                            info!("connection changes applied successfully");
-                            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-                            housekeeping::register_reloaded_links(
-                                &mut connections,
-                                &conn_io,
-                                &mut reg,
-                                &new_indices,
                                 srtla_core::utils::now_ms(),
-                            ).await;
-                            // Bootstrap registration when a reload populated an
-                            // empty pool. `start_probing` self-guards (no-op once
-                            // probing has begun), so this only fires on the
-                            // empty-pool -> first-uplinks transition and never
-                            // disturbs an established bond's reload.
-                            if !connections.is_empty() {
-                                let probes = reg.start_probing(
-                                    &mut connections,
-                                    srtla_core::utils::now_ms(),
-                                );
-                                for (idx, pkt) in probes {
-                                    if let Some(conn) = connections.get(idx)
-                                        && let Some(io) = conn_io.get(&conn.conn_id)
-                                    {
-                                        let _ = io.send_control_padded(&pkt).await;
+                            ) {
+                                Some(remote) => {
+                                    // Anything still waiting on a lookup is
+                                    // older than this reload.
+                                    awaiting_lookup = None;
+                                    apply_reload(
+                                        &mut connections,
+                                        &mut conn_io,
+                                        &mut reg,
+                                        &mut seq_tracker,
+                                        &mut last_selected_idx,
+                                        &mut reader_handles,
+                                        &packet_tx,
+                                        &binder,
+                                        new_links,
+                                        &changes.receiver_host,
+                                        changes.receiver_port,
+                                        &ReceiverAddr::Known(remote),
+                                    )
+                                    .await;
+                                }
+                                None => {
+                                    info!(
+                                        "no uplink to join; resolving {} off the packet loop before \
+                                         adding {} uplink(s)",
+                                        changes.receiver_host,
+                                        new_links.len()
+                                    );
+                                    if !reload_lookup_in_flight {
+                                        reload_lookup_in_flight = true;
+                                        spawn_reload_lookup(
+                                            changes.receiver_host.clone(),
+                                            changes.receiver_port,
+                                            reload_lookup_tx.clone(),
+                                        );
                                     }
+                                    awaiting_lookup = Some(changes);
                                 }
                             }
                         }
@@ -583,6 +598,42 @@ pub async fn run_sender_with_config(
                             &config,
                         )
                         .await;
+                    }
+                    Some(answer) = reload_lookup_rx.recv() => {
+                        reload_lookup_in_flight = false;
+                        if let Some(changes) = awaiting_lookup.take()
+                            && let Some(new_links) = changes.new_links.as_deref()
+                        {
+                            // A bond that formed meanwhile still decides
+                            // where new links go; the answer is for an empty
+                            // pool only.
+                            let bond = reload_receiver(
+                                &connections,
+                                &conn_io,
+                                &changes.receiver_host,
+                                changes.receiver_port,
+                                srtla_core::utils::now_ms(),
+                            );
+                            let dial = match (bond, answer) {
+                                (Some(remote), _) | (None, Ok(remote)) => ReceiverAddr::Known(remote),
+                                (None, Err(reason)) => ReceiverAddr::Failed(reason),
+                            };
+                            apply_reload(
+                                &mut connections,
+                                &mut conn_io,
+                                &mut reg,
+                                &mut seq_tracker,
+                                &mut last_selected_idx,
+                                &mut reader_handles,
+                                &packet_tx,
+                                &binder,
+                                new_links,
+                                &changes.receiver_host,
+                                changes.receiver_port,
+                                &dial,
+                            )
+                            .await;
+                        }
                     }
                     $($sighup_branch)*
                     _ = batch_flush_timer.tick() => {
@@ -684,6 +735,83 @@ pub async fn run_sender_with_config(
 
     #[cfg(not(unix))]
     event_loop! {}
+}
+
+/// Apply a queued reload to the pool and bring its fresh links into the bond:
+/// readers, the fast REG2 for links that join a live bond, and the first
+/// probe when the reload populated an empty pool.
+#[allow(clippy::too_many_arguments)]
+async fn apply_reload(
+    connections: &mut SmallVec<srtla_core::connection::SrtlaConnection, 4>,
+    conn_io: &mut ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+    seq_tracker: &mut SequenceTracker,
+    last_selected_idx: &mut Option<usize>,
+    reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
+    packet_tx: &tokio::sync::mpsc::UnboundedSender<uplink::UplinkPacket>,
+    binder: &Arc<dyn crate::net::UplinkBinder>,
+    new_links: &[crate::net::UplinkSpec],
+    receiver_host: &str,
+    receiver_port: u16,
+    dial: &ReceiverAddr,
+) {
+    info!(
+        "applying queued connection changes: {} uplinks",
+        new_links.len()
+    );
+    let (previous_order, new_indices) = apply_connection_changes(
+        connections,
+        conn_io,
+        new_links,
+        receiver_host,
+        receiver_port,
+        dial,
+        last_selected_idx,
+        seq_tracker,
+        binder,
+    )
+    .await;
+    reg.remap_connections(&previous_order, connections);
+    info!("connection changes applied successfully");
+    sync_readers(connections, conn_io, reader_handles, packet_tx);
+    housekeeping::register_reloaded_links(
+        connections,
+        conn_io,
+        reg,
+        &new_indices,
+        srtla_core::utils::now_ms(),
+    )
+    .await;
+    // Bootstrap registration when a reload populated an empty pool.
+    // `start_probing` self-guards (no-op once probing has begun), so this only
+    // fires on the empty-pool -> first-uplinks transition and never disturbs an
+    // established bond's reload.
+    if !connections.is_empty() {
+        let probes = reg.start_probing(connections, srtla_core::utils::now_ms());
+        for (idx, pkt) in probes {
+            if let Some(conn) = connections.get(idx)
+                && let Some(io) = conn_io.get(&conn.conn_id)
+            {
+                let _ = io.send_control_padded(&pkt).await;
+            }
+        }
+    }
+}
+
+/// Resolve the receiver for a reload that has no link to join, off the packet
+/// loop, and answer on `tx`. The error text is what an inline lookup would
+/// have logged for each uplink it failed to add.
+fn spawn_reload_lookup(
+    receiver_host: String,
+    receiver_port: u16,
+    tx: tokio::sync::mpsc::UnboundedSender<std::result::Result<SocketAddr, String>>,
+) {
+    tokio::spawn(async move {
+        let answer = crate::net::resolve_remote(&receiver_host, receiver_port)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx.send(answer);
+    });
 }
 
 /// The ADR-003 identity echo for every live uplink, keyed by `conn_id`.
