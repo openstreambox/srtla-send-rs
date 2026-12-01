@@ -30,6 +30,7 @@ mod tests {
     fn make_healthy_busy(conn: &mut SrtlaConnection, now: u64) {
         conn.in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS * 2;
         conn.last_ack_or_rtt_sample_ms = now;
+        conn.note_srt_ack_rx(now);
         conn.last_received = Some(now);
     }
 
@@ -554,10 +555,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_trickle_onto_a_silent_link_that_heard_the_ack_stream_is_pulled_after_one_packet() {
-        // A link whose last packet was the receiver's SRT ACK, cut; 150 ms
-        // later the scheduler spills a trickle onto it. Once the link is
-        // silent for the window and its first packet is past its feedback
-        // time, that one packet is enough.
+        // A link that was hearing the receiver's SRT ACK stream, cut; 150 ms
+        // later the scheduler spills a trickle onto it. Once its first packet
+        // has gone unanswered for the silence window, that one packet is
+        // enough.
         let t = now_ms();
         let setup = |hears_acks: bool| async move {
             let mut conns = create_test_connections(2).await;
@@ -578,9 +579,12 @@ mod tests {
         };
 
         let mut conns = setup(true).await;
-        select_at(&mut conns, t + 50);
-        assert!(!conns[0].stall_gated, "not silent for the window yet");
-        select_at(&mut conns, t + 110);
+        select_at(&mut conns, t + 200);
+        assert!(
+            !conns[0].stall_gated,
+            "the packet has not waited out the silence window"
+        );
+        select_at(&mut conns, t + 260);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
 
         // A link that lives on keepalive echoes (the receiver sends it no
@@ -598,7 +602,7 @@ mod tests {
         hear_ack_stream(&mut conns[0], t - 360);
         conns[0].note_srt_ack_rx(t - 150);
         conns[0].last_received = Some(t - 150);
-        select_at(&mut conns, t + 110);
+        select_at(&mut conns, t + 260);
         assert_eq!(
             conns[0].payload_gate().0,
             PayloadGate::Pulled("silence"),
@@ -622,6 +626,29 @@ mod tests {
         assert!(
             !conns[0].stall_gated,
             "the stream ended well before its last echo"
+        );
+
+        // Five ACKs spread over more than the window are not a stream.
+        let mut conns = setup(false).await;
+        for i in 0..5u64 {
+            conns[0].note_srt_ack_rx(t - 150 - (4 - i) * 300);
+        }
+        conns[0].last_received = Some(t - 150);
+        select_at(&mut conns, t + 600);
+        assert!(
+            !conns[0].stall_gated,
+            "five ACKs over 1.2 s are not the stream"
+        );
+
+        // An echo 250 ms after the stream still counts as hearing it.
+        let mut conns = setup(false).await;
+        hear_ack_stream(&mut conns[0], t - 400);
+        conns[0].last_received = Some(t - 150);
+        select_at(&mut conns, t + 260);
+        assert_eq!(
+            conns[0].payload_gate().0,
+            PayloadGate::Pulled("silence"),
+            "an echo within 500 ms of the stream keeps the evidence"
         );
     }
 
@@ -775,5 +802,101 @@ mod tests {
         let json = serde_json::to_value(stats.control_snapshot()).unwrap();
         let age = json["links"][0]["payload_gate_age_ms"].as_u64().unwrap();
         assert!(age < 5_000, "age since creation, got {age} ms");
+    }
+
+    #[tokio::test]
+    async fn an_encoder_pause_pulls_nothing_when_media_resumes() {
+        // Media stops for 300 ms: no link hears an SRT ACK, the receiver has
+        // nothing to acknowledge. When it resumes, the first packet on a link
+        // that heard the stream is answered within a round trip, and neither
+        // the one-packet silence arm nor the quiet rule may pull it first.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(20, t - 5_000);
+        hear_ack_stream(&mut conns[0], t - 300);
+        conns[0].last_ack_or_rtt_sample_ms = t - 300;
+        hear_ack_stream(&mut conns[1], t - 300);
+        conns[1].last_ack_or_rtt_sample_ms = t - 300;
+        conns[1].in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS * 2;
+        send_originals(&mut conns[0], 100, 1, t);
+        let _ =
+            srtla_core::selection::select_connection_idx(&mut conns, None, t + 120, &enhanced());
+        assert!(
+            !conns[0].stall_gated,
+            "silence that began before the payload is not a missing answer"
+        );
+        // The receiver acknowledges the resumed media, down every link.
+        hear_ack_stream(&mut conns[0], t + 290);
+        hear_ack_stream(&mut conns[1], t + 290);
+        let _ =
+            srtla_core::selection::select_connection_idx(&mut conns, None, t + 300, &enhanced());
+        assert!(!conns[0].stall_gated);
+        assert_eq!(conns[0].silence_pulls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_link_is_not_pulled_while_the_bond_hears_only_echoes() {
+        // An encoder pause and one missed echo on the quiet link: the sibling
+        // heard a keepalive echo just now, but nobody has heard an SRT ACK for
+        // longer than the quiet floor. Nothing is being acknowledged, so the
+        // quiet link's silence says nothing about its path.
+        use srtla_core::config_snapshot::QUIET_SILENCE_FLOOR_MS as QUIET;
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(20, t - 5_000);
+        hear_ack_stream(&mut conns[0], t - QUIET - 400);
+        conns[0].last_received = Some(t - QUIET);
+        conns[0].last_ack_or_rtt_sample_ms = t - QUIET;
+        hear_ack_stream(&mut conns[1], t - QUIET - 400);
+        conns[1].last_received = Some(t);
+        conns[1].last_ack_or_rtt_sample_ms = t;
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, t + 10, &enhanced());
+        assert!(
+            !conns[0].stall_gated,
+            "no SRT ACK on the bond: no quiet pull"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_grown_latch_rejoins_on_the_path_rtt_not_the_batch_inflated_one() {
+        // At 30 packets/s the receiver's ten-packet ACK batches inflate the
+        // smoothed RTT to ~750 ms while the path is 40 ms. A latch that grew
+        // out of a silence pull rejoins after one staleness window judged on
+        // the path (the 1 s floor), not four inflated round trips.
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        for i in 0..20u64 {
+            conns[0].rtt.update_estimate(40, t - 2_000 + i * 10);
+        }
+        for i in 0..40u64 {
+            conns[0].rtt.update_estimate(750, t - 1_500 + i * 20);
+        }
+        assert!(conns[0].effective_stall_stale_ms(3_000) >= 2_500);
+        assert_eq!(conns[0].path_stale_ms(3_000), 1_000);
+        // The pull escalates on the (inflated) staleness window, at most 3 s.
+        make_healthy_busy(&mut conns[1], t + 3_500);
+        let _ =
+            srtla_core::selection::select_connection_idx(&mut conns, None, t + 3_500, &enhanced());
+        assert!(conns[0].stall_latched());
+
+        let healed = t + 5_000;
+        let mut at = healed;
+        while at <= healed + 1_300 {
+            let ka = conns[0].keepalive_packet(at);
+            conns[0].handle_keepalive_echo(&ka, at + 20);
+            conns[0].last_received = Some(at + 20);
+            make_healthy_busy(&mut conns[1], at + 20);
+            let _ = srtla_core::selection::select_connection_idx(
+                &mut conns,
+                None,
+                at + 20,
+                &enhanced(),
+            );
+            at += 250;
+        }
+        assert!(
+            !conns[0].stall_latched(),
+            "released within about one 1 s window"
+        );
     }
 }

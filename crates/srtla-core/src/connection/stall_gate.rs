@@ -220,6 +220,20 @@ impl SrtlaConnection {
             .min(ceiling_ms)
     }
 
+    /// [`Self::effective_stall_stale_ms`] on the path RTT
+    /// ([`Self::rejoin_rtt_ms`]) instead of the smoothed RTT.
+    #[inline]
+    pub fn path_stale_ms(&self, ceiling_ms: u64) -> u64 {
+        use crate::config_snapshot::{STALL_STALE_FLOOR_MS, STALL_STALE_RTT_MULT};
+        let rtt = self.rejoin_rtt_ms();
+        if rtt <= 0.0 {
+            return ceiling_ms;
+        }
+        ((rtt as u64).saturating_mul(STALL_STALE_RTT_MULT))
+            .max(STALL_STALE_FLOOR_MS)
+            .min(ceiling_ms)
+    }
+
     /// `stall_deselect` signal (pure read; never mutates). True for a connected
     /// link that carries stall load ([`Self::has_stall_load`]: an in-flight
     /// backlog of at least `min_in_flight`, or enough payload sent since its
@@ -396,7 +410,17 @@ impl SrtlaConnection {
         // gently a link should be reloaded does not depend on how long it sat
         // out, and scaling it too would leave a link at the ramp floor for
         // minutes after it finally recovered.
-        let dwell_ms = stale_ms
+        // A latch that grew out of a pull followed a path that delivered
+        // nothing; its window is judged on the path RTT, since on a lightly
+        // loaded link the receiver's ACK batching inflates the smoothed RTT
+        // (to ~750 ms at 30 packets/s) and with it the window, so a healed
+        // cut waited 3 s.
+        let dwell_window_ms = if self.stall_latch_on_pull {
+            self.path_stale_ms(stale_ceiling_ms)
+        } else {
+            stale_ms
+        };
+        let dwell_ms = dwell_window_ms
             .saturating_mul(dwell_mult)
             .saturating_mul(self.stall_rejoin_backoff.max(1) as u64);
         if now_ms.saturating_sub(self.stall_recovery_since_ms) >= dwell_ms {
@@ -444,7 +468,7 @@ impl SrtlaConnection {
     /// for this selection pass. Returns `true` when this link is a healthy
     /// carrier (not timed out, schedulable, not latched, not silence-pulled).
     ///
-    /// `bond_rx_ms` is the newest inbound packet on any registered link (see
+    /// `bond_rx_ms` is the newest SRT ACK on any registered link (see
     /// [`Self::is_quietly_dead`]).
     pub(crate) fn refresh_stall_state(
         &mut self,
@@ -836,13 +860,22 @@ impl SrtlaConnection {
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
         use crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS;
-        let min_sends = if self.hears_ack_stream() {
-            1
-        } else {
-            SILENCE_PULL_MIN_UNPROVEN_SENDS
-        };
+        // The one-packet arm also needs its first packet to have waited out
+        // the silence window itself: silence that began before the payload
+        // (an encoder pause, when the receiver had nothing to acknowledge on
+        // any link) is not an answer missing; silence that outlasts the
+        // payload by the window is.
+        let one_packet_due = self.hears_ack_stream()
+            && self.unproven_sends_due_after(1, self.rejoin_rtt_ms(), now_ms)
+            && now_ms.saturating_sub(self.first_unproven_send_ms)
+                >= self.silence_pull_window_ms(crate::config_snapshot::STALL_ACK_STALE_MS);
         self.in_flight_packets >= min_in_flight
-            || self.unproven_sends_due_after(min_sends, self.rejoin_rtt_ms(), now_ms)
+            || one_packet_due
+            || self.unproven_sends_due_after(
+                SILENCE_PULL_MIN_UNPROVEN_SENDS,
+                self.rejoin_rtt_ms(),
+                now_ms,
+            )
     }
 
     /// A link that carries nothing has no load for [`Self::is_briefly_silent`]
@@ -854,7 +887,8 @@ impl SrtlaConnection {
     /// has heard nothing at all for the unproven-send floor (one keepalive
     /// period and a half, so a missed echo is not enough) while a sibling heard
     /// the receiver within the silence-pull floor has lost its path. `bond_rx_ms`
-    /// is the newest inbound packet on any registered link. When the whole bond
+    /// is the newest SRT ACK on any registered link: the receiver is still
+    /// acknowledging media, so an encoder pause pulls nothing. When the whole bond
     /// is silent (the encoder stopped, the receiver went away) nothing is
     /// pulled.
     ///
@@ -878,6 +912,12 @@ impl SrtlaConnection {
             && self.hears_ack_stream()
             && now_ms.saturating_sub(lr) >= window
             && bond_rx_ms.is_some_and(|rx| now_ms.saturating_sub(rx) < SILENCE_PULL_FLOOR_MS)
+    }
+
+    /// `now_ms()` of the last SRT ACK that arrived on this link; `0` = none.
+    #[inline(always)]
+    pub fn last_srt_ack_rx_ms(&self) -> u64 {
+        self.last_srt_ack_rx_ms
     }
 
     /// Record an SRT ACK arriving on this link (see [`Self::hears_ack_stream`]).
