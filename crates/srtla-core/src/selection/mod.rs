@@ -109,20 +109,27 @@ pub fn select_connection_idx(
 /// not carry a config.
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
-    // The newest SRT ACK on any registered link: whether the receiver is still
-    // acknowledging media on the bond (see `is_quietly_dead`). A keepalive
-    // echo does not count; during an encoder pause nothing is acknowledged
-    // and no idle link is judged quiet.
-    let bond_rx_ms = conns
+    // SRT ACKs every registered link has received: how many each link missed
+    // since it last heard anything (see `missed_the_ack_stream`). During an
+    // encoder pause nothing is acknowledged, and nothing counts.
+    let bond_acks: u64 = conns
         .iter()
-        .filter(|c| c.connected && c.last_srt_ack_rx_ms() != 0)
-        .map(|c| c.last_srt_ack_rx_ms())
-        .max();
+        .filter(|c| c.connected)
+        .map(|c| c.srt_acks_rx_total())
+        .sum();
+    for c in conns.iter_mut() {
+        let own = if c.connected {
+            c.srt_acks_rx_total()
+        } else {
+            0
+        };
+        c.note_bond_acks(bond_acks.saturating_sub(own));
+    }
     let mut any_healthy = false;
     let mut any_pulled = false;
     let mut any_recovering = false;
     for c in conns.iter_mut() {
-        if c.refresh_stall_state(current_time_ms, config, bond_rx_ms) {
+        if c.refresh_stall_state(current_time_ms, config) {
             any_healthy = true;
         } else if c.is_pulled_carrier(current_time_ms) {
             any_pulled = true;

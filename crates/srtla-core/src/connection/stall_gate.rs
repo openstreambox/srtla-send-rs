@@ -423,7 +423,12 @@ impl SrtlaConnection {
         let dwell_ms = dwell_window_ms
             .saturating_mul(dwell_mult)
             .saturating_mul(self.stall_rejoin_backoff.max(1) as u64);
-        if now_ms.saturating_sub(self.stall_recovery_since_ms) >= dwell_ms {
+        // The proof must have been renewed during the dwell: one echo that
+        // started the run and was never followed by another is a blip, not a
+        // path that delivers again.
+        if now_ms.saturating_sub(self.stall_recovery_since_ms) >= dwell_ms
+            && self.last_ack_or_rtt_sample_ms > self.stall_recovery_since_ms
+        {
             debug!(
                 "{}: stall latch released after sustained proof ({}ms dwell), ramping share back \
                  over {}ms",
@@ -467,15 +472,7 @@ impl SrtlaConnection {
     /// Refresh liveness timeout, delivery budget, silence pull and stall latch
     /// for this selection pass. Returns `true` when this link is a healthy
     /// carrier (not timed out, schedulable, not latched, not silence-pulled).
-    ///
-    /// `bond_rx_ms` is the newest SRT ACK on any registered link (see
-    /// [`Self::is_quietly_dead`]).
-    pub(crate) fn refresh_stall_state(
-        &mut self,
-        now_ms: u64,
-        config: &ConfigSnapshot,
-        bond_rx_ms: Option<u64>,
-    ) -> bool {
+    pub(crate) fn refresh_stall_state(&mut self, now_ms: u64, config: &ConfigSnapshot) -> bool {
         self.conn_timeout_ms = config.conn_timeout_ms;
         self.delay_budget_ms = config.negotiated_latency_ms;
         if !config.stall_deselect {
@@ -491,7 +488,6 @@ impl SrtlaConnection {
             now_ms,
             config.stall_min_in_flight,
             config.stall_ack_stale_ms,
-            bond_rx_ms,
         );
         self.update_proof_pull(now_ms);
         self.update_stall_latch(
@@ -860,15 +856,12 @@ impl SrtlaConnection {
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
         use crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS;
-        // The one-packet arm also needs its first packet to have waited out
-        // the silence window itself: silence that began before the payload
-        // (an encoder pause, when the receiver had nothing to acknowledge on
-        // any link) is not an answer missing; silence that outlasts the
-        // payload by the window is.
-        let one_packet_due = self.hears_ack_stream()
-            && self.unproven_sends_due_after(1, self.rejoin_rtt_ms(), now_ms)
-            && now_ms.saturating_sub(self.first_unproven_send_ms)
-                >= self.silence_pull_window_ms(crate::config_snapshot::STALL_ACK_STALE_MS);
+        // The one-packet arm also needs the other links to have heard SRT
+        // ACKs this one did not: silence during an encoder pause, or while
+        // the receiver holds its cumulative ACK for a lost packet, is shared
+        // by every link and is not an answer missing.
+        let one_packet_due = self.missed_the_ack_stream()
+            && self.unproven_sends_due_after(1, self.rejoin_rtt_ms(), now_ms);
         self.in_flight_packets >= min_in_flight
             || one_packet_due
             || self.unproven_sends_due_after(
@@ -882,36 +875,55 @@ impl SrtlaConnection {
     /// to weigh, so a path cut while the scheduler had parked the stream
     /// elsewhere stays eligible, and the next burst the scheduler spills onto
     /// it (a keyframe, the sibling slowing down) goes into the cut. Silence
-    /// alone says enough when it is long and the bond is not silent: the
-    /// receiver sends every SRT ACK down every registered link, so a link that
-    /// has heard nothing at all for the unproven-send floor (one keepalive
-    /// period and a half, so a missed echo is not enough) while a sibling heard
-    /// the receiver within the silence-pull floor has lost its path. `bond_rx_ms`
-    /// is the newest SRT ACK on any registered link: the receiver is still
-    /// acknowledging media, so an encoder pause pulls nothing. When the whole bond
-    /// is silent (the encoder stopped, the receiver went away) nothing is
-    /// pulled.
-    ///
-    /// Only a link that hears the receiver's ACK stream qualifies (see
-    /// [`Self::hears_ack_stream`]). A receiver that sends them
-    /// only on the active path leaves an idle link with keepalive echoes
-    /// alone, a second apart, and such a link is never judged quiet. The pull
-    /// waits one keepalive period and a margin, so an echo arriving in time
-    /// always ends the silence first. It holds until the link speaks and never
-    /// escalates to the latch: it exists to keep a burst out, while a link the
-    /// scheduler actually loads is judged by the loaded tiers.
+    /// alone says enough when the link was hearing the receiver's ACK stream
+    /// and has since missed SRT ACKs its siblings heard (see
+    /// [`Self::missed_the_ack_stream`]): it has been silent for the silence
+    /// window while the receiver was acknowledging media down every link.
+    /// The pull holds until the link speaks and never escalates to the latch:
+    /// it exists to keep a burst out, while a link the scheduler actually
+    /// loads is judged by the loaded tiers.
     #[inline]
-    pub fn is_quietly_dead(&self, now_ms: u64, bond_rx_ms: Option<u64>) -> bool {
-        use crate::config_snapshot::{QUIET_SILENCE_FLOOR_MS, SILENCE_PULL_FLOOR_MS};
-        let Some(lr) = self.last_received else {
-            return false;
-        };
-        let window =
-            QUIET_SILENCE_FLOOR_MS.max((self.rejoin_rtt_ms().max(0.0) as u64).saturating_mul(2));
+    pub fn is_quietly_dead(&self, now_ms: u64, stale_ceiling_ms: u64) -> bool {
         self.connected
-            && self.hears_ack_stream()
-            && now_ms.saturating_sub(lr) >= window
-            && bond_rx_ms.is_some_and(|rx| now_ms.saturating_sub(rx) < SILENCE_PULL_FLOOR_MS)
+            && self.missed_the_ack_stream()
+            && self.last_received.is_some_and(|lr| {
+                now_ms.saturating_sub(lr) >= self.silence_pull_window_ms(stale_ceiling_ms)
+            })
+    }
+
+    /// Whether this link was hearing the receiver's SRT ACK stream
+    /// ([`Self::hears_ack_stream`]) and has since missed at least
+    /// [`crate::config_snapshot::MISSED_ACKS_MIN`] SRT ACKs the other links
+    /// received ([`Self::acks_missed`]).
+    #[inline]
+    pub fn missed_the_ack_stream(&self) -> bool {
+        self.hears_ack_stream() && self.acks_missed >= crate::config_snapshot::MISSED_ACKS_MIN
+    }
+
+    /// SRT ACKs the other registered links received since this link last
+    /// heard anything, as of the last selection pass.
+    #[inline(always)]
+    pub fn acks_missed(&self) -> u64 {
+        self.acks_missed
+    }
+
+    /// Selection-pass bookkeeping for [`Self::acks_missed`]: `others` is the
+    /// total of SRT ACKs every other registered link has received. When this
+    /// link has heard something since the last pass the count restarts from
+    /// here.
+    #[inline]
+    pub(crate) fn note_bond_acks(&mut self, others: u64) {
+        if self.bond_acks_rx_mark != self.last_received {
+            self.bond_acks_rx_mark = self.last_received;
+            self.bond_acks_at_rx = others;
+        }
+        self.acks_missed = others.saturating_sub(self.bond_acks_at_rx);
+    }
+
+    /// SRT ACKs received on this link over the connection's life.
+    #[inline(always)]
+    pub fn srt_acks_rx_total(&self) -> u64 {
+        self.srt_acks_rx_total
     }
 
     /// `now_ms()` of the last SRT ACK that arrived on this link; `0` = none.
@@ -926,6 +938,7 @@ impl SrtlaConnection {
         self.srt_ack_rx_ring[self.srt_ack_rx_next] = now_ms;
         self.srt_ack_rx_next = (self.srt_ack_rx_next + 1) % self.srt_ack_rx_ring.len();
         self.last_srt_ack_rx_ms = now_ms;
+        self.srt_acks_rx_total = self.srt_acks_rx_total.saturating_add(1);
     }
 
     /// Whether this link heard the receiver's SRT ACK stream up to its last
@@ -1026,10 +1039,9 @@ impl SrtlaConnection {
         now_ms: u64,
         min_in_flight: i32,
         stale_ceiling_ms: u64,
-        bond_rx_ms: Option<u64>,
     ) {
         let loaded = self.is_briefly_silent(now_ms, min_in_flight, stale_ceiling_ms);
-        if loaded || self.is_quietly_dead(now_ms, bond_rx_ms) {
+        if loaded || self.is_quietly_dead(now_ms, stale_ceiling_ms) {
             // A quiet pull that gains load becomes a loaded one, which may
             // escalate; a loaded one never turns quiet.
             self.silence_pull_quiet = if self.silence_pulled {
