@@ -883,28 +883,27 @@ impl SrtlaConnection {
     /// Record an SRT ACK arriving on this link (see [`Self::hears_ack_stream`]).
     #[inline]
     pub fn note_srt_ack_rx(&mut self, now_ms: u64) {
-        use crate::config_snapshot::ACK_STREAM_MAX_GAP_MS;
-        let in_run = self.last_srt_ack_rx_ms != 0
-            && now_ms.saturating_sub(self.last_srt_ack_rx_ms) <= ACK_STREAM_MAX_GAP_MS;
-        self.srt_ack_run = if in_run {
-            self.srt_ack_run.saturating_add(1)
-        } else {
-            1
-        };
+        self.srt_ack_rx_ring[self.srt_ack_rx_next] = now_ms;
+        self.srt_ack_rx_next = (self.srt_ack_rx_next + 1) % self.srt_ack_rx_ring.len();
         self.last_srt_ack_rx_ms = now_ms;
     }
 
     /// Whether this link heard the receiver's SRT ACK stream up to its last
-    /// inbound packet: a run of [`crate::config_snapshot::ACK_STREAM_MIN_RUN`]
-    /// ACKs close together, the last of them no more than the same gap before
-    /// that packet (a keepalive echo arriving just after it does not break
-    /// the evidence). On such a link, silence while the bond streams means the
-    /// path back is gone, not that the link is idle. A link that hears only
-    /// keepalive echoes, a second apart, never qualifies.
+    /// inbound packet: its last [`crate::config_snapshot::ACK_STREAM_MIN_ACKS`]
+    /// SRT ACKs arrived within [`crate::config_snapshot::ACK_STREAM_WINDOW_MS`],
+    /// and its last inbound packet came no more than
+    /// [`crate::config_snapshot::ACK_STREAM_MAX_GAP_MS`] after the last of them
+    /// (a keepalive echo just after the stream does not hide it). On such a
+    /// link, silence while the bond streams means the path back is gone, not
+    /// that the link is idle. A count over a window, not a run of close gaps,
+    /// so one late ACK does not erase the evidence. A link that hears only
+    /// keepalive echoes, a second apart, or one stray ACK, never qualifies.
     #[inline]
     pub fn hears_ack_stream(&self) -> bool {
-        use crate::config_snapshot::{ACK_STREAM_MAX_GAP_MS, ACK_STREAM_MIN_RUN};
-        self.srt_ack_run >= ACK_STREAM_MIN_RUN
+        use crate::config_snapshot::{ACK_STREAM_MAX_GAP_MS, ACK_STREAM_WINDOW_MS};
+        let oldest = self.srt_ack_rx_ring.iter().copied().min().unwrap_or(0);
+        oldest != 0
+            && self.last_srt_ack_rx_ms.saturating_sub(oldest) <= ACK_STREAM_WINDOW_MS
             && self.last_received.is_some_and(|lr| {
                 lr.saturating_sub(self.last_srt_ack_rx_ms) <= ACK_STREAM_MAX_GAP_MS
             })
