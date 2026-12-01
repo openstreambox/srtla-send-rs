@@ -895,16 +895,33 @@ impl SrtlaConnection {
     /// Whether this link was hearing the receiver's SRT ACK stream
     /// ([`Self::hears_ack_stream`]) and has since missed at least
     /// [`crate::config_snapshot::MISSED_ACKS_MIN`] SRT ACKs the other links
-    /// received ([`Self::acks_missed`]), the first of them at least twice its
-    /// path RTT (and 100 ms) ago: a link on a longer path gets its copies
-    /// later than its siblings, and copies still in transit are not missed.
+    /// received ([`Self::acks_missed`]), at least twice its path RTT (and
+    /// 100 ms) ago: a link on a longer path gets its copies later than its
+    /// siblings, and copies still in transit are not missed.
+    ///
+    /// That allowance runs from the link's own last packet when the stream
+    /// was flowing as it went silent (the siblings heard their first ACK it
+    /// missed within [`crate::config_snapshot::ACK_STREAM_MAX_GAP_MS`] of it),
+    /// so a cut is judged from the cut. After a pause every link shared, it
+    /// runs from the first missed ACK instead, when the stream resumed.
     #[inline]
     pub fn missed_the_ack_stream(&self, now_ms: u64) -> bool {
+        use crate::config_snapshot::{ACK_STREAM_MAX_GAP_MS, MISSED_ACKS_MIN};
         let transit_ms = ((self.rejoin_rtt_ms().max(0.0) as u64).saturating_mul(2)).max(100);
-        self.hears_ack_stream()
-            && self.acks_missed >= crate::config_snapshot::MISSED_ACKS_MIN
-            && self.acks_missed_since_ms != 0
-            && now_ms.saturating_sub(self.acks_missed_since_ms) >= transit_ms
+        if !self.hears_ack_stream()
+            || self.acks_missed < MISSED_ACKS_MIN
+            || self.acks_missed_since_ms == 0
+        {
+            return false;
+        }
+        let last_rx = self.last_received.unwrap_or(self.acks_missed_since_ms);
+        let flowing = self.acks_missed_since_ms.saturating_sub(last_rx) <= ACK_STREAM_MAX_GAP_MS;
+        let since = if flowing {
+            last_rx
+        } else {
+            self.acks_missed_since_ms
+        };
+        now_ms.saturating_sub(since) >= transit_ms
     }
 
     /// SRT ACKs the other registered links received since this link last
