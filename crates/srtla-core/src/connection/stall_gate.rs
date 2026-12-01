@@ -368,7 +368,11 @@ impl SrtlaConnection {
         // the smoothed RTT. Both conditions restart the dwell, so a link only
         // rejoins on a run of proof that a packet of real payload could have
         // ridden.
+        // Only proof earned after the latch engaged counts: proof from before
+        // it describes the path that just failed, and a returning downlink
+        // carries no news about the uplink.
         let proof_fresh = self.last_ack_or_rtt_sample_ms != 0
+            && self.last_ack_or_rtt_sample_ms >= self.stall_latched_since_ms
             && now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms) < proof_window_ms
             && delivery_proof_is_timely(self.rejoin_rtt_ms(), self.delay_budget_ms);
         if !proof_fresh {
@@ -512,7 +516,7 @@ impl SrtlaConnection {
     /// Whether this link is latched but serving its rejoin dwell: it proves
     /// delivery again.
     #[inline]
-    pub(crate) fn is_recovering_latch(&self) -> bool {
+    pub fn is_recovering_latch(&self) -> bool {
         self.stall_latched() && self.stall_recovery_since_ms != 0
     }
 
@@ -822,20 +826,20 @@ impl SrtlaConnection {
     /// stretches on a lightly loaded link: the evidence is the silence, the
     /// load only says the link matters.
     ///
-    /// Payload handed to a link that had already been silent for the silence
-    /// window when the first of it went out (an idle link the scheduler
-    /// spills a burst onto) counts from the first packet: the silence came
-    /// before the payload, so it cannot be the receiver's ACK batching, and at
-    /// a trickle of 15 packets/s ten packets would take most of a second.
+    /// On a link that hears the receiver's ACK stream (its last inbound
+    /// packet was an SRT ACK, which the receiver sends down every link of the
+    /// group every few ms), one unanswered packet past its feedback time is
+    /// load enough: silence for the window on such a link is no ACK batching,
+    /// and at a trickle of 15 packets/s ten packets would take most of a
+    /// second. A link that lives on keepalive echoes (a receiver that sends
+    /// SRT ACKs only on the active path) keeps the ACK-interval count, because
+    /// its silence between echoes is normal.
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
         use crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS;
-        let silent_before_payload = self.unproven_sends > 0
-            && self.last_received.is_some_and(|lr| {
-                self.first_unproven_send_ms.saturating_sub(lr)
-                    >= self.silence_pull_window_ms(crate::config_snapshot::STALL_ACK_STALE_MS)
-            });
-        let min_sends = if silent_before_payload {
+        let hears_ack_stream =
+            self.last_srt_ack_rx_ms != 0 && self.last_received == Some(self.last_srt_ack_rx_ms);
+        let min_sends = if hears_ack_stream {
             1
         } else {
             SILENCE_PULL_MIN_UNPROVEN_SENDS
