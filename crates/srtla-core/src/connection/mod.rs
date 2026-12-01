@@ -476,6 +476,9 @@ pub struct SrtlaConnection {
     /// SRT ACKs the other links received since this link last heard anything
     /// (see [`Self::acks_missed`]), refreshed every selection pass.
     pub(crate) acks_missed: u64,
+    /// `now_ms()` of the selection pass that first saw [`Self::acks_missed`]
+    /// above zero; `0` while it is zero.
+    pub(crate) acks_missed_since_ms: u64,
     /// The arm that engaged the current latch (see [`Self::stall_arm`]).
     pub(crate) stall_latch_reason: &'static str,
     /// Routing view of the payload gate, as of the last selection pass that
@@ -631,6 +634,7 @@ impl SrtlaConnection {
             bond_acks_at_rx: 0,
             bond_acks_rx_mark: None,
             acks_missed: 0,
+            acks_missed_since_ms: 0,
             stall_latch_reason: "",
             payload_gate: PayloadGate::Open,
             payload_gate_since_ms: now,
