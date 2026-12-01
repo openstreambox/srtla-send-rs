@@ -350,4 +350,27 @@ mod tests {
         assert!(conns[1].stall_latched());
         assert!(!conns[0].stall_gated && !conns[1].stall_gated);
     }
+
+    #[tokio::test]
+    async fn ack_batching_does_not_stretch_the_silence_window() {
+        // A link at 25 packets/s: the receiver's ten-packet SRTLA ACK batches
+        // inflate the smoothed RTT to about 400 ms, while the path's recent
+        // floor stays at 50 ms. Silence is judged on the path.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        for i in 0..20u64 {
+            conns[0].rtt.update_estimate(50, t - 3_000 + i * 10);
+        }
+        for i in 0..40u64 {
+            conns[0].rtt.update_estimate(400, t - 2_000 + i * 20);
+        }
+        assert!(conns[0].get_smooth_rtt_ms() > 300.0);
+        assert!(conns[0].silence_pull_window_ms(3_000) <= 250);
+        conns[0].last_ack_or_rtt_sample_ms = t - 300;
+        conns[0].last_received = Some(t - 300);
+        send_originals(&mut conns[0], 100, 12, t - 600);
+        make_healthy_busy(&mut conns[1], t);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, t, &enhanced());
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
 }
