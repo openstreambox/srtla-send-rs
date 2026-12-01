@@ -66,7 +66,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         last_srt_ack_rx_ms: 0,
         stall_latch_reason: "",
         payload_gate: crate::connection::PayloadGate::Open,
-        payload_gate_since_ms: 0,
+        payload_gate_since_ms: now_ms(),
         delivery: crate::connection::delivery::DeliveryLedger::new(),
         data_packets_queued_total: 0,
         srtla_ack_entries_total: 0,

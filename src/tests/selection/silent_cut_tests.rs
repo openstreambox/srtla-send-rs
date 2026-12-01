@@ -142,7 +142,8 @@ mod tests {
         assert_eq!(gate, PayloadGate::Pulled("silence"));
         assert_eq!(since, t);
         assert_eq!(gate.as_str(), "pulled");
-        assert_eq!(conns[1].payload_gate(), (PayloadGate::Open, 0));
+        assert_eq!(conns[1].payload_gate().0, PayloadGate::Open);
+        assert!(conns[1].payload_gate().1 <= t, "open since it was created");
 
         // Still silent past the unproven-send floor: the pull escalates.
         let later = t + 1_200;
@@ -234,13 +235,24 @@ mod tests {
         assert_eq!(json["delivery_report"], 1);
         assert_eq!(json["sender_session_id"].as_str().unwrap().len(), 32);
         let (mono, clock) = crate::stats::host_monotonic_ms();
-        assert_eq!(clock, "monotonic");
-        assert_eq!(json["snapshot_clock"], "monotonic");
         let sampled = json["snapshot_mono_ms"].as_u64().unwrap();
-        assert!(
-            sampled <= mono && mono - sampled < 5_000,
-            "host CLOCK_MONOTONIC, not now_ms()"
-        );
+        assert_eq!(json["snapshot_clock"], clock);
+        if cfg!(unix) {
+            // The host's CLOCK_MONOTONIC, which a same-host reader compares
+            // with its own; elsewhere only this process's clock.
+            assert_eq!(clock, "monotonic");
+            assert!(
+                sampled <= mono && mono - sampled < 5_000,
+                "host CLOCK_MONOTONIC"
+            );
+        } else {
+            assert_eq!(clock, "process");
+            assert!(sampled <= mono, "process clock, non-decreasing");
+        }
+        // A link never held reports how long it has been open, from its
+        // creation, not from the clock's anchor.
+        let open_for = json["links"][1]["payload_gate_age_ms"].as_u64().unwrap();
+        assert!(open_for < 60_000, "age since creation, got {open_for} ms");
         let link = &json["links"][0];
         assert_eq!(link["incarnation"], d.incarnation);
         assert_eq!(link["originals_sent_total"], 30);
@@ -513,5 +525,142 @@ mod tests {
         ack.srtla_ack_numbers.extend(50..60);
         apply_link_feedback(0, &mut conns, &SequenceTracker::new(), false, &ack, t + 40);
         assert_eq!(conns[0].delivery_counts().originals_acked, 10);
+    }
+
+    #[tokio::test]
+    async fn a_burst_onto_an_idle_link_that_already_went_silent_is_pulled_after_one_packet() {
+        // An idle link cut just after its last packet; 600 ms later the
+        // scheduler spills a trickle onto it. The silence came first, so the
+        // first unanswered packet is enough once its feedback time is up.
+        let t = now_ms();
+        let setup = |silent_before: u64| async move {
+            let mut conns = create_test_connections(2).await;
+            conns[0].rtt.update_estimate(20, t - 5_000);
+            conns[0].last_ack_or_rtt_sample_ms = t - silent_before;
+            conns[0].last_received = Some(t - silent_before);
+            send_originals(&mut conns[0], 100, 1, t);
+            conns
+        };
+        let select_at = |conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, at: u64| {
+            make_healthy_busy(&mut conns[1], at);
+            let _ = srtla_core::selection::select_connection_idx(conns, None, at, &enhanced());
+        };
+
+        let mut conns = setup(600).await;
+        select_at(&mut conns, t + 50);
+        assert!(!conns[0].stall_gated, "its feedback time is not up yet");
+        select_at(&mut conns, t + 110);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+
+        // A link that was talking until the payload began still owes a batch.
+        let mut conns = setup(100).await;
+        select_at(&mut conns, t + 300);
+        assert!(
+            !conns[0].stall_gated,
+            "one packet into a link that just spoke"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_return_pause_after_stale_proof_does_not_latch() {
+        // Proof went 725 ms stale, then the return path pauses for 300 ms with
+        // a full backlog: the pull takes the link out, the sibling's
+        // cumulative ACK drains the backlog, and when the link speaks again
+        // the pull lifts. Nothing latches, because the silence never reached
+        // the escalation window, however old the proof was.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(50, t - 2_000);
+        conns[0].last_ack_or_rtt_sample_ms = t - 725;
+        conns[0].last_received = Some(t);
+        send_originals(&mut conns[0], 100, STALL_MIN_IN_FLIGHT_PACKETS as u32, t);
+        let select_at = |conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, at: u64| {
+            make_healthy_busy(&mut conns[1], at);
+            let _ = srtla_core::selection::select_connection_idx(conns, None, at, &enhanced());
+        };
+        select_at(&mut conns, t + 250);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+        conns[0].handle_srt_ack(100 + STALL_MIN_IN_FLIGHT_PACKETS - 1, t + 260, false);
+        select_at(&mut conns, t + 275);
+        assert!(
+            !conns[0].stall_latched(),
+            "proof 1 s old, silence only 275 ms"
+        );
+        conns[0].last_received = Some(t + 300);
+        select_at(&mut conns, t + 300);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Open);
+        assert_eq!(conns[0].stall_gate_events(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_stream_goes_to_the_latched_link_that_proves_again_not_to_a_pulled_one() {
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let config = ConfigSnapshot { mode, ..enhanced() };
+            let t = now_ms();
+            let mut conns = silent_pair(400, t).await;
+            make_healthy_busy(&mut conns[1], t + 1_200);
+            let _ =
+                srtla_core::selection::select_connection_idx(&mut conns, None, t + 1_200, &config);
+            assert!(conns[0].stall_latched());
+
+            // Link 0 heals and proves; link 1 goes dark with a drained backlog.
+            let healed = t + 3_200;
+            let ka = conns[0].keepalive_packet(healed);
+            conns[0].handle_keepalive_echo(&ka, healed + 20);
+            conns[0].last_received = Some(healed + 20);
+            make_healthy_busy(&mut conns[1], healed + 20);
+            let _ = srtla_core::selection::select_connection_idx(
+                &mut conns,
+                None,
+                healed + 20,
+                &config,
+            );
+            let dark = healed + 400;
+            conns[0].last_received = Some(dark - 10);
+            conns[1].in_flight_packets = 0;
+            conns[1].last_received = Some(dark - 300);
+            conns[1].last_ack_or_rtt_sample_ms = dark - 300;
+            send_originals(&mut conns[1], 5_000, 12, dark - 300);
+            let chosen =
+                srtla_core::selection::select_connection_idx(&mut conns, None, dark, &config);
+            assert_eq!(chosen, Some(0), "{mode:?}: the proving link carries");
+            assert!(conns[1].stall_gated, "{mode:?}: the pulled link waits");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_latched_link_that_still_hears_the_receiver_keeps_probing_with_keepalives() {
+        use srtla_core::config_snapshot::LATCHED_KEEPALIVE_SPACING_MS as SPACING;
+        // A one-way cut: latched, but SRT ACKs keep arriving. Every
+        // `SPACING` ms of them earns one keepalive, so the first proof after
+        // the uplink heals is not a housekeeping tick away.
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        make_healthy_busy(&mut conns[1], t + 1_200);
+        let _ =
+            srtla_core::selection::select_connection_idx(&mut conns, None, t + 1_200, &enhanced());
+        assert!(conns[0].stall_latched());
+        conns[0].last_received = Some(t + 1_250);
+        conns[0].last_keepalive_sent = Some(t + 1_250);
+        let at = t + 1_260;
+        assert!(
+            deliver_at(&mut conns[0], &srt_ack(), at)
+                .await
+                .keepalive_send
+                .is_none()
+        );
+        let at = t + 1_250 + SPACING;
+        assert!(
+            deliver_at(&mut conns[0], &srt_ack(), at)
+                .await
+                .keepalive_send
+                .is_some()
+        );
+        assert!(
+            deliver_at(&mut conns[0], &srt_ack(), at + 10)
+                .await
+                .keepalive_send
+                .is_none()
+        );
     }
 }
