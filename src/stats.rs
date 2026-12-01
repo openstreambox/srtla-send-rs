@@ -242,6 +242,50 @@ pub struct LinkStats {
     /// and never repeats within the process. Compare the totals and the age
     /// only between two snapshots with the same epoch.
     pub srtla_ack_epoch: u64,
+
+    // --- Delivery report (`delivery_report` 1) ---
+    // A receipt a consumer can difference between two snapshots of the same
+    // `sender_session_id` and the same `incarnation`: over a window, a link's
+    // share of originals is d(originals_sent_total) over the sum across links,
+    // and its delivery is d(originals_acked_total) / d(originals_settled_total).
+    // Counters restart with every incarnation; never compare across one.
+    /// The link's current incarnation: a new value whenever its connection is
+    /// created, its socket replaced or it registers again. Never repeats
+    /// within one `sender_session_id`.
+    pub incarnation: u64,
+    /// SRT DATA first sends routed to this link as their unique copy (no
+    /// retransmits, no duplicate probes) in this incarnation.
+    pub originals_sent_total: u64,
+    /// Of those, the ones an SRTLA ACK that arrived on this link reported,
+    /// each counted once.
+    pub originals_acked_total: u64,
+    /// Of those, the ones whose fate is known: acknowledged, or passed over
+    /// (an original sent ten or more places later on this link was
+    /// acknowledged first), or given up after 8192 unsettled. The receiver's
+    /// open batch and packets still in flight are not settled.
+    pub originals_settled_total: u64,
+    /// Milliseconds from the last SRTLA ACK naming one of this link's
+    /// originals to the snapshot. Absent before the first in this incarnation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_original_ack_age_ms: Option<u64>,
+    /// The stall guard's hold on unique payload as routed this pass: `open`,
+    /// `pulled` (transient: lifts when the link speaks or proves delivery) or
+    /// `latched` (lifts after the rejoin dwell). Unlike `stall_gated` this is
+    /// the routing view: a held link with no healthy sibling reads `open`
+    /// because it carries the stream. Quality exclusions are not included.
+    pub payload_gate: String,
+    /// Why the link is held: `silence`, `unproven sends`, or the latch arm
+    /// (`in-flight backlog`, `unproven sends`, `silence pull`, `proof pull`).
+    /// Absent when open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_gate_reason: Option<String>,
+    /// Milliseconds the link has been in its current `payload_gate` state at
+    /// the snapshot. Absent while it has been open since it was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_gate_age_ms: Option<u64>,
+    /// Cumulative proof-pull engagements: the link kept hearing the receiver
+    /// but proved no delivery for three ACK intervals of payload.
+    pub proof_pulls: u64,
 }
 
 impl Default for LinkStats {
@@ -298,8 +342,26 @@ impl Default for LinkStats {
             srtla_ack_entries_total: 0,
             last_srtla_ack_age_ms: None,
             srtla_ack_epoch: 0,
+            incarnation: 0,
+            originals_sent_total: 0,
+            originals_acked_total: 0,
+            originals_settled_total: 0,
+            last_original_ack_age_ms: None,
+            payload_gate: "open".to_string(),
+            payload_gate_reason: None,
+            payload_gate_age_ms: None,
+            proof_pulls: 0,
         }
     }
+}
+
+/// Version of the delivery report in [`StatsSnapshot::delivery_report`].
+pub const DELIVERY_REPORT_VERSION: u32 = 1;
+
+/// [`StatsSnapshot::sender_session_id`]: drawn once per process.
+pub fn sender_session_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
 }
 
 /// Aggregate statistics snapshot.
@@ -346,6 +408,18 @@ pub struct StatsSnapshot {
     /// from its own RTT samples in that case.
     pub negotiated_latency_ms: u32,
 
+    /// Contract version of the per-link delivery report (`incarnation`,
+    /// `originals_*`, `last_original_ack_age_ms`, `payload_gate*`). Absent
+    /// means none of those fields can be trusted.
+    pub delivery_report: u32,
+    /// This sender process: 128 random bits in hex, drawn once at start, so a
+    /// restarted sender (whose counters start over) is never mistaken for the
+    /// same one.
+    pub sender_session_id: String,
+    /// The sender's monotonic clock (ms) when this snapshot was sampled. Two
+    /// snapshots of one session are differenced on it.
+    pub snapshot_mono_ms: u64,
+
     /// Per-link details
     pub links: Vec<LinkStats>,
 
@@ -373,6 +447,9 @@ impl Default for StatsSnapshot {
             weak_link_estimated_max_delay_ms: 0,
             weak_link_selected_delay_ms: 0,
             negotiated_latency_ms: 0,
+            delivery_report: DELIVERY_REPORT_VERSION,
+            sender_session_id: sender_session_id().to_string(),
+            snapshot_mono_ms: 0,
             links: Vec::new(),
             bind_map: crate::bind_map::BindMapReport::default(),
         }
@@ -550,6 +627,7 @@ impl SharedStats {
                 .unwrap_or(0),
             weak_link_selected_delay_ms: classification.map(|c| c.selected_delay_ms).unwrap_or(0),
             negotiated_latency_ms: config.negotiated_latency_ms,
+            snapshot_mono_ms: current_time_ms,
             ..Default::default()
         };
 
@@ -619,6 +697,8 @@ impl SharedStats {
             let in_flight_cap_active = cap.map(|c| conn.in_flight_packets > c).unwrap_or(false);
 
             let identity = identities.and_then(|m| m.get(&conn.conn_id));
+            let delivery = conn.delivery_counts();
+            let (gate, gate_since_ms) = conn.payload_gate();
             let link = LinkStats {
                 conn_id: idx,
                 ip: conn.local_ip,
@@ -665,6 +745,17 @@ impl SharedStats {
                 srtla_ack_entries_total: t.srtla_ack_entries_total,
                 last_srtla_ack_age_ms: t.last_srtla_ack_age_ms,
                 srtla_ack_epoch: t.srtla_ack_epoch,
+                incarnation: delivery.incarnation,
+                originals_sent_total: delivery.originals_sent,
+                originals_acked_total: delivery.originals_acked,
+                originals_settled_total: delivery.originals_settled,
+                last_original_ack_age_ms: (delivery.last_original_ack_ms != 0)
+                    .then(|| current_time_ms.saturating_sub(delivery.last_original_ack_ms)),
+                payload_gate: gate.as_str().to_string(),
+                payload_gate_reason: gate.reason().map(str::to_string),
+                payload_gate_age_ms: (gate_since_ms != 0)
+                    .then(|| current_time_ms.saturating_sub(gate_since_ms)),
+                proof_pulls: conn.proof_pulls(),
             };
 
             if is_active {

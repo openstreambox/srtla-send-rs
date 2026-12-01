@@ -126,6 +126,9 @@ pub(crate) fn apply_link_feedback(
     // arrived on, so these entries are arrival reports and delivery proof for
     // the arrival link, whatever the sender's packet logs still hold.
     connections[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), current_time_ms);
+    for srtla_ack in incoming.srtla_ack_numbers.iter() {
+        connections[idx].note_original_arrival(*srtla_ack as i32, current_time_ms);
+    }
 
     for srtla_ack in incoming.srtla_ack_numbers.iter() {
         // Match the arrival link's packet log FIRST. The receiver sends an
@@ -309,6 +312,15 @@ pub(crate) async fn handle_uplink_packet_at(
                 {
                     warn!(
                         "{}: failed to send immediate REG1: {e}",
+                        connections[idx].label
+                    );
+                }
+                if let Some(ka) = incoming.keepalive_send.take()
+                    && let Some(io) = conn_io.get(&connections[idx].conn_id)
+                    && let Err(e) = io.send_control_padded(&ka).await
+                {
+                    debug!(
+                        "{}: failed to send the wake keepalive: {e}",
                         connections[idx].label
                     );
                 }

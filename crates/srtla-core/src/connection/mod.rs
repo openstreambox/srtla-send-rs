@@ -2,6 +2,7 @@ mod ack_nak;
 pub mod batch_send;
 mod bitrate;
 mod congestion;
+pub mod delivery;
 mod incoming;
 mod reconnection;
 mod rtt;
@@ -18,7 +19,9 @@ pub use rtt::RttTracker;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use srtla_protocol::*;
-pub use stall_gate::{delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next};
+pub use stall_gate::{
+    PayloadGate, delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next,
+};
 use tracing::debug;
 
 use crate::seq::NO_ACK_YET;
@@ -438,6 +441,27 @@ pub struct SrtlaConnection {
     /// Cumulative silence-pull engagements (rising edges). Expected to tick
     /// on routine cellular HARQ stalls; a high rate is telemetry, not alarm.
     pub(crate) silence_pulls: u64,
+    /// Transient tier for a link that still hears traffic but proves nothing:
+    /// true while it owes delivery proof for
+    /// [`crate::config_snapshot::PROOF_PULL_MIN_UNPROVEN_SENDS`] payload
+    /// packets past their feedback time (see [`Self::update_proof_pull`]).
+    /// Lifts on the next delivery proof; escalates to the latch like the
+    /// silence pull does.
+    pub(crate) proof_pulled: bool,
+    /// Cumulative proof-pull engagements (rising edges).
+    pub(crate) proof_pulls: u64,
+    /// Whether the current latch engaged while the link was silent (see
+    /// [`crate::config_snapshot::STALL_REJOIN_MUTE_DWELL_MULT`]).
+    pub(crate) stall_latch_mute: bool,
+    /// The arm that engaged the current latch (see [`Self::stall_arm`]).
+    pub(crate) stall_latch_reason: &'static str,
+    /// Routing view of the payload gate, as of the last selection pass that
+    /// refreshed it: what kind of hold keeps this link off unique payload.
+    pub(crate) payload_gate: PayloadGate,
+    /// `now_ms()` when [`Self::payload_gate`] last changed; `0` = never.
+    pub(crate) payload_gate_since_ms: u64,
+    /// Per-incarnation delivery ledger of this link's original sends.
+    pub(crate) delivery: delivery::DeliveryLedger,
     /// SRT DATA datagrams queued on this link: first sends, retransmits and
     /// duplicate probes. SRT control traffic forwarded over the link is not
     /// counted. Monotonic for the life of this connection object.
@@ -572,6 +596,13 @@ impl SrtlaConnection {
             silence_pulled: false,
             silence_pull_on_backlog: false,
             silence_pulls: 0,
+            proof_pulled: false,
+            proof_pulls: 0,
+            stall_latch_mute: false,
+            stall_latch_reason: "",
+            payload_gate: PayloadGate::Open,
+            payload_gate_since_ms: 0,
+            delivery: delivery::DeliveryLedger::new(),
             data_packets_queued_total: 0,
             srtla_ack_entries_total: 0,
             last_srtla_ack_ms: 0,
@@ -699,8 +730,11 @@ impl SrtlaConnection {
     /// the flush timer fires.
     #[inline]
     pub fn queue_data_packet(&mut self, data: &[u8], seq: Option<u32>, send_time_ms: u64) -> bool {
-        if seq.is_some() {
+        if let Some(seq) = seq {
             self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
+            if self.connected && !SrtData::is_retransmit(data) {
+                self.delivery.note_original(seq as i32);
+            }
         }
         // Track bytes for bitrate calculation (tracked at queue time)
         self.bitrate.update_on_send(data.len() as u64);
@@ -924,6 +958,11 @@ impl SrtlaConnection {
 
     /// Transition this link into the registered state after REG3 arrives.
     pub fn on_registered(&mut self, now_ms: u64) {
+        // Each registration of the socket is a new incarnation for the
+        // delivery report; a repeated REG3 on a registered link is not.
+        if !self.connected {
+            self.delivery.begin_incarnation();
+        }
         self.clear_pre_registration_state(now_ms);
         self.connected = true;
         self.last_received = Some(now_ms);
@@ -1177,6 +1216,21 @@ impl SrtlaConnection {
         self.note_delivery_proof(now_ms);
     }
 
+    /// An SRTLA ACK that arrived on this registered link named `seq`: settle
+    /// it in the delivery ledger if it was one of this link's originals.
+    #[inline]
+    pub fn note_original_arrival(&mut self, seq: i32, now_ms: u64) {
+        if self.connected {
+            self.delivery.note_arrival(seq, now_ms);
+        }
+    }
+
+    /// The delivery ledger's counters for the current incarnation.
+    #[inline]
+    pub fn delivery_counts(&self) -> delivery::DeliveryCounts {
+        self.delivery.counts()
+    }
+
     /// SRT DATA datagrams queued on this link over this connection's life.
     #[inline(always)]
     pub fn data_packets_queued_total(&self) -> u64 {
@@ -1318,6 +1372,9 @@ impl SrtlaConnection {
         // engagements over the link's life.
         self.silence_pulled = false;
         self.silence_pull_on_backlog = false;
+        self.proof_pulled = false;
+        self.stall_latch_mute = false;
+        self.stall_latch_reason = "";
     }
 
     /// Mark connection for recovery (C-style), similar to setting last_rcvd = 1.
@@ -1417,6 +1474,7 @@ impl SrtlaConnection {
         // consumers rebaseline their deltas when the epoch changes.
         self.srtla_ack_epoch = next_srtla_ack_epoch();
         self.last_srtla_ack_ms = 0;
+        self.delivery.begin_incarnation();
 
         // Reset submodule state
         self.congestion.reset();
