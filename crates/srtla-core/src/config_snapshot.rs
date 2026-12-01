@@ -76,17 +76,23 @@ pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
 /// first. See `SrtlaConnection::is_quietly_dead`.
 pub const QUIET_SILENCE_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 200;
 
-/// Largest gap (ms) between two SRT ACKs on a link, and between its last SRT
-/// ACK and its last inbound packet, for the link to count as hearing the
-/// receiver's ACK stream (see `SrtlaConnection::hears_ack_stream`). The
-/// receivers in use (BELABOX `srtla_rec`, irlserver/srtla, OpenIRL/srtla,
-/// CeraLive's srtla) send every SRT ACK down every link of the group, and an
-/// SRT receiver acknowledges every 10 ms while media flows.
-pub const ACK_STREAM_MAX_GAP_MS: u64 = 200;
+/// SRT ACKs a link must have heard within [`ACK_STREAM_WINDOW_MS`] to count
+/// as hearing the receiver's ACK stream (see
+/// `SrtlaConnection::hears_ack_stream`). The receivers in use (BELABOX
+/// `srtla_rec`, irlserver/srtla, OpenIRL/srtla, CeraLive's srtla) send every
+/// SRT ACK down every link of the group, and an SRT receiver acknowledges
+/// every 10 ms while media flows, so a working link hears dozens a second.
+pub const ACK_STREAM_MIN_ACKS: usize = 5;
 
-/// SRT ACKs in a row, each within [`ACK_STREAM_MAX_GAP_MS`], that make a
-/// link one that hears the ACK stream.
-pub const ACK_STREAM_MIN_RUN: u32 = 5;
+/// Window (ms) the last [`ACK_STREAM_MIN_ACKS`] SRT ACKs must fall within.
+pub const ACK_STREAM_WINDOW_MS: u64 = 1_000;
+
+/// Largest gap (ms) between a link's last SRT ACK and its last inbound packet
+/// for the ACK-stream evidence to describe the time just before its silence:
+/// a keepalive echo shortly after the last ACK does not hide it, while a link
+/// that has lived on echoes for longer than this (it no longer gets the
+/// receiver's ACKs) does not qualify.
+pub const ACK_STREAM_MAX_GAP_MS: u64 = 500;
 
 /// Spacing (ms) of the extra keepalives a latched link sends on inbound
 /// traffic while it still hears the receiver (see

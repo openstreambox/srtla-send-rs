@@ -354,6 +354,22 @@ mod tests {
             !conns[0].stall_gated,
             "the whole bond is silent: nothing is pulled"
         );
+
+        // A keepalive echo 10 ms after the stream does not hide it.
+        let mut conns = quiet(QUIET - 200, false, t).await;
+        hear_ack_stream(&mut conns[0], t - (QUIET - 200) - 10);
+        conns[0].last_received = Some(t - (QUIET - 200));
+        let at = t + 210;
+        make_healthy_busy(&mut conns[1], at);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, at, &enhanced());
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+
+        // One stray SRT ACK as the last packet of an echo-only link is not
+        // the stream.
+        let mut conns = quiet(QUIET + 2_000, false, t).await;
+        conns[0].note_srt_ack_rx(t - QUIET - 2_000);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, t, &enhanced());
+        assert!(!conns[0].stall_gated, "a single SRT ACK is not the stream");
     }
 
     #[tokio::test]
@@ -576,6 +592,19 @@ mod tests {
             "one packet into a link that lives on echoes"
         );
 
+        // A stream, a 210 ms gap, one more ACK, then the cut: one late ACK
+        // does not erase the evidence.
+        let mut conns = setup(false).await;
+        hear_ack_stream(&mut conns[0], t - 360);
+        conns[0].note_srt_ack_rx(t - 150);
+        conns[0].last_received = Some(t - 150);
+        select_at(&mut conns, t + 110);
+        assert_eq!(
+            conns[0].payload_gate().0,
+            PayloadGate::Pulled("silence"),
+            "a late ACK after a gap keeps the stream evidence"
+        );
+
         // One stray SRT ACK is not a stream.
         let mut conns = setup(false).await;
         conns[0].note_srt_ack_rx(t - 150);
@@ -587,7 +616,7 @@ mod tests {
 
         // A link that heard the stream once, but lives on echoes since.
         let mut conns = setup(false).await;
-        hear_ack_stream(&mut conns[0], t - 400);
+        hear_ack_stream(&mut conns[0], t - 800);
         conns[0].last_received = Some(t - 150);
         select_at(&mut conns, t + 600);
         assert!(
