@@ -946,4 +946,27 @@ mod tests {
             PayloadGate::Latched("silence pull")
         );
     }
+
+    #[tokio::test]
+    async fn a_long_path_cut_while_the_stream_flows_is_judged_from_the_cut() {
+        // Link 0 on a 240 ms path is cut at +0 ms while link 1 keeps
+        // streaming: link 1's ACKs from +40 ms on are missed. Link 0 is out of
+        // the rotation once its silence window (2 x 240 ms) has run from the
+        // cut, so no original can reach it after +480 ms.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(240, t - 5_000);
+        hear_ack_stream(&mut conns[0], t);
+        conns[0].last_ack_or_rtt_sample_ms = t;
+        hear_ack_stream(&mut conns[1], t);
+        select_at(&mut conns, t);
+        let mut at = 40;
+        while at < 480 {
+            tick(&mut conns, t + at);
+            assert!(!conns[0].stall_gated, "silent {at} ms, window 480 ms");
+            at += 40;
+        }
+        tick(&mut conns, t + 485);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
 }
