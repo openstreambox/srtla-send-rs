@@ -465,6 +465,10 @@ pub struct SrtlaConnection {
     /// The receiver sends SRT ACKs down every link of the group, so a link
     /// whose last inbound packet was one is a link that hears that stream.
     pub(crate) last_srt_ack_rx_ms: u64,
+    /// SRT ACKs received in a row on this link, each within
+    /// [`crate::config_snapshot::ACK_STREAM_MAX_GAP_MS`] of the one before
+    /// (see [`Self::hears_ack_stream`]).
+    pub(crate) srt_ack_run: u32,
     /// The arm that engaged the current latch (see [`Self::stall_arm`]).
     pub(crate) stall_latch_reason: &'static str,
     /// Routing view of the payload gate, as of the last selection pass that
@@ -615,6 +619,7 @@ impl SrtlaConnection {
             stall_latch_on_pull: false,
             silence_pull_quiet: false,
             last_srt_ack_rx_ms: 0,
+            srt_ack_run: 0,
             stall_latch_reason: "",
             payload_gate: PayloadGate::Open,
             payload_gate_since_ms: now,

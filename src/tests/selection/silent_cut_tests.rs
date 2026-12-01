@@ -33,6 +33,15 @@ mod tests {
         conn.last_received = Some(now);
     }
 
+    /// Six SRT ACKs 20 ms apart on `conn`, the last at `until`: the stream the
+    /// receiver sends down every link while media flows.
+    fn hear_ack_stream(conn: &mut SrtlaConnection, until: u64) {
+        for i in (0..6u64).rev() {
+            conn.note_srt_ack_rx(until - i * 20);
+        }
+        conn.last_received = Some(until);
+    }
+
     /// Route `n` first sends (`seq` up from `first`) onto `conn` at `at`.
     fn send_originals(conn: &mut SrtlaConnection, first: u32, n: u32, at: u64) {
         for seq in first..first + n {
@@ -298,7 +307,7 @@ mod tests {
             conns[0].last_ack_or_rtt_sample_ms = t - silent_for;
             conns[0].last_received = Some(t - silent_for);
             if last_was_srt_ack {
-                conns[0].note_srt_ack_rx(t - silent_for);
+                hear_ack_stream(&mut conns[0], t - silent_for);
             }
             make_healthy_busy(&mut conns[1], t);
             conns[1].last_received = Some(sibling_heard);
@@ -540,7 +549,9 @@ mod tests {
             conns[0].last_ack_or_rtt_sample_ms = t - 150;
             conns[0].last_received = Some(t - 150);
             if hears_acks {
-                conns[0].note_srt_ack_rx(t - 150);
+                hear_ack_stream(&mut conns[0], t - 160);
+                // A keepalive echo just after the last ACK keeps the evidence.
+                conns[0].last_received = Some(t - 150);
             }
             send_originals(&mut conns[0], 100, 1, t);
             conns
@@ -563,6 +574,25 @@ mod tests {
         assert!(
             !conns[0].stall_gated,
             "one packet into a link that lives on echoes"
+        );
+
+        // One stray SRT ACK is not a stream.
+        let mut conns = setup(false).await;
+        conns[0].note_srt_ack_rx(t - 150);
+        select_at(&mut conns, t + 600);
+        assert!(
+            !conns[0].stall_gated,
+            "a single SRT ACK is not the ACK stream"
+        );
+
+        // A link that heard the stream once, but lives on echoes since.
+        let mut conns = setup(false).await;
+        hear_ack_stream(&mut conns[0], t - 400);
+        conns[0].last_received = Some(t - 150);
+        select_at(&mut conns, t + 600);
+        assert!(
+            !conns[0].stall_gated,
+            "the stream ended well before its last echo"
         );
     }
 
