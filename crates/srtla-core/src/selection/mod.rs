@@ -123,7 +123,7 @@ fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config:
         } else {
             0
         };
-        c.note_bond_acks(bond_acks.saturating_sub(own));
+        c.note_bond_acks(bond_acks.saturating_sub(own), current_time_ms);
     }
     let mut any_healthy = false;
     let mut any_pulled = false;
