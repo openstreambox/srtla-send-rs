@@ -233,7 +233,9 @@ mod tests {
         let json = serde_json::to_value(stats.control_snapshot()).unwrap();
         assert_eq!(json["delivery_report"], 1);
         assert_eq!(json["sender_session_id"].as_str().unwrap().len(), 32);
-        let mono = crate::stats::host_monotonic_ms();
+        let (mono, clock) = crate::stats::host_monotonic_ms();
+        assert_eq!(clock, "monotonic");
+        assert_eq!(json["snapshot_clock"], "monotonic");
         let sampled = json["snapshot_mono_ms"].as_u64().unwrap();
         assert!(
             sampled <= mono && mono - sampled < 5_000,
