@@ -880,8 +880,8 @@ mod tests {
     async fn copies_still_in_transit_on_a_longer_path_are_not_missed() {
         // Link 0 is on a 240 ms path, link 1 on a short one. After a shared
         // pause link 1 hears five ACKs; link 0's copies are still on their
-        // way. They count as missed only once they are overdue by twice link
-        // 0's path RTT.
+        // way. They count as missed only once the first is more than link 0's
+        // path RTT and 50 ms old.
         let t = now_ms();
         let mut conns = create_test_connections(2).await;
         conns[0].rtt.update_estimate(240, t - 5_000);
@@ -900,8 +900,8 @@ mod tests {
             !conns[0].stall_gated,
             "five copies in transit on a 240 ms path are not missed yet"
         );
-        // Its copies never arrive: by twice its path RTT after the first, the
-        // link has missed the stream.
+        // Its copies never arrive: past its path RTT and 50 ms after the
+        // first, the link has missed the stream.
         tick(&mut conns, t + 600 + 480);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
     }
@@ -968,5 +968,34 @@ mod tests {
         }
         tick(&mut conns, t + 485);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
+
+    #[tokio::test]
+    async fn a_short_shared_pause_on_a_long_path_pulls_nothing() {
+        // Link 0 on a 240 ms path last heard an ACK at +0 ms; media pauses on
+        // every link and resumes at +385 ms. Link 1 (20 ms) hears five ACKs
+        // from +385 to +465 ms; link 0's copies are due about 110 ms later.
+        // Nothing is pulled while they are in transit, and once they land the
+        // count starts over.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(240, t - 5_000);
+        hear_ack_stream(&mut conns[0], t);
+        conns[0].last_ack_or_rtt_sample_ms = t;
+        hear_ack_stream(&mut conns[1], t);
+        select_at(&mut conns, t);
+        for at in [385u64, 405, 425, 445, 465] {
+            conns[1].note_srt_ack_rx(t + at);
+            conns[1].last_received = Some(t + at);
+            select_at(&mut conns, t + at);
+        }
+        for at in [480u64, 490] {
+            select_at(&mut conns, t + at);
+            assert!(!conns[0].stall_gated, "+{at} ms: copies still in transit");
+        }
+        hear_ack_stream(&mut conns[0], t + 495);
+        select_at(&mut conns, t + 500);
+        assert_eq!(conns[0].acks_missed(), 0);
+        assert_eq!(conns[0].silence_pulls(), 0);
     }
 }
