@@ -110,32 +110,50 @@ impl DeliveryLedger {
     /// An SRTLA ACK that arrived on this link named `seq`. Returns whether it
     /// was one of this link's unsettled originals.
     pub fn note_arrival(&mut self, seq: i32, now_ms: u64) -> bool {
+        self.note_arrivals(&[seq], now_ms) == 1
+    }
+
+    /// One SRTLA ACK datagram that arrived on this link named `seqs`, in the
+    /// receiver's order. Every entry is credited before anything is passed
+    /// over, so an ACK that lists a later packet before an earlier one never
+    /// counts the earlier one lost. Returns how many were this link's
+    /// unsettled originals.
+    pub fn note_arrivals(&mut self, seqs: &[i32], now_ms: u64) -> usize {
         let Some(front) = self.pending.front() else {
-            return false;
+            return 0;
         };
         let front_seq = front.seq;
-        let target = seq_diff(seq, front_seq);
-        if target < 0 {
-            return false;
+        let mut credited = 0;
+        let mut furthest = None;
+        for &seq in seqs {
+            let target = seq_diff(seq, front_seq);
+            if target < 0 {
+                continue;
+            }
+            // Sends on one link are in serial order, so the offsets from the
+            // front are increasing and a binary search finds the entry.
+            let idx = self
+                .pending
+                .partition_point(|p| seq_diff(p.seq, front_seq) < target);
+            let Some(entry) = self.pending.get_mut(idx) else {
+                continue;
+            };
+            if entry.seq != seq || entry.acked {
+                continue;
+            }
+            entry.acked = true;
+            credited += 1;
+            furthest = furthest.max(Some(idx));
         }
-        // Sends on one link are in serial order, so the offsets from the front
-        // are increasing and a binary search finds the entry.
-        let idx = self
-            .pending
-            .partition_point(|p| seq_diff(p.seq, front_seq) < target);
-        let Some(entry) = self.pending.get_mut(idx) else {
-            return false;
-        };
-        if entry.seq != seq || entry.acked {
-            return false;
+        if credited == 0 {
+            return 0;
         }
-        entry.acked = true;
-        self.counts.originals_acked += 1;
-        self.counts.originals_settled += 1;
+        self.counts.originals_acked += credited as u64;
+        self.counts.originals_settled += credited as u64;
         self.counts.last_original_ack_ms = now_ms;
-        // Everything more than the slack behind it that is still open was
-        // passed over by the receiver.
-        let passed = idx.saturating_sub(DELIVERY_LOSS_SLACK);
+        // Everything more than the slack behind the furthest acknowledged
+        // original that is still open was passed over by the receiver.
+        let passed = furthest.unwrap_or(0).saturating_sub(DELIVERY_LOSS_SLACK);
         for _ in 0..passed {
             if let Some(old) = self.pending.pop_front()
                 && !old.acked
@@ -144,7 +162,7 @@ impl DeliveryLedger {
             }
         }
         self.drop_settled_front();
-        true
+        credited
     }
 
     #[inline]
@@ -260,5 +278,18 @@ mod tests {
         send(&mut l, 0..(DELIVERY_LEDGER_CAP as i32 + 3));
         assert_eq!(l.counts().originals_settled, 3);
         assert_eq!(l.unsettled(), DELIVERY_LEDGER_CAP as u64);
+    }
+
+    #[test]
+    fn one_ack_that_lists_a_later_original_first_credits_both() {
+        let mut l = DeliveryLedger::new();
+        send(&mut l, 100..121);
+        assert_eq!(l.note_arrivals(&[120, 100, 101], 5), 3);
+        assert_eq!(l.counts().originals_acked, 3);
+        assert_eq!(
+            l.counts().originals_settled,
+            3 + 8,
+            "102..110 are passed over by 120, 100 and 101 are not"
+        );
     }
 }

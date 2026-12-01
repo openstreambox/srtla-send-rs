@@ -834,13 +834,10 @@ mod tests {
                     .readmitted_after_ms
                     .expect("the healed link must be readmitted");
                 // First echo within a keepalive period (this model has no wake
-                // keepalive), then the dwell: one staleness window for a link
-                // that went silent, two for one that kept hearing the receiver.
-                let expect = if state == PathState::Blackhole {
-                    1_000..=2_000
-                } else {
-                    2_000..=4_000
-                };
+                // keepalive), then the dwell: one staleness window, since at
+                // these rates the latch grows out of a silence pull (blackhole)
+                // or a proof pull (inbound only), and the path delivered nothing.
+                let expect = 1_000..=2_000;
                 assert!(
                     expect.contains(&back),
                     "{state:?} {rate} pkt/s: readmitted {back} ms after healing, {out:?}"

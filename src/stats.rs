@@ -280,11 +280,10 @@ pub struct LinkStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_gate_reason: Option<String>,
     /// Milliseconds the link has been in its current `payload_gate` state at
-    /// the snapshot. Absent while it has been open since it was created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload_gate_age_ms: Option<u64>,
+    /// the snapshot; for a link never held, since its connection was created.
+    pub payload_gate_age_ms: u64,
     /// Cumulative proof-pull engagements: the link kept hearing the receiver
-    /// but proved no delivery for three ACK intervals of payload.
+    /// but proved no delivery for five ACK intervals of payload.
     pub proof_pulls: u64,
 }
 
@@ -349,7 +348,7 @@ impl Default for LinkStats {
             last_original_ack_age_ms: None,
             payload_gate: "open".to_string(),
             payload_gate_reason: None,
-            payload_gate_age_ms: None,
+            payload_gate_age_ms: 0,
             proof_pulls: 0,
         }
     }
@@ -793,8 +792,7 @@ impl SharedStats {
                     .then(|| current_time_ms.saturating_sub(delivery.last_original_ack_ms)),
                 payload_gate: gate.as_str().to_string(),
                 payload_gate_reason: gate.reason().map(str::to_string),
-                payload_gate_age_ms: (gate_since_ms != 0)
-                    .then(|| current_time_ms.saturating_sub(gate_since_ms)),
+                payload_gate_age_ms: current_time_ms.saturating_sub(gate_since_ms),
                 proof_pulls: conn.proof_pulls(),
             };
 

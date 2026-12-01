@@ -87,7 +87,8 @@ fn test_stall_gate_latches_and_rejoins_after_dwell() {
         .impair_link_both_ways(0, ImpairmentConfig::default())
         .expect("restore link 0");
 
-    // Rejoin dwell is 2x the effective staleness window (at most 3 s). Keep the
+    // Rejoin dwell is 2x the effective staleness window (at most 3 s), or 1x
+    // for a latch that grew out of a silence or proof pull. Keep the
     // stream up so duplicate probes earn the gated link continuous ACK proof.
     common::inject_stream(&stack, PACKETS_PER_SECOND, Duration::from_secs(8))
         .expect("stream through recovery");

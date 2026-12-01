@@ -277,38 +277,98 @@ mod tests {
     #[tokio::test]
     async fn a_quiet_link_that_goes_silent_while_the_bond_hears_is_held_before_any_burst() {
         // Link 0 carries nothing (no backlog, no unproven sends) and has heard
-        // nothing since its last echo; link 1 hears the receiver.
+        // nothing since its last packet; link 1 hears the receiver.
+        use srtla_core::config_snapshot::QUIET_SILENCE_FLOOR_MS as QUIET;
         let t = now_ms();
-        let quiet = |silent_for: u64, sibling_heard: u64| async move {
+        let quiet = |silent_for: u64, last_was_srt_ack: bool, sibling_heard: u64| async move {
             let mut conns = create_test_connections(2).await;
             conns[0].rtt.update_estimate(20, t - 5_000);
             conns[0].last_ack_or_rtt_sample_ms = t - silent_for;
             conns[0].last_received = Some(t - silent_for);
+            if last_was_srt_ack {
+                conns[0].note_srt_ack_rx(t - silent_for);
+            }
             make_healthy_busy(&mut conns[1], t);
             conns[1].last_received = Some(sibling_heard);
             let _ = srtla_core::selection::select_connection_idx(&mut conns, None, t, &enhanced());
             conns
         };
-        use srtla_core::config_snapshot::STALL_UNPROVEN_STALE_FLOOR_MS as FLOOR;
 
-        let conns = quiet(FLOOR, t).await;
+        let conns = quiet(QUIET, true, t).await;
         assert!(
             conns[0].stall_gated,
             "silent past the floor while the bond hears"
         );
-        assert_eq!(
-            conns[0].payload_gate().0,
-            PayloadGate::Latched("silence pull"),
-            "its echo is as old as the silence, so the pull latches at once"
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+
+        // It holds without escalating, however long the silence lasts.
+        let mut conns = quiet(QUIET, true, t).await;
+        let later = t + 3_000;
+        make_healthy_busy(&mut conns[1], later);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, later, &enhanced());
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+        assert!(!conns[0].stall_latched(), "a quiet pull never latches");
+
+        // And it lifts the moment the link speaks.
+        conns[0].last_received = Some(later + 10);
+        make_healthy_busy(&mut conns[1], later + 10);
+        let _ =
+            srtla_core::selection::select_connection_idx(&mut conns, None, later + 10, &enhanced());
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Open);
+
+        let conns = quiet(QUIET - 100, true, t).await;
+        assert!(
+            !conns[0].stall_gated,
+            "its keepalive echo is not overdue yet"
         );
 
-        let conns = quiet(FLOOR - 100, t).await;
-        assert!(!conns[0].stall_gated, "one late echo is not a dead path");
+        let conns = quiet(QUIET + 2_000, false, t).await;
+        assert!(
+            !conns[0].stall_gated,
+            "a link that last heard an echo, not the receiver's ACK stream, is not judged quiet"
+        );
 
-        let conns = quiet(FLOOR + 500, t - SILENCE_PULL_FLOOR_MS).await;
+        let conns = quiet(QUIET + 500, true, t - SILENCE_PULL_FLOOR_MS).await;
         assert!(
             !conns[0].stall_gated,
             "the whole bond is silent: nothing is pulled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_latched_link_that_proves_again_does_not_yield_to_a_pulled_sibling() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        let at = t + 1_200;
+        make_healthy_busy(&mut conns[1], at);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, at, &enhanced());
+        assert!(conns[0].stall_latched());
+
+        // Link 0 heals and proves delivery again; then link 1 goes dark.
+        let healed = at + 2_000;
+        let ka = conns[0].keepalive_packet(healed);
+        conns[0].handle_keepalive_echo(&ka, healed + 20);
+        conns[0].last_received = Some(healed + 20);
+        make_healthy_busy(&mut conns[1], healed + 20);
+        let _ = srtla_core::selection::select_connection_idx(
+            &mut conns,
+            None,
+            healed + 20,
+            &enhanced(),
+        );
+        assert!(conns[0].stall_latched(), "still serving its dwell");
+
+        let dark = healed + 400;
+        conns[0].last_received = Some(dark - 10);
+        conns[1].in_flight_packets = 0;
+        conns[1].last_received = Some(dark - 300);
+        conns[1].last_ack_or_rtt_sample_ms = dark - 300;
+        send_originals(&mut conns[1], 5_000, 12, dark - 300);
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, dark, &enhanced());
+        assert_eq!(conns[1].silence_pulls(), 1, "link 1 is pulled");
+        assert!(
+            !conns[0].stall_gated,
+            "the link that proves delivery again is usable, not held behind a pulled one"
         );
     }
 
@@ -372,5 +432,86 @@ mod tests {
         make_healthy_busy(&mut conns[1], t);
         let _ = srtla_core::selection::select_connection_idx(&mut conns, None, t, &enhanced());
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
+
+    #[tokio::test]
+    async fn the_wake_keepalive_goes_out_on_the_links_socket() {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        use crate::config::DynamicConfig;
+        use crate::net::{BatchUdpSocket, SourceIpBinder};
+        use crate::sender::{ConnIo, ConnIoMap, UplinkPacket, handle_uplink_packet};
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = receiver.local_addr().unwrap();
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        socket
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let io = ConnIo::unmapped(
+            Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+            Arc::new(SourceIpBinder),
+            remote,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        );
+        let generation = io.socket.generation();
+
+        let t = now_ms();
+        let mut conns = silent_pair(400, now_ms()).await;
+        assert!(conns[0].stall_gated);
+        let mut conn_io = ConnIoMap::new();
+        conn_io.insert(conns[0].conn_id, io);
+        let config = DynamicConfig::new();
+        let (instant_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        handle_uplink_packet(
+            UplinkPacket {
+                conn_id: conns[0].conn_id,
+                generation,
+                bytes: smallvec::SmallVec::from_slice_copy(&srt_ack()),
+            },
+            &mut conns,
+            &conn_io,
+            &mut SrtlaRegistrationManager::new(),
+            &instant_tx,
+            &mut ClientDedup::new(),
+            None,
+            &listener,
+            &SequenceTracker::new(),
+            &enhanced(),
+            &config,
+        )
+        .await;
+
+        let mut buf = [0u8; 1500];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv(&mut buf))
+            .await
+            .expect("a keepalive reaches the receiver")
+            .unwrap();
+        let stamp = Keepalive::timestamp(&buf[..n]).expect("it is a keepalive");
+        assert!(stamp >= t, "sent now, not the housekeeping one");
+    }
+
+    #[tokio::test]
+    async fn a_new_srt_session_starts_a_new_incarnation() {
+        // An encoder that reconnects numbers its packets from a new start that
+        // can land behind the ledger's open tail; the report starts over.
+        let t = now_ms();
+        let mut conns = create_test_connections(1).await;
+        send_originals(&mut conns[0], 1_000_000, 20, t);
+        let before = conns[0].delivery_counts();
+        conns[0].reset_srt_session();
+        let after = conns[0].delivery_counts();
+        assert_ne!(after.incarnation, before.incarnation);
+        assert_eq!(after.originals_sent, 0);
+        send_originals(&mut conns[0], 50, 20, t + 10);
+        let mut ack = SrtlaIncoming::default();
+        ack.srtla_ack_numbers.extend(50..60);
+        apply_link_feedback(0, &mut conns, &SequenceTracker::new(), false, &ack, t + 40);
+        assert_eq!(conns[0].delivery_counts().originals_acked, 10);
     }
 }

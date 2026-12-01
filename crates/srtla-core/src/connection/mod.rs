@@ -453,15 +453,25 @@ pub struct SrtlaConnection {
     pub(crate) proof_pulled: bool,
     /// Cumulative proof-pull engagements (rising edges).
     pub(crate) proof_pulls: u64,
-    /// Whether the current latch engaged while the link was silent (see
+    /// Whether the current latch escalated from a silence or proof pull: the
+    /// path delivered nothing at all, rather than too little (see
     /// [`crate::config_snapshot::STALL_REJOIN_MUTE_DWELL_MULT`]).
-    pub(crate) stall_latch_mute: bool,
+    pub(crate) stall_latch_on_pull: bool,
+    /// Whether the current silence pull engaged on a quiet link (no load, see
+    /// [`Self::is_quietly_dead`]). Such a pull holds until the link speaks
+    /// and never escalates to the latch.
+    pub(crate) silence_pull_quiet: bool,
+    /// `now_ms()` of the last SRT ACK that arrived on this link; `0` = none.
+    /// The receiver sends SRT ACKs down every link of the group, so a link
+    /// whose last inbound packet was one is a link that hears that stream.
+    pub(crate) last_srt_ack_rx_ms: u64,
     /// The arm that engaged the current latch (see [`Self::stall_arm`]).
     pub(crate) stall_latch_reason: &'static str,
     /// Routing view of the payload gate, as of the last selection pass that
     /// refreshed it: what kind of hold keeps this link off unique payload.
     pub(crate) payload_gate: PayloadGate,
-    /// `now_ms()` when [`Self::payload_gate`] last changed; `0` = never.
+    /// `now_ms()` when [`Self::payload_gate`] last changed, or when the
+    /// connection was created if it never has.
     pub(crate) payload_gate_since_ms: u64,
     /// Per-incarnation delivery ledger of this link's original sends.
     pub(crate) delivery: delivery::DeliveryLedger,
@@ -602,10 +612,12 @@ impl SrtlaConnection {
             silence_pulls: 0,
             proof_pulled: false,
             proof_pulls: 0,
-            stall_latch_mute: false,
+            stall_latch_on_pull: false,
+            silence_pull_quiet: false,
+            last_srt_ack_rx_ms: 0,
             stall_latch_reason: "",
             payload_gate: PayloadGate::Open,
-            payload_gate_since_ms: 0,
+            payload_gate_since_ms: now,
             delivery: delivery::DeliveryLedger::new(),
             data_packets_queued_total: 0,
             srtla_ack_entries_total: 0,
@@ -1222,12 +1234,13 @@ impl SrtlaConnection {
         self.note_delivery_proof(now_ms);
     }
 
-    /// An SRTLA ACK that arrived on this registered link named `seq`: settle
-    /// it in the delivery ledger if it was one of this link's originals.
+    /// One SRTLA ACK that arrived on this registered link named `seqs`:
+    /// settle those that were this link's originals in the delivery ledger.
     #[inline]
-    pub fn note_original_arrival(&mut self, seq: i32, now_ms: u64) {
-        if self.connected {
-            self.delivery.note_arrival(seq, now_ms);
+    pub fn note_original_arrivals(&mut self, seqs: &[u32], now_ms: u64) {
+        if self.connected && !seqs.is_empty() {
+            let seqs: SmallVec<i32, 16> = seqs.iter().map(|&s| s as i32).collect();
+            self.delivery.note_arrivals(&seqs, now_ms);
         }
     }
 
@@ -1380,7 +1393,8 @@ impl SrtlaConnection {
         self.silence_pulled = false;
         self.silence_pull_on_backlog = false;
         self.proof_pulled = false;
-        self.stall_latch_mute = false;
+        self.stall_latch_on_pull = false;
+        self.silence_pull_quiet = false;
         self.stall_latch_reason = "";
     }
 
