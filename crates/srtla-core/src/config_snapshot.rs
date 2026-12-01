@@ -76,6 +76,12 @@ pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
 /// first. See `SrtlaConnection::is_quietly_dead`.
 pub const QUIET_SILENCE_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 200;
 
+/// Spacing (ms) of the extra keepalives a latched link sends on inbound
+/// traffic while it still hears the receiver (see
+/// `SrtlaConnection::wants_wake_keepalive`): four 38-byte frames a second on a
+/// link that carries no payload.
+pub const LATCHED_KEEPALIVE_SPACING_MS: u64 = 250;
+
 /// Unproven payload packets that make a link a proof-pull candidate while it
 /// still hears traffic: the latch's own count ([`STALL_MIN_UNPROVEN_SENDS`],
 /// five receiver ACK intervals) past its feedback time, with no SRTLA ACK and
