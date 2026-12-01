@@ -182,13 +182,20 @@ impl SrtlaConnection {
     /// feedback time.
     #[inline]
     pub fn unproven_sends_due_at(&self, min_sends: u32, now_ms: u64) -> bool {
+        self.unproven_sends_due_after(min_sends, self.get_smooth_rtt_ms(), now_ms)
+    }
+
+    /// [`Self::unproven_sends_due_at`] with the feedback time taken from
+    /// `rtt_ms` instead of the smoothed RTT.
+    #[inline]
+    fn unproven_sends_due_after(&self, min_sends: u32, rtt_ms: f64, now_ms: u64) -> bool {
         use crate::config_snapshot::{
             STALL_UNPROVEN_FEEDBACK_FLOOR_MS, STALL_UNPROVEN_FEEDBACK_RTT_MULT,
         };
         if self.unproven_sends < min_sends.max(1) {
             return false;
         }
-        let feedback_ms = ((self.get_smooth_rtt_ms().max(0.0) as u64)
+        let feedback_ms = ((rtt_ms.max(0.0) as u64)
             .saturating_mul(STALL_UNPROVEN_FEEDBACK_RTT_MULT))
         .max(STALL_UNPROVEN_FEEDBACK_FLOOR_MS);
         now_ms.saturating_sub(self.first_unproven_send_ms) >= feedback_ms
@@ -725,13 +732,20 @@ impl SrtlaConnection {
     }
 
     /// RTT-scaled window (ms) of total inbound silence after which a loaded
-    /// link is transiently pulled: `max(floor, 2 x smoothed RTT)`, capped at
-    /// the effective staleness window (beyond that the latch owns the
-    /// decision, so the two tiers cannot disagree about who acts).
+    /// link is transiently pulled: `max(floor, 2 x path RTT)`, capped at the
+    /// effective staleness window (beyond that the latch owns the decision,
+    /// so the two tiers cannot disagree about who acts).
+    ///
+    /// The path RTT is [`Self::rejoin_rtt_ms`], the smoothed RTT or the recent
+    /// floor if lower. Silence is judged against the receiver's SRT ACKs,
+    /// which stream down every link every few ms and wait for no batch, so the
+    /// receiver's SRTLA ACK batching must not stretch the window: on a link
+    /// carrying 25 packets/s each batch takes 400 ms to fill, the smoothed
+    /// RTT follows, and a silently cut link was fed for 0.8 s instead of 0.25.
     #[inline]
     pub fn silence_pull_window_ms(&self, stale_ceiling_ms: u64) -> u64 {
         use crate::config_snapshot::{SILENCE_PULL_FLOOR_MS, SILENCE_PULL_RTT_MULT};
-        let srtt = self.get_smooth_rtt_ms();
+        let srtt = self.rejoin_rtt_ms();
         let base = if srtt <= 0.0 {
             SILENCE_PULL_FLOOR_MS
         } else {
@@ -771,11 +785,17 @@ impl SrtlaConnection {
     /// [`Self::has_stall_load`] on purpose: silence while the receiver streams
     /// SRT ACKs down every link is evidence on its own, and the pull it drives
     /// lifts on the next inbound byte.
+    ///
+    /// The feedback time here is judged on the path RTT
+    /// ([`Self::rejoin_rtt_ms`]), not the smoothed RTT that SRTLA ACK batching
+    /// stretches on a lightly loaded link: the evidence is the silence, the
+    /// load only says the link matters.
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
         self.in_flight_packets >= min_in_flight
-            || self.unproven_sends_due_at(
+            || self.unproven_sends_due_after(
                 crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS,
+                self.rejoin_rtt_ms(),
                 now_ms,
             )
     }
