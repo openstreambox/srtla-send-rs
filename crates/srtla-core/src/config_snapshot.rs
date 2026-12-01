@@ -70,11 +70,14 @@ pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 /// took a second to pull after a silent cut, and a quiet one longer.
 pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
 
-/// Silence (ms) after which a link that carries nothing, but last heard an
-/// SRT ACK, is pulled while the bond still hears the receiver: one keepalive
-/// period and a margin, so its next echo, if the path works, always arrives
-/// first. See `SrtlaConnection::is_quietly_dead`.
-pub const QUIET_SILENCE_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 200;
+/// SRT ACKs the other links must have received since a link last heard
+/// anything before its silence counts as a lost path on its own (see
+/// `SrtlaConnection::acks_missed`). The receiver sends every SRT ACK down every
+/// link, so a working link gets its copy within the difference in path delay,
+/// a few ACK intervals at most; an encoder pause, or a receiver holding its
+/// cumulative ACK for a lost packet, sends no SRT ACK to anyone and counts for
+/// nothing.
+pub const MISSED_ACKS_MIN: u64 = 5;
 
 /// SRT ACKs a link must have heard within [`ACK_STREAM_WINDOW_MS`] to count
 /// as hearing the receiver's ACK stream (see
@@ -155,8 +158,9 @@ pub const STALL_REJOIN_PROOF_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 
 /// cannot flap back in and re-glitch the stream.
 pub const STALL_REJOIN_DWELL_MULT: u64 = 2;
 
-/// Rejoin dwell, as a multiple of the effective staleness window, for a latch
-/// that engaged while the link was silent (no inbound byte at all, so the path
+/// Rejoin dwell, as a multiple of the staleness window judged on the path RTT
+/// (`SrtlaConnection::path_stale_ms`), for a latch that grew out of a silence
+/// or proof pull; it engaged while the link was silent (no inbound byte at all, so the path
 /// was cut both ways rather than congested). Such a link comes back speaking:
 /// its wake keepalive echoes one round trip after the cut heals, and every
 /// keepalive after that keeps the proof fresh. One window of sustained proof is

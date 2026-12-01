@@ -470,6 +470,15 @@ pub struct SrtlaConnection {
     pub(crate) srt_ack_rx_ring: [u64; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
     /// Next slot of [`Self::srt_ack_rx_ring`] to overwrite.
     pub(crate) srt_ack_rx_next: usize,
+    /// SRT ACKs received on this link over the connection's life.
+    pub(crate) srt_acks_rx_total: u64,
+    /// SRT ACKs the other registered links had received when this link last
+    /// heard anything, and the `last_received` stamp that snapshot belongs to.
+    pub(crate) bond_acks_at_rx: u64,
+    pub(crate) bond_acks_rx_mark: Option<u64>,
+    /// SRT ACKs the other links received since this link last heard anything
+    /// (see [`Self::acks_missed`]), refreshed every selection pass.
+    pub(crate) acks_missed: u64,
     /// The arm that engaged the current latch (see [`Self::stall_arm`]).
     pub(crate) stall_latch_reason: &'static str,
     /// Routing view of the payload gate, as of the last selection pass that
@@ -622,6 +631,10 @@ impl SrtlaConnection {
             last_srt_ack_rx_ms: 0,
             srt_ack_rx_ring: [0; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
             srt_ack_rx_next: 0,
+            srt_acks_rx_total: 0,
+            bond_acks_at_rx: 0,
+            bond_acks_rx_mark: None,
+            acks_missed: 0,
             stall_latch_reason: "",
             payload_gate: PayloadGate::Open,
             payload_gate_since_ms: now,
