@@ -725,11 +725,12 @@ mod tests {
             "it lifts when the link speaks"
         );
 
-        // Not yet silent for the window.
+        // Missed the stream long enough, but not yet silent for the window.
         let mut conns = quiet_pair(t, true).await;
-        make_healthy_busy(&mut conns[1], t + 200);
-        select_at(&mut conns, t + 200);
-        assert!(!conns[0].stall_gated);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 200);
+        assert!(conns[0].acks_missed() >= 5);
+        assert!(!conns[0].stall_gated, "silent 200 ms, window 250 ms");
 
         // A link that lives on keepalive echoes is never judged quiet.
         let mut conns = quiet_pair(t, false).await;
