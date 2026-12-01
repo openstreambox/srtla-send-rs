@@ -364,6 +364,29 @@ pub fn sender_session_id() -> &'static str {
     ID.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
 }
 
+/// The host's `CLOCK_MONOTONIC` in ms, for [`StatsSnapshot::snapshot_mono_ms`].
+///
+/// Not [`now_ms`]: that is anchored per process, so a reader on the same host
+/// could not compare it with its own clock. Falls back to [`now_ms`] where the
+/// clock is unavailable (non-unix builds), which keeps differences valid.
+pub fn host_monotonic_ms() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the duration of the
+        // call, and CLOCK_MONOTONIC is always supported on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add(ts.tv_nsec as u64 / 1_000_000);
+        }
+    }
+    now_ms()
+}
+
 /// Aggregate statistics snapshot.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatsSnapshot {
@@ -416,8 +439,9 @@ pub struct StatsSnapshot {
     /// restarted sender (whose counters start over) is never mistaken for the
     /// same one.
     pub sender_session_id: String,
-    /// The sender's monotonic clock (ms) when this snapshot was sampled. Two
-    /// snapshots of one session are differenced on it.
+    /// The host's `CLOCK_MONOTONIC` (ms) when this snapshot was sampled. Two
+    /// snapshots are differenced on it, and a reader on the same host gets the
+    /// sample's age as its own `CLOCK_MONOTONIC` minus this.
     pub snapshot_mono_ms: u64,
 
     /// Per-link details
@@ -627,7 +651,7 @@ impl SharedStats {
                 .unwrap_or(0),
             weak_link_selected_delay_ms: classification.map(|c| c.selected_delay_ms).unwrap_or(0),
             negotiated_latency_ms: config.negotiated_latency_ms,
-            snapshot_mono_ms: current_time_ms,
+            snapshot_mono_ms: host_monotonic_ms(),
             ..Default::default()
         };
 

@@ -233,7 +233,12 @@ mod tests {
         let json = serde_json::to_value(stats.control_snapshot()).unwrap();
         assert_eq!(json["delivery_report"], 1);
         assert_eq!(json["sender_session_id"].as_str().unwrap().len(), 32);
-        assert!(json["snapshot_mono_ms"].as_u64().unwrap() >= t);
+        let mono = crate::stats::host_monotonic_ms();
+        let sampled = json["snapshot_mono_ms"].as_u64().unwrap();
+        assert!(
+            sampled <= mono && mono - sampled < 5_000,
+            "host CLOCK_MONOTONIC, not now_ms()"
+        );
         let link = &json["links"][0];
         assert_eq!(link["incarnation"], d.incarnation);
         assert_eq!(link["originals_sent_total"], 30);
