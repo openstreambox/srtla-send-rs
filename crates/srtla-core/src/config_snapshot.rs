@@ -76,6 +76,18 @@ pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
 /// first. See `SrtlaConnection::is_quietly_dead`.
 pub const QUIET_SILENCE_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 200;
 
+/// Largest gap (ms) between two SRT ACKs on a link, and between its last SRT
+/// ACK and its last inbound packet, for the link to count as hearing the
+/// receiver's ACK stream (see `SrtlaConnection::hears_ack_stream`). The
+/// receivers in use (BELABOX `srtla_rec`, irlserver/srtla, OpenIRL/srtla,
+/// CeraLive's srtla) send every SRT ACK down every link of the group, and an
+/// SRT receiver acknowledges every 10 ms while media flows.
+pub const ACK_STREAM_MAX_GAP_MS: u64 = 200;
+
+/// SRT ACKs in a row, each within [`ACK_STREAM_MAX_GAP_MS`], that make a
+/// link one that hears the ACK stream.
+pub const ACK_STREAM_MIN_RUN: u32 = 5;
+
 /// Spacing (ms) of the extra keepalives a latched link sends on inbound
 /// traffic while it still hears the receiver (see
 /// `SrtlaConnection::wants_wake_keepalive`): four 38-byte frames a second on a
