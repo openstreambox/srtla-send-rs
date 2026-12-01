@@ -528,16 +528,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_burst_onto_an_idle_link_that_already_went_silent_is_pulled_after_one_packet() {
-        // An idle link cut just after its last packet; 600 ms later the
-        // scheduler spills a trickle onto it. The silence came first, so the
-        // first unanswered packet is enough once its feedback time is up.
+    async fn a_trickle_onto_a_silent_link_that_heard_the_ack_stream_is_pulled_after_one_packet() {
+        // A link whose last packet was the receiver's SRT ACK, cut; 150 ms
+        // later the scheduler spills a trickle onto it. Once the link is
+        // silent for the window and its first packet is past its feedback
+        // time, that one packet is enough.
         let t = now_ms();
-        let setup = |silent_before: u64| async move {
+        let setup = |hears_acks: bool| async move {
             let mut conns = create_test_connections(2).await;
             conns[0].rtt.update_estimate(20, t - 5_000);
-            conns[0].last_ack_or_rtt_sample_ms = t - silent_before;
-            conns[0].last_received = Some(t - silent_before);
+            conns[0].last_ack_or_rtt_sample_ms = t - 150;
+            conns[0].last_received = Some(t - 150);
+            if hears_acks {
+                conns[0].note_srt_ack_rx(t - 150);
+            }
             send_originals(&mut conns[0], 100, 1, t);
             conns
         };
@@ -546,18 +550,19 @@ mod tests {
             let _ = srtla_core::selection::select_connection_idx(conns, None, at, &enhanced());
         };
 
-        let mut conns = setup(600).await;
+        let mut conns = setup(true).await;
         select_at(&mut conns, t + 50);
-        assert!(!conns[0].stall_gated, "its feedback time is not up yet");
+        assert!(!conns[0].stall_gated, "not silent for the window yet");
         select_at(&mut conns, t + 110);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
 
-        // A link that was talking until the payload began still owes a batch.
-        let mut conns = setup(100).await;
-        select_at(&mut conns, t + 300);
+        // A link that lives on keepalive echoes (the receiver sends it no
+        // SRT ACKs) is silent between them as a rule: it still owes a batch.
+        let mut conns = setup(false).await;
+        select_at(&mut conns, t + 600);
         assert!(
             !conns[0].stall_gated,
-            "one packet into a link that just spoke"
+            "one packet into a link that lives on echoes"
         );
     }
 
@@ -662,5 +667,54 @@ mod tests {
                 .keepalive_send
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn proof_from_before_the_latch_does_not_start_its_recovery() {
+        // A latched on a silent cut; its downlink alone comes back. Its last
+        // proof is from before the cut and still inside the freshness window,
+        // but it says nothing about the uplink: no recovery, and a pulled
+        // sibling is not held for it.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(20, t - 5_000);
+        conns[0].last_ack_or_rtt_sample_ms = t;
+        conns[0].last_received = Some(t);
+        send_originals(&mut conns[0], 100, STALL_MIN_IN_FLIGHT_PACKETS as u32, t);
+        let select_at = |conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, at: u64| {
+            make_healthy_busy(&mut conns[1], at);
+            let _ = srtla_core::selection::select_connection_idx(conns, None, at, &enhanced());
+        };
+        select_at(&mut conns, t + 300);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+        select_at(&mut conns, t + 1_000);
+        assert!(
+            conns[0].stall_latched(),
+            "a backlog pull latches on the 1 s window"
+        );
+        // Only the downlink returns; the last proof is 1.05 s old, inside the
+        // 1.5 s freshness window, but older than the latch.
+        // Its cumulative SRT ACK drains the backlog the sibling delivered.
+        conns[0].last_received = Some(t + 1_050);
+        conns[0].handle_srt_ack(100 + STALL_MIN_IN_FLIGHT_PACKETS - 1, t + 1_050, false);
+        select_at(&mut conns, t + 1_050);
+        assert!(conns[0].stall_latched());
+        assert!(!conns[0].is_recovering_latch());
+    }
+
+    #[tokio::test]
+    async fn a_newly_registered_link_reports_its_gate_age_from_creation() {
+        let t = now_ms();
+        let conn = SrtlaConnection::new_registering(
+            9_999,
+            "new".to_string(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            t,
+        );
+        let stats = SharedStats::new();
+        stats.update(&[conn], &enhanced(), None, None, None);
+        let json = serde_json::to_value(stats.control_snapshot()).unwrap();
+        let age = json["links"][0]["payload_gate_age_ms"].as_u64().unwrap();
+        assert!(age < 5_000, "age since creation, got {age} ms");
     }
 }
