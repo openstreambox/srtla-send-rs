@@ -901,8 +901,10 @@ mod tests {
             "five copies in transit on a 240 ms path are not missed yet"
         );
         // Its copies never arrive: past its path RTT and 50 ms after the
-        // first, the link has missed the stream.
-        tick(&mut conns, t + 600 + 480);
+        // first (+600 + 290 ms), the link has missed the stream.
+        tick(&mut conns, t + 880);
+        assert!(!conns[0].stall_gated, "allowance not yet over at +880 ms");
+        tick(&mut conns, t + 895);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
     }
 
