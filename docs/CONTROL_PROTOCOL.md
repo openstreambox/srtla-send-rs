@@ -135,7 +135,7 @@ The same two totals are exported as Prometheus counters, `srtla_send_link_data_p
 | --- | --- | --- |
 | `sender_session_id` | top level | This sender process: 128 random bits in hex, drawn at start. A restarted sender has a new one, so its counters are never compared with the old process's. |
 | `snapshot_mono_ms` | top level | The host's `CLOCK_MONOTONIC` (ms) when the snapshot was sampled. Difference two snapshots on it; a reader on the same host gets the sample's age, transport included, as its own `CLOCK_MONOTONIC` minus this. The snapshot is rebuilt once a second. |
-| `snapshot_clock` | top level | `monotonic` when `snapshot_mono_ms` is the host's `CLOCK_MONOTONIC` (every Linux build), `process` when it is only the sender's own clock (differences valid, ages not). Compute an age only on `monotonic`. |
+| `snapshot_clock` | top level | `monotonic` when `snapshot_mono_ms` is the host's `CLOCK_MONOTONIC` (every unix build), `process` when it is only the sender's own clock (differences valid, ages not). Compute an age only on `monotonic`. |
 | `incarnation` | per link | A new value when the link's connection is created, its socket replaced, it registers again after recovery, or a new SRT session starts (the encoder reconnected). Never repeats within a session. The counters below restart with it. |
 | `originals_sent_total` | per link | SRT DATA first sends routed to this link as their unique copy. Retransmits and duplicate probes are not counted. |
 | `originals_acked_total` | per link | Of those, the ones an SRTLA ACK that arrived on this link named, each counted once. |

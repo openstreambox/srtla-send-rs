@@ -294,11 +294,19 @@ impl SrtlaConnection {
             escalate_after_ms =
                 escalate_after_ms.max(crate::config_snapshot::STALL_UNPROVEN_STALE_FLOOR_MS);
         }
+        //
+        // The window is measured on the silence itself as well as the proof age:
+        // a link whose return traffic pauses for a moment just after its last
+        // proof went a little stale has a pull that ends when the pause does,
+        // and must not latch on proof that was already old when it began.
+        // A real cut keeps the link silent, so its silence reaches the window.
         let proof_age_ms = now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms);
+        let silent_for_ms = self.last_received.map_or(0, |lr| now_ms.saturating_sub(lr));
         let escalates = self.silence_pulled
             && !self.silence_pull_quiet
             && self.last_ack_or_rtt_sample_ms != 0
-            && proof_age_ms >= escalate_after_ms;
+            && proof_age_ms >= escalate_after_ms
+            && silent_for_ms >= escalate_after_ms;
         // A proof pull holds a link that still hears traffic but proves
         // nothing; it escalates on the unproven-send floor, the same evidence
         // the latch's own unproven arm waits for. That arm alone could miss
@@ -483,13 +491,29 @@ impl SrtlaConnection {
     /// A latched link that is already serving its rejoin dwell (it proves
     /// delivery again) does not yield to a pulled sibling: it may be the
     /// better path of the two by then.
+    ///
+    /// For the same reason a pulled link is held while a latched sibling is
+    /// proving delivery again, so the stream goes to the link that proves it
+    /// can deliver rather than to the one that just went quiet.
     #[inline]
-    pub(crate) fn apply_stall_gate_decision(&mut self, any_healthy: bool, any_pulled: bool) {
+    pub(crate) fn apply_stall_gate_decision(
+        &mut self,
+        any_healthy: bool,
+        any_pulled: bool,
+        any_recovering: bool,
+    ) {
         self.stall_gated = if self.stall_latched() {
-            any_healthy || (any_pulled && self.stall_recovery_since_ms == 0)
+            any_healthy || (any_pulled && !self.is_recovering_latch())
         } else {
-            any_healthy && (self.silence_pulled || self.proof_pulled)
+            (any_healthy || any_recovering) && (self.silence_pulled || self.proof_pulled)
         };
+    }
+
+    /// Whether this link is latched but serving its rejoin dwell: it proves
+    /// delivery again.
+    #[inline]
+    pub(crate) fn is_recovering_latch(&self) -> bool {
+        self.stall_latched() && self.stall_recovery_since_ms != 0
     }
 
     /// Whether this link, after [`Self::refresh_stall_state`], is usable but
@@ -797,14 +821,27 @@ impl SrtlaConnection {
     /// ([`Self::rejoin_rtt_ms`]), not the smoothed RTT that SRTLA ACK batching
     /// stretches on a lightly loaded link: the evidence is the silence, the
     /// load only says the link matters.
+    ///
+    /// Payload handed to a link that had already been silent for the silence
+    /// window when the first of it went out (an idle link the scheduler
+    /// spills a burst onto) counts from the first packet: the silence came
+    /// before the payload, so it cannot be the receiver's ACK batching, and at
+    /// a trickle of 15 packets/s ten packets would take most of a second.
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
+        use crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS;
+        let silent_before_payload = self.unproven_sends > 0
+            && self.last_received.is_some_and(|lr| {
+                self.first_unproven_send_ms.saturating_sub(lr)
+                    >= self.silence_pull_window_ms(crate::config_snapshot::STALL_ACK_STALE_MS)
+            });
+        let min_sends = if silent_before_payload {
+            1
+        } else {
+            SILENCE_PULL_MIN_UNPROVEN_SENDS
+        };
         self.in_flight_packets >= min_in_flight
-            || self.unproven_sends_due_after(
-                crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS,
-                self.rejoin_rtt_ms(),
-                now_ms,
-            )
+            || self.unproven_sends_due_after(min_sends, self.rejoin_rtt_ms(), now_ms)
     }
 
     /// A link that carries nothing has no load for [`Self::is_briefly_silent`]
@@ -888,12 +925,25 @@ impl SrtlaConnection {
     /// packet that ends it is the only one that finds the link silent. A
     /// keepalive sent during the silence does not count, since its echo was
     /// lost with everything else.
+    ///
+    /// A latched link that keeps hearing the receiver (its uplink died, its
+    /// downlink did not) has no silence to end, so it sends one on inbound
+    /// traffic at most every [`crate::config_snapshot::LATCHED_KEEPALIVE_SPACING_MS`]
+    /// instead: the first proof after its uplink heals then arrives within that
+    /// spacing and a round trip, not up to a second later.
     pub fn wants_wake_keepalive(&self, now_ms: u64) -> bool {
-        self.connected
-            && (self.silence_pulled || self.stall_latched())
-            && self.last_received.is_some_and(|lr| {
-                now_ms.saturating_sub(lr) >= crate::config_snapshot::SILENCE_PULL_FLOOR_MS
-            })
+        use crate::config_snapshot::{LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS};
+        if !self.connected || !(self.silence_pulled || self.stall_latched()) {
+            return false;
+        }
+        let woke = self
+            .last_received
+            .is_some_and(|lr| now_ms.saturating_sub(lr) >= SILENCE_PULL_FLOOR_MS);
+        let latched_due = self.stall_latched()
+            && self
+                .last_keepalive_sent
+                .is_none_or(|ka| now_ms.saturating_sub(ka) >= LATCHED_KEEPALIVE_SPACING_MS);
+        woke || latched_due
     }
 
     /// Drive the silence-pull flag and its rising-edge counter. Called by

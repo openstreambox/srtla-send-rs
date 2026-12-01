@@ -118,16 +118,20 @@ fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config:
         .max();
     let mut any_healthy = false;
     let mut any_pulled = false;
+    let mut any_recovering = false;
     for c in conns.iter_mut() {
         if c.refresh_stall_state(current_time_ms, config, bond_rx_ms) {
             any_healthy = true;
         } else if c.is_pulled_carrier(current_time_ms) {
             any_pulled = true;
+        } else if c.is_recovering_latch() && !c.is_timed_out(current_time_ms) && c.is_schedulable()
+        {
+            any_recovering = true;
         }
     }
     for c in conns.iter_mut() {
         if config.stall_deselect {
-            c.apply_stall_gate_decision(any_healthy, any_pulled);
+            c.apply_stall_gate_decision(any_healthy, any_pulled, any_recovering);
         }
         c.note_payload_gate(current_time_ms);
     }
