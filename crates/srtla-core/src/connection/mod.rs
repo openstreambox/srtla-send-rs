@@ -459,13 +459,14 @@ pub struct SrtlaConnection {
     /// and never escalates to the latch.
     pub(crate) silence_pull_quiet: bool,
     /// `now_ms()` of the last SRT ACK that arrived on this link; `0` = none.
-    /// The receiver sends SRT ACKs down every link of the group, so a link
-    /// whose last inbound packet was one is a link that hears that stream.
+    /// Evidence for [`Self::hears_ack_stream`], with [`Self::srt_ack_rx_ring`].
     pub(crate) last_srt_ack_rx_ms: u64,
-    /// SRT ACKs received in a row on this link, each within
-    /// [`crate::config_snapshot::ACK_STREAM_MAX_GAP_MS`] of the one before
-    /// (see [`Self::hears_ack_stream`]).
-    pub(crate) srt_ack_run: u32,
+    /// Arrival times of the last
+    /// [`crate::config_snapshot::ACK_STREAM_MIN_ACKS`] SRT ACKs on this link
+    /// (`0` = slot never filled), oldest overwritten first.
+    pub(crate) srt_ack_rx_ring: [u64; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
+    /// Next slot of [`Self::srt_ack_rx_ring`] to overwrite.
+    pub(crate) srt_ack_rx_next: usize,
     /// The arm that engaged the current latch (see [`Self::stall_arm`]).
     pub(crate) stall_latch_reason: &'static str,
     /// Routing view of the payload gate, as of the last selection pass that
@@ -615,7 +616,8 @@ impl SrtlaConnection {
             stall_latch_on_pull: false,
             silence_pull_quiet: false,
             last_srt_ack_rx_ms: 0,
-            srt_ack_run: 0,
+            srt_ack_rx_ring: [0; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
+            srt_ack_rx_next: 0,
             stall_latch_reason: "",
             payload_gate: PayloadGate::Open,
             payload_gate_since_ms: now,
