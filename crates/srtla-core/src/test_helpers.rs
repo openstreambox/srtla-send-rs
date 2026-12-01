@@ -71,6 +71,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         bond_acks_at_rx: 0,
         bond_acks_rx_mark: None,
         acks_missed: 0,
+        acks_missed_since_ms: 0,
         stall_latch_reason: "",
         payload_gate: crate::connection::PayloadGate::Open,
         payload_gate_since_ms: now_ms(),

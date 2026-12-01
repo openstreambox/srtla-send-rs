@@ -160,12 +160,13 @@ pub const STALL_REJOIN_DWELL_MULT: u64 = 2;
 
 /// Rejoin dwell, as a multiple of the staleness window judged on the path RTT
 /// (`SrtlaConnection::path_stale_ms`), for a latch that grew out of a silence
-/// or proof pull; it engaged while the link was silent (no inbound byte at all, so the path
-/// was cut both ways rather than congested). Such a link comes back speaking:
-/// its wake keepalive echoes one round trip after the cut heals, and every
-/// keepalive after that keeps the proof fresh. One window of sustained proof is
-/// enough to tell a healed cut from a flicker, and a failed rejoin still doubles
-/// the next wait (see [`crate::connection::stall_rejoin_backoff_next`]). The
+/// or proof pull: the path delivered nothing at all (silent, or hearing the
+/// receiver without any delivery proof) rather than too little. Such a link
+/// comes back proving delivery at once: its wake keepalive echoes one round
+/// trip after the cut heals, and later keepalives keep the proof fresh, which
+/// must be renewed during the dwell. One window of sustained proof is enough
+/// to tell a healed cut from a flicker, and a failed rejoin still doubles the
+/// next wait (see [`crate::connection::stall_rejoin_backoff_next`]). The
 /// marginal links the full dwell exists for go stale under load, not silent,
 /// and keep [`STALL_REJOIN_DWELL_MULT`].
 pub const STALL_REJOIN_MUTE_DWELL_MULT: u64 = 1;

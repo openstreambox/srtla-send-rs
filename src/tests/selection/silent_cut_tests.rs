@@ -689,6 +689,12 @@ mod tests {
         conns
     }
 
+    /// Link 1 hears more of the ACK stream and a selection pass runs.
+    fn tick(conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, at: u64) {
+        make_healthy_busy(&mut conns[1], at);
+        select_at(conns, at);
+    }
+
     fn select_at(conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, at: u64) {
         let _ = srtla_core::selection::select_connection_idx(conns, None, at, &enhanced());
     }
@@ -700,8 +706,8 @@ mod tests {
         // it is pulled until it speaks, without escalating.
         let t = now_ms();
         let mut conns = quiet_pair(t, true).await;
-        make_healthy_busy(&mut conns[1], t + 300);
-        select_at(&mut conns, t + 300);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 300);
         assert!(conns[0].acks_missed() >= 6);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
 
@@ -742,8 +748,8 @@ mod tests {
         let mut conns = quiet_pair(t, true).await;
         conns[0].last_received = Some(t + 10);
         select_at(&mut conns, t + 10);
-        make_healthy_busy(&mut conns[1], t + 300);
-        select_at(&mut conns, t + 300);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 300);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
     }
 
@@ -810,8 +816,8 @@ mod tests {
         make_healthy_busy(&mut conns[1], t);
         select_at(&mut conns, t);
         send_originals(&mut conns[0], 100, 1, t + 150);
-        make_healthy_busy(&mut conns[1], t + 260);
-        select_at(&mut conns, t + 260);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 260);
         assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
 
         // Five ACKs spread over more than the window are not a stream, and an
@@ -832,8 +838,8 @@ mod tests {
         conns[0].last_received = Some(t);
         make_healthy_busy(&mut conns[1], t);
         select_at(&mut conns, t);
-        make_healthy_busy(&mut conns[1], t + 300);
-        select_at(&mut conns, t + 300);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 300);
         assert_eq!(
             conns[0].payload_gate().0,
             PayloadGate::Pulled("silence"),
@@ -867,5 +873,76 @@ mod tests {
                 at - blip
             );
         }
+    }
+
+    #[tokio::test]
+    async fn copies_still_in_transit_on_a_longer_path_are_not_missed() {
+        // Link 0 is on a 240 ms path, link 1 on a short one. After a shared
+        // pause link 1 hears five ACKs; link 0's copies are still on their
+        // way. They count as missed only once they are overdue by twice link
+        // 0's path RTT.
+        let t = now_ms();
+        let mut conns = create_test_connections(2).await;
+        conns[0].rtt.update_estimate(240, t - 5_000);
+        hear_ack_stream(&mut conns[0], t);
+        conns[0].last_ack_or_rtt_sample_ms = t;
+        hear_ack_stream(&mut conns[1], t);
+        select_at(&mut conns, t);
+        for (i, at) in [600u64, 620, 640, 660, 680].into_iter().enumerate() {
+            conns[1].note_srt_ack_rx(t + at);
+            conns[1].last_received = Some(t + at);
+            select_at(&mut conns, t + at);
+            assert_eq!(conns[0].acks_missed(), i as u64 + 1);
+        }
+        select_at(&mut conns, t + 690);
+        assert!(
+            !conns[0].stall_gated,
+            "five copies in transit on a 240 ms path are not missed yet"
+        );
+        // Its copies never arrive: by twice its path RTT after the first, the
+        // link has missed the stream.
+        tick(&mut conns, t + 600 + 480);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
+
+    #[tokio::test]
+    async fn withdrawing_a_sibling_does_not_hide_what_the_others_hear() {
+        let t = now_ms();
+        let mut conns = create_test_connections(3).await;
+        conns[0].rtt.update_estimate(20, t - 5_000);
+        hear_ack_stream(&mut conns[0], t);
+        conns[0].last_ack_or_rtt_sample_ms = t;
+        for i in 0..200u64 {
+            conns[1].note_srt_ack_rx(t - 10_000 + i * 10);
+        }
+        hear_ack_stream(&mut conns[1], t);
+        hear_ack_stream(&mut conns[2], t);
+        select_at(&mut conns, t);
+        // Link 1 is withdrawn, taking its lifetime count with it.
+        conns.remove(1);
+        for at in [50u64, 100, 150, 200, 260] {
+            make_healthy_busy(&mut conns[1], t + at);
+            select_at(&mut conns, t + at);
+        }
+        assert!(conns[0].acks_missed() >= 5, "counted from the re-baseline");
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+    }
+
+    #[tokio::test]
+    async fn a_trickle_pull_is_a_loaded_pull_that_can_latch() {
+        // The one-packet arm makes the pull a loaded one: a link cut while it
+        // carried a trickle latches on the 1.5 s floor, unlike a quiet pull.
+        let t = now_ms();
+        let mut conns = quiet_pair(t, true).await;
+        send_originals(&mut conns[0], 100, 1, t + 50);
+        tick(&mut conns, t + 100);
+        tick(&mut conns, t + 260);
+        assert_eq!(conns[0].payload_gate().0, PayloadGate::Pulled("silence"));
+        tick(&mut conns, t + 1_600);
+        assert!(conns[0].stall_latched(), "a loaded pull escalates");
+        assert_eq!(
+            conns[0].payload_gate().0,
+            PayloadGate::Latched("silence pull")
+        );
     }
 }

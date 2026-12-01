@@ -846,8 +846,9 @@ impl SrtlaConnection {
     /// stretches on a lightly loaded link: the evidence is the silence, the
     /// load only says the link matters.
     ///
-    /// On a link that hears the receiver's ACK stream (see
-    /// [`Self::hears_ack_stream`]), one unanswered packet past its feedback time is
+    /// On a link that was hearing the receiver's ACK stream and has since
+    /// missed SRT ACKs its siblings received (see
+    /// [`Self::missed_the_ack_stream`]), one unanswered packet past its feedback time is
     /// load enough: silence for the window on such a link is no ACK batching,
     /// and at a trickle of 15 packets/s ten packets would take most of a
     /// second. A link that lives on keepalive echoes (a receiver that sends
@@ -860,7 +861,7 @@ impl SrtlaConnection {
         // ACKs this one did not: silence during an encoder pause, or while
         // the receiver holds its cumulative ACK for a lost packet, is shared
         // by every link and is not an answer missing.
-        let one_packet_due = self.missed_the_ack_stream()
+        let one_packet_due = self.missed_the_ack_stream(now_ms)
             && self.unproven_sends_due_after(1, self.rejoin_rtt_ms(), now_ms);
         self.in_flight_packets >= min_in_flight
             || one_packet_due
@@ -885,7 +886,7 @@ impl SrtlaConnection {
     #[inline]
     pub fn is_quietly_dead(&self, now_ms: u64, stale_ceiling_ms: u64) -> bool {
         self.connected
-            && self.missed_the_ack_stream()
+            && self.missed_the_ack_stream(now_ms)
             && self.last_received.is_some_and(|lr| {
                 now_ms.saturating_sub(lr) >= self.silence_pull_window_ms(stale_ceiling_ms)
             })
@@ -894,10 +895,16 @@ impl SrtlaConnection {
     /// Whether this link was hearing the receiver's SRT ACK stream
     /// ([`Self::hears_ack_stream`]) and has since missed at least
     /// [`crate::config_snapshot::MISSED_ACKS_MIN`] SRT ACKs the other links
-    /// received ([`Self::acks_missed`]).
+    /// received ([`Self::acks_missed`]), the first of them at least twice its
+    /// path RTT (and 100 ms) ago: a link on a longer path gets its copies
+    /// later than its siblings, and copies still in transit are not missed.
     #[inline]
-    pub fn missed_the_ack_stream(&self) -> bool {
-        self.hears_ack_stream() && self.acks_missed >= crate::config_snapshot::MISSED_ACKS_MIN
+    pub fn missed_the_ack_stream(&self, now_ms: u64) -> bool {
+        let transit_ms = ((self.rejoin_rtt_ms().max(0.0) as u64).saturating_mul(2)).max(100);
+        self.hears_ack_stream()
+            && self.acks_missed >= crate::config_snapshot::MISSED_ACKS_MIN
+            && self.acks_missed_since_ms != 0
+            && now_ms.saturating_sub(self.acks_missed_since_ms) >= transit_ms
     }
 
     /// SRT ACKs the other registered links received since this link last
@@ -911,13 +918,22 @@ impl SrtlaConnection {
     /// total of SRT ACKs every other registered link has received. When this
     /// link has heard something since the last pass the count restarts from
     /// here.
+    ///
+    /// When the other links' total drops (a sibling was withdrawn and took its
+    /// count along) the baseline restarts from what is left, so the
+    /// withdrawal cannot hide what the remaining siblings hear from then on.
     #[inline]
-    pub(crate) fn note_bond_acks(&mut self, others: u64) {
-        if self.bond_acks_rx_mark != self.last_received {
+    pub(crate) fn note_bond_acks(&mut self, others: u64, now_ms: u64) {
+        if self.bond_acks_rx_mark != self.last_received || others < self.bond_acks_at_rx {
             self.bond_acks_rx_mark = self.last_received;
             self.bond_acks_at_rx = others;
         }
-        self.acks_missed = others.saturating_sub(self.bond_acks_at_rx);
+        self.acks_missed = others - self.bond_acks_at_rx;
+        if self.acks_missed == 0 {
+            self.acks_missed_since_ms = 0;
+        } else if self.acks_missed_since_ms == 0 {
+            self.acks_missed_since_ms = now_ms;
+        }
     }
 
     /// SRT ACKs received on this link over the connection's life.
