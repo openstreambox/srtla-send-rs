@@ -70,6 +70,12 @@ pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 /// took a second to pull after a silent cut, and a quiet one longer.
 pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
 
+/// Silence (ms) after which a link that carries nothing, but last heard an
+/// SRT ACK, is pulled while the bond still hears the receiver: one keepalive
+/// period and a margin, so its next echo, if the path works, always arrives
+/// first. See `SrtlaConnection::is_quietly_dead`.
+pub const QUIET_SILENCE_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 200;
+
 /// Unproven payload packets that make a link a proof-pull candidate while it
 /// still hears traffic: the latch's own count ([`STALL_MIN_UNPROVEN_SENDS`],
 /// five receiver ACK intervals) past its feedback time, with no SRTLA ACK and
