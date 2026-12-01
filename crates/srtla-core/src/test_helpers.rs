@@ -64,6 +64,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         stall_latch_on_pull: false,
         silence_pull_quiet: false,
         last_srt_ack_rx_ms: 0,
+        srt_ack_run: 0,
         stall_latch_reason: "",
         payload_gate: crate::connection::PayloadGate::Open,
         payload_gate_since_ms: now_ms(),

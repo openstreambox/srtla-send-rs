@@ -826,9 +826,8 @@ impl SrtlaConnection {
     /// stretches on a lightly loaded link: the evidence is the silence, the
     /// load only says the link matters.
     ///
-    /// On a link that hears the receiver's ACK stream (its last inbound
-    /// packet was an SRT ACK, which the receiver sends down every link of the
-    /// group every few ms), one unanswered packet past its feedback time is
+    /// On a link that hears the receiver's ACK stream (see
+    /// [`Self::hears_ack_stream`]), one unanswered packet past its feedback time is
     /// load enough: silence for the window on such a link is no ACK batching,
     /// and at a trickle of 15 packets/s ten packets would take most of a
     /// second. A link that lives on keepalive echoes (a receiver that sends
@@ -837,9 +836,7 @@ impl SrtlaConnection {
     #[inline]
     pub fn has_silence_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
         use crate::config_snapshot::SILENCE_PULL_MIN_UNPROVEN_SENDS;
-        let hears_ack_stream =
-            self.last_srt_ack_rx_ms != 0 && self.last_received == Some(self.last_srt_ack_rx_ms);
-        let min_sends = if hears_ack_stream {
+        let min_sends = if self.hears_ack_stream() {
             1
         } else {
             SILENCE_PULL_MIN_UNPROVEN_SENDS
@@ -861,8 +858,8 @@ impl SrtlaConnection {
     /// is silent (the encoder stopped, the receiver went away) nothing is
     /// pulled.
     ///
-    /// Only a link whose last inbound packet was an SRT ACK qualifies: that
-    /// is a link the receiver streams ACKs down. A receiver that sends them
+    /// Only a link that hears the receiver's ACK stream qualifies (see
+    /// [`Self::hears_ack_stream`]). A receiver that sends them
     /// only on the active path leaves an idle link with keepalive echoes
     /// alone, a second apart, and such a link is never judged quiet. The pull
     /// waits one keepalive period and a margin, so an echo arriving in time
@@ -878,15 +875,39 @@ impl SrtlaConnection {
         let window =
             QUIET_SILENCE_FLOOR_MS.max((self.rejoin_rtt_ms().max(0.0) as u64).saturating_mul(2));
         self.connected
-            && self.last_srt_ack_rx_ms == lr
+            && self.hears_ack_stream()
             && now_ms.saturating_sub(lr) >= window
             && bond_rx_ms.is_some_and(|rx| now_ms.saturating_sub(rx) < SILENCE_PULL_FLOOR_MS)
     }
 
-    /// Record an SRT ACK arriving on this link (see [`Self::is_quietly_dead`]).
+    /// Record an SRT ACK arriving on this link (see [`Self::hears_ack_stream`]).
     #[inline]
     pub fn note_srt_ack_rx(&mut self, now_ms: u64) {
+        use crate::config_snapshot::ACK_STREAM_MAX_GAP_MS;
+        let in_run = self.last_srt_ack_rx_ms != 0
+            && now_ms.saturating_sub(self.last_srt_ack_rx_ms) <= ACK_STREAM_MAX_GAP_MS;
+        self.srt_ack_run = if in_run {
+            self.srt_ack_run.saturating_add(1)
+        } else {
+            1
+        };
         self.last_srt_ack_rx_ms = now_ms;
+    }
+
+    /// Whether this link heard the receiver's SRT ACK stream up to its last
+    /// inbound packet: a run of [`crate::config_snapshot::ACK_STREAM_MIN_RUN`]
+    /// ACKs close together, the last of them no more than the same gap before
+    /// that packet (a keepalive echo arriving just after it does not break
+    /// the evidence). On such a link, silence while the bond streams means the
+    /// path back is gone, not that the link is idle. A link that hears only
+    /// keepalive echoes, a second apart, never qualifies.
+    #[inline]
+    pub fn hears_ack_stream(&self) -> bool {
+        use crate::config_snapshot::{ACK_STREAM_MAX_GAP_MS, ACK_STREAM_MIN_RUN};
+        self.srt_ack_run >= ACK_STREAM_MIN_RUN
+            && self.last_received.is_some_and(|lr| {
+                lr.saturating_sub(self.last_srt_ack_rx_ms) <= ACK_STREAM_MAX_GAP_MS
+            })
     }
 
     /// Drive the proof-pull flag: engaged while this link owes proof for
