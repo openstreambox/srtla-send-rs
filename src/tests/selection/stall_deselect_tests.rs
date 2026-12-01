@@ -1335,13 +1335,14 @@ mod tests {
             SILENCE_PULL_FLOOR_MS
         );
         // Satellite-class link: 2x RTT, so a silence shorter than the path's
-        // own round trip never pulls.
+        // own round trip never pulls. The window follows the path RTT (the
+        // smoothed RTT or the recent floor if lower), so the floor is fed too.
         c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(300.0);
+        c.rtt.update_estimate(300, now_ms());
         assert_eq!(c.silence_pull_window_ms(STALL_ACK_STALE_MS), 600);
         // Beyond the staleness window the latch owns the decision.
-        c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(2000.0);
+        c.rtt.reset();
+        c.rtt.update_estimate(2000, now_ms());
         assert_eq!(
             c.silence_pull_window_ms(STALL_ACK_STALE_MS),
             STALL_ACK_STALE_MS
