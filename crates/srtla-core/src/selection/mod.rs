@@ -109,16 +109,27 @@ pub fn select_connection_idx(
 /// not carry a config.
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
+    // The newest inbound packet on any registered link: whether the bond as a
+    // whole still hears the receiver (see `is_quietly_dead`).
+    let bond_rx_ms = conns
+        .iter()
+        .filter(|c| c.connected)
+        .filter_map(|c| c.last_received)
+        .max();
     let mut any_healthy = false;
+    let mut any_pulled = false;
     for c in conns.iter_mut() {
-        if c.refresh_stall_state(current_time_ms, config) {
+        if c.refresh_stall_state(current_time_ms, config, bond_rx_ms) {
             any_healthy = true;
+        } else if c.is_pulled_carrier(current_time_ms) {
+            any_pulled = true;
         }
     }
-    if config.stall_deselect {
-        for c in conns.iter_mut() {
-            c.apply_stall_gate_decision(any_healthy);
+    for c in conns.iter_mut() {
+        if config.stall_deselect {
+            c.apply_stall_gate_decision(any_healthy, any_pulled);
         }
+        c.note_payload_gate(current_time_ms);
     }
 }
 

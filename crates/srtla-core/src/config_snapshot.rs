@@ -57,6 +57,35 @@ pub const STALL_UNPROVEN_FEEDBACK_RTT_MULT: u64 = 2;
 /// measured round trip.
 pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 
+/// Unproven payload packets that, with total inbound silence, make a link a
+/// silence-pull candidate: one receiver ACK interval, the oldest of them past
+/// its feedback time (see [`STALL_UNPROVEN_FEEDBACK_RTT_MULT`]).
+///
+/// A healthy link is never silent while the bond streams: the receiver sends
+/// every SRT ACK down every registered link, ten or more a second, besides the
+/// keepalive echo. So a link that heard nothing for the silence window while it
+/// owed an ACK for a full batch has lost its path both ways, and the pull that
+/// follows clears on its next inbound byte. With the stall threshold
+/// ([`STALL_MIN_UNPROVEN_SENDS`]) here instead, a link carrying 50 packets/s
+/// took a second to pull after a silent cut, and a quiet one longer.
+pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
+
+/// Unproven payload packets that make a link a proof-pull candidate while it
+/// still hears traffic: the latch's own count ([`STALL_MIN_UNPROVEN_SENDS`],
+/// five receiver ACK intervals) past its feedback time, with no SRTLA ACK and
+/// no keepalive echo, but without the latch's time floor.
+///
+/// This is the one-way case the silence pull cannot see: the uplink is dead,
+/// but the receiver still sends SRT ACKs down the link until its own timeout.
+/// At field rates the count fills in a few hundred ms, where the latch waits
+/// out [`STALL_UNPROVEN_STALE_FLOOR_MS`]; at low rates it takes as long as the
+/// floor anyway. The pull is transient and lifts on the link's next delivery
+/// proof, so a path that only queued for a moment is back as soon as its ACKs
+/// arrive. A live link needs five ACKs in a row lost to trip it: three, tried
+/// first, held a link with 5 to 10 % loss each way out every few seconds at
+/// 400 packets/s in the dead-link simulation.
+pub const PROOF_PULL_MIN_UNPROVEN_SENDS: u32 = STALL_MIN_UNPROVEN_SENDS;
+
 /// Ceiling (ms) on the delivery-proof staleness window under
 /// `stall_deselect`. The effective window is RTT-adaptive —
 /// `clamp(STALL_STALE_RTT_MULT x smoothed RTT, STALL_STALE_FLOOR_MS, this)` —
@@ -95,6 +124,17 @@ pub const STALL_REJOIN_PROOF_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 
 /// rotation: quick to drop, conservative to rejoin, so a still-marginal link
 /// cannot flap back in and re-glitch the stream.
 pub const STALL_REJOIN_DWELL_MULT: u64 = 2;
+
+/// Rejoin dwell, as a multiple of the effective staleness window, for a latch
+/// that engaged while the link was silent (no inbound byte at all, so the path
+/// was cut both ways rather than congested). Such a link comes back speaking:
+/// its wake keepalive echoes one round trip after the cut heals, and every
+/// keepalive after that keeps the proof fresh. One window of sustained proof is
+/// enough to tell a healed cut from a flicker, and a failed rejoin still doubles
+/// the next wait (see [`crate::connection::stall_rejoin_backoff_next`]). The
+/// marginal links the full dwell exists for go stale under load, not silent,
+/// and keep [`STALL_REJOIN_DWELL_MULT`].
+pub const STALL_REJOIN_MUTE_DWELL_MULT: u64 = 1;
 
 /// Ceiling on the rejoin-dwell backoff multiplier (see
 /// [`crate::connection::stall_rejoin_backoff_next`]). At the floor staleness

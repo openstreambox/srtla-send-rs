@@ -79,6 +79,9 @@ use uplink::{ConnectionId, ReaderHandle, create_uplink_channel, sync_readers};
 // Re-exported so the handshake-sniffing tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use uplink_recv::process_uplink_packet;
+// The silent-cut tests drive the receive path on their own clock.
+#[cfg(test)]
+pub(crate) use uplink_recv::process_uplink_packet_at;
 
 use crate::config::DynamicConfig;
 pub use crate::net::ReceiverResolver;
