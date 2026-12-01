@@ -98,6 +98,7 @@ pub(crate) async fn process_uplink_packet_at(
         conn.note_packet_received(now);
 
         if pt == SRT_TYPE_ACK {
+            conn.note_srt_ack_rx(now);
             if let Some(ack) = ControlPacket::parse_srt_ack(data) {
                 incoming.ack_numbers.push(ack);
             }

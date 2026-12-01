@@ -126,9 +126,7 @@ pub(crate) fn apply_link_feedback(
     // arrived on, so these entries are arrival reports and delivery proof for
     // the arrival link, whatever the sender's packet logs still hold.
     connections[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), current_time_ms);
-    for srtla_ack in incoming.srtla_ack_numbers.iter() {
-        connections[idx].note_original_arrival(*srtla_ack as i32, current_time_ms);
-    }
+    connections[idx].note_original_arrivals(&incoming.srtla_ack_numbers, current_time_ms);
 
     for srtla_ack in incoming.srtla_ack_numbers.iter() {
         // Match the arrival link's packet log FIRST. The receiver sends an
