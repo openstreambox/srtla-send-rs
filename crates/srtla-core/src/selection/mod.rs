@@ -109,12 +109,14 @@ pub fn select_connection_idx(
 /// not carry a config.
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
-    // The newest inbound packet on any registered link: whether the bond as a
-    // whole still hears the receiver (see `is_quietly_dead`).
+    // The newest SRT ACK on any registered link: whether the receiver is still
+    // acknowledging media on the bond (see `is_quietly_dead`). A keepalive
+    // echo does not count; during an encoder pause nothing is acknowledged
+    // and no idle link is judged quiet.
     let bond_rx_ms = conns
         .iter()
-        .filter(|c| c.connected)
-        .filter_map(|c| c.last_received)
+        .filter(|c| c.connected && c.last_srt_ack_rx_ms() != 0)
+        .map(|c| c.last_srt_ack_rx_ms())
         .max();
     let mut any_healthy = false;
     let mut any_pulled = false;
