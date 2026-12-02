@@ -75,6 +75,16 @@ impl std::error::Error for BatchSendError {
     }
 }
 
+/// The bytes of `bufs` the kernel accepted, given how their send ended: all of
+/// them, or the confirmed prefix of a failed send.
+pub fn accepted_bytes(bufs: &[&[u8]], result: &Result<(), BatchSendError>) -> u64 {
+    let confirmed = match result {
+        Ok(()) => bufs.len(),
+        Err(e) => e.sent.min(bufs.len()),
+    };
+    bufs[..confirmed].iter().map(|b| b.len() as u64).sum()
+}
+
 /// Send every datagram to the link's peer, chunking into `sendmmsg` syscalls.
 ///
 /// This is the I/O half of a batch flush: the pure [`srtla_core::connection::BatchSender`]
@@ -116,4 +126,36 @@ pub async fn send_all_datagrams(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod accepted_bytes_tests {
+    use super::{BatchSendError, accepted_bytes};
+
+    fn failed_after(sent: usize, total: usize) -> Result<(), BatchSendError> {
+        Err(BatchSendError {
+            sent,
+            total,
+            source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        })
+    }
+
+    #[test]
+    fn a_whole_send_counts_every_datagram() {
+        let bufs: [&[u8]; 3] = [&[0; 1316], &[0; 1316], &[0; 24]];
+        assert_eq!(accepted_bytes(&bufs, &Ok(())), 2_656);
+    }
+
+    #[test]
+    fn a_failed_send_counts_only_the_confirmed_prefix() {
+        let bufs: [&[u8]; 3] = [&[0; 1316], &[0; 100], &[0; 24]];
+        assert_eq!(accepted_bytes(&bufs, &failed_after(2, 3)), 1_416);
+        assert_eq!(accepted_bytes(&bufs, &failed_after(0, 3)), 0);
+    }
+
+    #[test]
+    fn a_confirmed_count_past_the_batch_is_held_to_the_batch() {
+        let bufs: [&[u8]; 2] = [&[0; 1316], &[0; 24]];
+        assert_eq!(accepted_bytes(&bufs, &failed_after(5, 2)), 1_340);
+    }
 }

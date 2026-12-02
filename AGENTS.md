@@ -81,6 +81,7 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - ADR-001 schema_version=1; rtt_ms is Kalman-smoothed RTT in ms; bitrate_bps is wire bytes/s ×8; additions optional, absent means unknown.
 - Keep bytes_sent_total process-monotonic in bytes; never reset on replacement or reload, never treat missing as zero.
 - Arrival-report totals belong to one connection object and are compared only within one srtla_ack_epoch; never present them as goodput.
+- Byte totals are compared only within one sender_session_id and bytes_sent_epoch; bytes_sent_total counts at queue time, bytes_accepted_total when the kernel accepts the batch.
 - Capability probe keys are frozen; nonzero exit, malformed output or timeout means no support, regardless of error wording.
 - --bind-map stays optional; IP-list bytes stay unchanged; degraded reload retains the last valid mapped pool; an overlapping reload never applies an older or conflicting read over a newer one.
 - Stable identity is link_id, not IP or (ip, iface); mapped sockets bind both interface and source IP.

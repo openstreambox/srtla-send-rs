@@ -87,6 +87,17 @@ pub struct LinkStats {
     /// Wire bytes this link has sent for the whole process lifetime (ADR-002).
     /// Survives a socket replacement; restarts only when the process does.
     pub bytes_sent_total: u64,
+    /// Identifies the run of `bytes_sent_total` and `bytes_accepted_total`:
+    /// set when the link's connection is created, kept when its socket is
+    /// replaced (the counts carry on), and never repeated within one
+    /// `sender_session_id`. Two snapshots' counts differ by the bytes between
+    /// them only when both the session and the epoch match.
+    pub bytes_sent_epoch: u64,
+    /// Bytes of this link's datagrams the kernel accepted for sending, counted
+    /// when `sendmmsg` confirms them. Unlike `bytes_sent_total`, counted when a
+    /// datagram is queued, it leaves out the part of a batch a failed send
+    /// never handed to the kernel. Same run as `bytes_sent_total`.
+    pub bytes_accepted_total: u64,
 
     // --- RTT baseline tracking ---
     /// Dual-window minimum RTT baseline in milliseconds.
@@ -242,12 +253,6 @@ pub struct LinkStats {
     /// and never repeats within the process. Compare the totals and the age
     /// only between two snapshots with the same epoch.
     pub srtla_ack_epoch: u64,
-    /// Identifies the run of `bytes_sent_total`: set when the link's
-    /// connection is created, kept when its socket is replaced (the count
-    /// carries on), and never repeated within the process. Two snapshots'
-    /// `bytes_sent_total` differ by the bytes sent between them only when
-    /// their epochs match.
-    pub bytes_sent_epoch: u64,
 }
 
 impl Default for LinkStats {
@@ -273,6 +278,8 @@ impl Default for LinkStats {
             nak_count: 0,
             bitrate_bytes_per_sec: 0,
             bytes_sent_total: 0,
+            bytes_sent_epoch: 0,
+            bytes_accepted_total: 0,
             rtt_min_ms: 0.0,
             rtt_velocity: 0.0,
             base_score: 0,
@@ -304,9 +311,14 @@ impl Default for LinkStats {
             srtla_ack_entries_total: 0,
             last_srtla_ack_age_ms: None,
             srtla_ack_epoch: 0,
-            bytes_sent_epoch: 0,
         }
     }
+}
+
+/// [`StatsSnapshot::sender_session_id`]: drawn once per process.
+pub fn sender_session_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
 }
 
 /// The host's `CLOCK_MONOTONIC` in ms, for [`StatsSnapshot::snapshot_mono_ms`].
@@ -385,6 +397,10 @@ pub struct StatsSnapshot {
     /// from its own RTT samples in that case.
     pub negotiated_latency_ms: u32,
 
+    /// This sender process: 128 random bits in hex, drawn once at start, so a
+    /// restarted sender (whose counters start over) is never mistaken for the
+    /// same one.
+    pub sender_session_id: String,
     /// The host's `CLOCK_MONOTONIC` (ms) when this snapshot was sampled. Two
     /// snapshots are differenced on it, and a reader on the same host gets the
     /// sample's age as its own `CLOCK_MONOTONIC` minus this.
@@ -421,6 +437,7 @@ impl Default for StatsSnapshot {
             weak_link_estimated_max_delay_ms: 0,
             weak_link_selected_delay_ms: 0,
             negotiated_latency_ms: 0,
+            sender_session_id: sender_session_id().to_string(),
             snapshot_mono_ms: 0,
             snapshot_clock: SNAPSHOT_CLOCK_PROCESS,
             links: Vec::new(),
@@ -590,8 +607,6 @@ impl SharedStats {
 
         let session_bytes_sent = self.observe_session_bytes(connections);
 
-        // Nothing can send while `connections` is borrowed here, so every
-        // counter below is as of this instant.
         let (snapshot_mono_ms, snapshot_clock) = host_monotonic_ms();
         let mut snapshot = StatsSnapshot {
             mode: format!("{}", config.mode),
@@ -689,6 +704,8 @@ impl SharedStats {
                 nak_count: t.nak_count,
                 bitrate_bytes_per_sec: (t.bitrate_mbps * 1_000_000.0 / 8.0) as u32,
                 bytes_sent_total: conn.session_bytes_sent(),
+                bytes_sent_epoch: t.bytes_sent_epoch,
+                bytes_accepted_total: t.bytes_accepted_total,
                 rtt_min_ms: t.rtt_min_ms,
                 rtt_velocity: t.rtt_velocity,
                 base_score: t.base_score,
@@ -720,7 +737,6 @@ impl SharedStats {
                 srtla_ack_entries_total: t.srtla_ack_entries_total,
                 last_srtla_ack_age_ms: t.last_srtla_ack_age_ms,
                 srtla_ack_epoch: t.srtla_ack_epoch,
-                bytes_sent_epoch: t.bytes_sent_epoch,
             };
 
             if is_active {

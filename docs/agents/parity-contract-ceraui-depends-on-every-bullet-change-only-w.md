@@ -57,9 +57,14 @@
   `get_stats` and `stats` pushes name the clock in `snapshot_clock`; the
   `--stats-file` document carries `snapshot_mono_ms` only when it is `monotonic`.
   Per connection `bytes_sent_epoch` is assigned in `SrtlaConnection::new_registering`
-  and never changed by `reset_for_reconnect`, because `bytes_sent_total` survives a
-  socket replacement. Both reach `get_stats`, `stats` pushes and the `--stats-file`
-  document. `src/tests/connection/byte_epoch_tests.rs`, "Byte counts between two
+  from a counter that starts at 1 per process and stops rather than wrap, and never
+  changed by `reset_for_reconnect`, because `bytes_sent_total` survives a socket
+  replacement. Top level `sender_session_id` (`stats::sender_session_id`, 128 random
+  bits drawn once per process) tells a restarted sender's epochs from the last one's.
+  Per connection `bytes_accepted_total` counts the confirmed part of each
+  `sendmmsg` batch (`send_connection_batch`), in the same run as `bytes_sent_total`,
+  which counts at queue time. All reach `get_stats`, `stats` pushes and the
+  `--stats-file` document. `src/tests/connection/byte_epoch_tests.rs`, "Byte counts between two
   samples" in `docs/CONTROL_PROTOCOL.md`.
 - **ADR-003 telemetry echo: four OPTIONAL additive fields, `schema_version` stays 1.**
   Per connection `iface` and `link_id` (echoed from the sidecar, never minted here); top

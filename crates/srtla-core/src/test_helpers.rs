@@ -64,6 +64,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         last_srtla_ack_ms: 0,
         srtla_ack_epoch: crate::connection::next_srtla_ack_epoch(),
         bytes_sent_epoch: crate::connection::next_bytes_sent_epoch(),
+        bytes_accepted_total: 0,
         conn_timeout_ms: crate::config_snapshot::CONN_TIMEOUT_MS,
         delay_budget_ms: 0,
         rtt: RttTracker::default(),
