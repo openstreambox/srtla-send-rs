@@ -125,6 +125,18 @@ These are observations of arrival reports, not goodput:
 - A receiver that throttles its ACKs reports fewer entries than arrived.
 - A link that carries only occasional duplicate probes (for example one held out by the stall gate) gets a report only every few hundred to thousand stream packets, so its age grows even while the path works. A keepalive echo is separate feedback about such a link; this age is not.
 
+#### Byte counts between two samples
+
+Housekeeping samples every counter in a snapshot at one instant, about once a second. The snapshot is published as often as the `stats` subscription and the `--stats-file` writer run, so a published snapshot can be older than its publish time when housekeeping falls behind. These fields let a consumer tell how many bytes a link sent between two known times:
+
+| field | meaning |
+| --- | --- |
+| `snapshot_mono_ms` | Top level. The host's `CLOCK_MONOTONIC` in milliseconds when the counters were sampled. It stays the same however often the snapshot is published, and it is the clock every process on the host can read. |
+| `snapshot_clock` | Top level, control socket only. `monotonic` when `snapshot_mono_ms` is the host's `CLOCK_MONOTONIC` (every unix build), `process` when it is only the sender's own clock (differences valid, comparisons with another process's clock not), which is also what a snapshot reads before its first sample. The `--stats-file` document carries `snapshot_mono_ms` only when it is `monotonic`. |
+| `bytes_sent_epoch` | Per link. Names the run `bytes_sent_total` counts: set when the link's connection is created and kept across a socket replacement, because the count carries on there. Never zero, never repeated within the process. |
+
+A link's `bytes_sent_total` in two snapshots differs by exactly the bytes queued on it between their `snapshot_mono_ms` only when both carry the same `bytes_sent_epoch`. The bytes are counted when queued, so the interface sees them shortly after. `snapshot_mono_ms` and `bytes_sent_epoch` also appear in the `--stats-file` document, where both are optional.
+
 The same two totals are exported as Prometheus counters, `srtla_send_link_data_packets_queued_total` and `srtla_send_link_srtla_ack_entries_total`, under the existing `ip` label. They carry no epoch, so a scrape across a link's recreation may show a counter reset, or miss it if the new total has already caught up.
 
 ## Subscriptions

@@ -18,11 +18,16 @@
 //! ```
 //!
 //! Seven per-connection keys are REQUIRED and frozen: `conn_id`, `rtt_ms`,
-//! `nak_count`, `weight_percent`, `window`, `in_flight`, `bitrate_bps`. Three
-//! more are OPTIONAL and omitted entirely (never `null`, never `""`) when they
-//! do not apply: `bytes_sent_total` (ADR-002), `iface` and `link_id` (ADR-003).
-//! The top level carries the same three-optional pattern: `bytes_sent_total`,
-//! `bind_map_status`, `disposition`.
+//! `nak_count`, `weight_percent`, `window`, `in_flight`, `bitrate_bps`. The
+//! rest are OPTIONAL and omitted entirely (never `null`, never `""`) when they
+//! do not apply: `bytes_sent_total` (ADR-002), `iface` and `link_id` (ADR-003),
+//! `bind_observation`, and `bytes_sent_epoch`, which names the run
+//! `bytes_sent_total` counts so a consumer only subtracts two totals of the
+//! same run. The top level carries the same pattern: `bytes_sent_total`,
+//! `bind_map_status`, `disposition`, and `snapshot_mono_ms`, the host's
+//! `CLOCK_MONOTONIC` when the counters were sampled. `last_updated_ms` says
+//! when the document was written; `snapshot_mono_ms` says when its
+//! counters were taken, which can be earlier when sampling falls behind.
 //!
 //! ## `schema_version` handling
 //!
@@ -82,6 +87,9 @@ pub struct TelemetryConn {
     pub iface: Option<String>,
     /// The sidecar's writer-assigned identity, echoed; `None` when unmapped.
     pub link_id: Option<String>,
+    /// The run `bytes_sent_total` belongs to; see
+    /// [`crate::stats::LinkStats::bytes_sent_epoch`].
+    pub bytes_sent_epoch: Option<u64>,
 }
 
 /// Serialized per-connection record. `conn_id` is a string and `bitrate_bps` is
@@ -104,6 +112,8 @@ struct ConnRecord {
     link_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bind_observation: Option<crate::stats::BindObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_sent_epoch: Option<u64>,
 }
 
 impl From<&TelemetryConn> for ConnRecord {
@@ -122,6 +132,7 @@ impl From<&TelemetryConn> for ConnRecord {
             iface: c.iface.clone(),
             link_id: c.link_id.clone(),
             bind_observation: None,
+            bytes_sent_epoch: c.bytes_sent_epoch,
         }
     }
 }
@@ -140,6 +151,8 @@ struct TelemetryDoc<'a> {
     bind_map_status: Option<&'a BindMapStatusRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disposition: Option<&'a DispositionRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_mono_ms: Option<u64>,
 }
 
 /// Everything a snapshot document is built from, other than its timestamp.
@@ -156,6 +169,10 @@ pub struct TelemetryInputs<'a> {
     pub conns: &'a [TelemetryConn],
     pub session_bytes_sent: Option<u64>,
     pub bind_map: Option<&'a BindMapReport>,
+    /// When the counters were sampled, on the host's `CLOCK_MONOTONIC`; see
+    /// [`StatsSnapshot::snapshot_mono_ms`]. `None` when the snapshot carries
+    /// no host-clock sample, so another process has nothing to compare.
+    pub snapshot_mono_ms: Option<u64>,
 }
 
 /// Serialize one snapshot to the exact ADR-001 JSON object (compact,
@@ -178,6 +195,7 @@ fn build_json_with_hints(
         bytes_sent_total: inputs.session_bytes_sent,
         bind_map_status: inputs.bind_map.map(|r| &r.bind_map_status),
         disposition: inputs.bind_map.map(|r| &r.disposition),
+        snapshot_mono_ms: inputs.snapshot_mono_ms,
     };
     for (record, hint) in doc.connections.iter_mut().zip(hints) {
         record.bind_observation = hint.clone();
@@ -197,6 +215,7 @@ pub(crate) fn build_file_with_hints(
             conns: &conns_from_stats(stats),
             session_bytes_sent: Some(stats.session_bytes_sent),
             bind_map: Some(&stats.bind_map),
+            snapshot_mono_ms: host_sample_ms(stats),
         },
         hints,
     )
@@ -214,6 +233,7 @@ pub fn build_telemetry_json_from_stats(last_updated_ms: u64, stats: &StatsSnapsh
             conns: &conns_from_stats(stats),
             session_bytes_sent: Some(stats.session_bytes_sent),
             bind_map: Some(&stats.bind_map),
+            snapshot_mono_ms: host_sample_ms(stats),
         },
     )
 }
@@ -228,6 +248,13 @@ pub fn build_telemetry_json_from_stats(last_updated_ms: u64, stats: &StatsSnapsh
 #[must_use]
 pub fn build_current_telemetry_json(stats: &StatsSnapshot) -> String {
     build_telemetry_json_from_stats(wall_clock_ms(), stats)
+}
+
+/// The snapshot's sampling time, when it is the host's `CLOCK_MONOTONIC`: the
+/// only clock a reader in another process can compare with its own.
+fn host_sample_ms(stats: &StatsSnapshot) -> Option<u64> {
+    (stats.snapshot_clock == crate::stats::SNAPSHOT_CLOCK_MONOTONIC)
+        .then_some(stats.snapshot_mono_ms)
 }
 
 /// Project the shared stats snapshot into per-uplink telemetry records.
@@ -286,6 +313,7 @@ pub fn conns_from_stats(stats: &StatsSnapshot) -> Vec<TelemetryConn> {
                 // neither, and the key is then omitted rather than emptied.
                 iface: l.iface.clone(),
                 link_id: l.link_id.clone(),
+                bytes_sent_epoch: Some(l.bytes_sent_epoch),
             }
         })
         .collect()
@@ -324,6 +352,7 @@ mod tests {
             bytes_sent_total: Some(812_000_000),
             iface: None,
             link_id: None,
+            bytes_sent_epoch: None,
         }
     }
 
@@ -378,6 +407,28 @@ mod tests {
         );
         assert!(doc.contains("\"connections\":[]"), "got {doc}");
         assert!(doc.contains("\"last_updated_ms\":1749556546000"));
+    }
+
+    #[test]
+    fn the_capture_time_and_byte_epoch_are_written_only_when_known() {
+        let known = TelemetryConn {
+            bytes_sent_epoch: Some(7),
+            ..sample_conn()
+        };
+        let doc = build_telemetry_json(
+            1,
+            &TelemetryInputs {
+                conns: &[known],
+                snapshot_mono_ms: Some(123_456),
+                ..Default::default()
+            },
+        );
+        assert!(doc.contains("\"bytes_sent_epoch\":7"), "got {doc}");
+        assert!(doc.contains("\"snapshot_mono_ms\":123456"), "got {doc}");
+
+        let doc = json(&[sample_conn()]);
+        assert!(!doc.contains("bytes_sent_epoch"), "got {doc}");
+        assert!(!doc.contains("snapshot_mono_ms"), "got {doc}");
     }
 
     #[test]
@@ -481,6 +532,7 @@ mod tests {
                 conns: &conns,
                 session_bytes_sent: None,
                 bind_map: None,
+                snapshot_mono_ms: None,
             },
             &hints,
         );
@@ -615,6 +667,7 @@ mod tests {
                 conns: &[],
                 session_bytes_sent: Some(0),
                 bind_map: Some(&report),
+                snapshot_mono_ms: None,
             },
         );
         let frozen_end = doc

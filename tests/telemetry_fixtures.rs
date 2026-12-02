@@ -84,6 +84,7 @@ fn conn(conn_id: u32, link_id: Option<&str>, iface: Option<&str>) -> TelemetryCo
         bytes_sent_total: Some(812_000_000),
         iface: iface.map(ToString::to_string),
         link_id: link_id.map(ToString::to_string),
+        bytes_sent_epoch: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn document(conns: &[TelemetryConn], bind_map: &BindMapReport) -> String {
             conns,
             session_bytes_sent: Some(1_620_000_000),
             bind_map: Some(bind_map),
+            snapshot_mono_ms: None,
         },
     )
 }

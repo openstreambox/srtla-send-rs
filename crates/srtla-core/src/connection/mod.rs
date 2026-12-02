@@ -205,6 +205,13 @@ pub(crate) fn next_srtla_ack_epoch() -> u64 {
     SRTLA_ACK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Source of byte-counter epochs: unique across the process, never zero.
+static BYTES_SENT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_bytes_sent_epoch() -> u64 {
+    BYTES_SENT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Read-only snapshot of a connection's metrics and telemetry at a point in time.
 ///
 /// Returned by [`SrtlaConnection::telemetry`] so stats, status logging,
@@ -239,6 +246,7 @@ pub struct ConnectionTelemetry {
     pub srtla_ack_entries_total: u64,
     pub last_srtla_ack_age_ms: Option<u64>,
     pub srtla_ack_epoch: u64,
+    pub bytes_sent_epoch: u64,
     pub last_received_ms: Option<u64>,
 }
 
@@ -455,6 +463,12 @@ pub struct SrtlaConnection {
     /// Unique across the process, so a link removed and re-added never
     /// repeats an earlier epoch.
     pub(crate) srtla_ack_epoch: u64,
+    /// Identifies the run of `bytes_sent_total` this connection counts. Set
+    /// once when the connection is created and kept across a socket
+    /// replacement, which keeps the count. Unique across the process, so a
+    /// link removed and re-added (its count starting again) never repeats an
+    /// earlier epoch.
+    pub(crate) bytes_sent_epoch: u64,
     /// Per-link liveness timeout in ms. Refreshed from the config snapshot on
     /// every selection pass so `is_timed_out` (called from paths that do not
     /// carry a config) always sees the current runtime value.
@@ -576,6 +590,7 @@ impl SrtlaConnection {
             srtla_ack_entries_total: 0,
             last_srtla_ack_ms: 0,
             srtla_ack_epoch: next_srtla_ack_epoch(),
+            bytes_sent_epoch: next_bytes_sent_epoch(),
             conn_timeout_ms: crate::config_snapshot::CONN_TIMEOUT_MS,
             delay_budget_ms: 0,
             rtt: RttTracker::default(),
@@ -665,6 +680,7 @@ impl SrtlaConnection {
             srtla_ack_entries_total: self.srtla_ack_entries_total,
             last_srtla_ack_age_ms: self.last_srtla_ack_age_ms(now_ms),
             srtla_ack_epoch: self.srtla_ack_epoch,
+            bytes_sent_epoch: self.bytes_sent_epoch,
             last_received_ms: self.last_received,
         }
     }
@@ -1200,6 +1216,12 @@ impl SrtlaConnection {
     #[inline(always)]
     pub fn srtla_ack_epoch(&self) -> u64 {
         self.srtla_ack_epoch
+    }
+
+    /// The epoch of this connection's `bytes_sent_total` run (see the field).
+    #[inline(always)]
+    pub fn bytes_sent_epoch(&self) -> u64 {
+        self.bytes_sent_epoch
     }
 
     /// Whether this link has gone silent past its liveness timeout

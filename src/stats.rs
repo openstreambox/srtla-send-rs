@@ -242,6 +242,12 @@ pub struct LinkStats {
     /// and never repeats within the process. Compare the totals and the age
     /// only between two snapshots with the same epoch.
     pub srtla_ack_epoch: u64,
+    /// Identifies the run of `bytes_sent_total`: set when the link's
+    /// connection is created, kept when its socket is replaced (the count
+    /// carries on), and never repeated within the process. Two snapshots'
+    /// `bytes_sent_total` differ by the bytes sent between them only when
+    /// their epochs match.
+    pub bytes_sent_epoch: u64,
 }
 
 impl Default for LinkStats {
@@ -298,9 +304,42 @@ impl Default for LinkStats {
             srtla_ack_entries_total: 0,
             last_srtla_ack_age_ms: None,
             srtla_ack_epoch: 0,
+            bytes_sent_epoch: 0,
         }
     }
 }
+
+/// The host's `CLOCK_MONOTONIC` in ms, for [`StatsSnapshot::snapshot_mono_ms`].
+///
+/// Not [`now_ms`]: that is anchored per process, so a reader on the same host
+/// could not compare it with its own clock. Falls back to [`now_ms`] where the
+/// clock is unavailable (non-unix builds), which keeps differences valid; the
+/// second value names the clock for [`StatsSnapshot::snapshot_clock`].
+pub fn host_monotonic_ms() -> (u64, &'static str) {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the duration of the
+        // call, and CLOCK_MONOTONIC is always supported on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            let ms = (ts.tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add(ts.tv_nsec as u64 / 1_000_000);
+            return (ms, SNAPSHOT_CLOCK_MONOTONIC);
+        }
+    }
+    (now_ms(), SNAPSHOT_CLOCK_PROCESS)
+}
+
+/// [`StatsSnapshot::snapshot_clock`] when `snapshot_mono_ms` is the host's
+/// `CLOCK_MONOTONIC`.
+pub const SNAPSHOT_CLOCK_MONOTONIC: &str = "monotonic";
+/// [`StatsSnapshot::snapshot_clock`] when it is only this process's clock:
+/// good for differences between two snapshots, not for an age.
+pub const SNAPSHOT_CLOCK_PROCESS: &str = "process";
 
 /// Aggregate statistics snapshot.
 #[derive(Clone, Debug, Serialize)]
@@ -346,6 +385,15 @@ pub struct StatsSnapshot {
     /// from its own RTT samples in that case.
     pub negotiated_latency_ms: u32,
 
+    /// The host's `CLOCK_MONOTONIC` (ms) when this snapshot was sampled. Two
+    /// snapshots are differenced on it, and a reader on the same host gets the
+    /// sample's age as its own `CLOCK_MONOTONIC` minus this.
+    pub snapshot_mono_ms: u64,
+    /// Which clock `snapshot_mono_ms` is: `monotonic` (the host's
+    /// `CLOCK_MONOTONIC`, comparable with a same-host reader's own) or
+    /// `process` (this process's clock, good for differences only).
+    pub snapshot_clock: &'static str,
+
     /// Per-link details
     pub links: Vec<LinkStats>,
 
@@ -373,6 +421,8 @@ impl Default for StatsSnapshot {
             weak_link_estimated_max_delay_ms: 0,
             weak_link_selected_delay_ms: 0,
             negotiated_latency_ms: 0,
+            snapshot_mono_ms: 0,
+            snapshot_clock: SNAPSHOT_CLOCK_PROCESS,
             links: Vec::new(),
             bind_map: crate::bind_map::BindMapReport::default(),
         }
@@ -540,6 +590,9 @@ impl SharedStats {
 
         let session_bytes_sent = self.observe_session_bytes(connections);
 
+        // Nothing can send while `connections` is borrowed here, so every
+        // counter below is as of this instant.
+        let (snapshot_mono_ms, snapshot_clock) = host_monotonic_ms();
         let mut snapshot = StatsSnapshot {
             mode: format!("{}", config.mode),
             quality_enabled,
@@ -550,6 +603,8 @@ impl SharedStats {
                 .unwrap_or(0),
             weak_link_selected_delay_ms: classification.map(|c| c.selected_delay_ms).unwrap_or(0),
             negotiated_latency_ms: config.negotiated_latency_ms,
+            snapshot_mono_ms,
+            snapshot_clock,
             ..Default::default()
         };
 
@@ -665,6 +720,7 @@ impl SharedStats {
                 srtla_ack_entries_total: t.srtla_ack_entries_total,
                 last_srtla_ack_age_ms: t.last_srtla_ack_age_ms,
                 srtla_ack_epoch: t.srtla_ack_epoch,
+                bytes_sent_epoch: t.bytes_sent_epoch,
             };
 
             if is_active {
