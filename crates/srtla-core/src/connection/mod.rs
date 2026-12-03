@@ -205,6 +205,23 @@ pub(crate) fn next_srtla_ack_epoch() -> u64 {
     SRTLA_ACK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Source of byte-counter epochs: unique across the process, never zero.
+static BYTES_SENT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_bytes_sent_epoch() -> u64 {
+    next_epoch_from(&BYTES_SENT_EPOCH)
+}
+
+/// The next epoch from `source`, which starts at 1: never zero and never a
+/// repeat. Stops the process rather than wrap, which at one new link per
+/// nanosecond would take 584 years.
+pub(crate) fn next_epoch_from(source: &std::sync::atomic::AtomicU64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    source
+        .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+        .expect("byte-counter epochs exhausted")
+}
+
 /// Read-only snapshot of a connection's metrics and telemetry at a point in time.
 ///
 /// Returned by [`SrtlaConnection::telemetry`] so stats, status logging,
@@ -239,6 +256,8 @@ pub struct ConnectionTelemetry {
     pub srtla_ack_entries_total: u64,
     pub last_srtla_ack_age_ms: Option<u64>,
     pub srtla_ack_epoch: u64,
+    pub bytes_sent_epoch: u64,
+    pub bytes_accepted_total: u64,
     pub last_received_ms: Option<u64>,
 }
 
@@ -455,6 +474,16 @@ pub struct SrtlaConnection {
     /// Unique across the process, so a link removed and re-added never
     /// repeats an earlier epoch.
     pub(crate) srtla_ack_epoch: u64,
+    /// Identifies the run of `bytes_sent_total` this connection counts. Set
+    /// once when the connection is created and kept across a socket
+    /// replacement, which keeps the count. Unique across the process, so a
+    /// link removed and re-added (its count starting again) never repeats an
+    /// earlier epoch.
+    pub(crate) bytes_sent_epoch: u64,
+    /// Bytes of this connection's datagrams the kernel accepted for sending
+    /// (see [`Self::note_bytes_accepted`]). Same run as `bytes_sent_total`:
+    /// kept across a socket replacement.
+    pub(crate) bytes_accepted_total: u64,
     /// Per-link liveness timeout in ms. Refreshed from the config snapshot on
     /// every selection pass so `is_timed_out` (called from paths that do not
     /// carry a config) always sees the current runtime value.
@@ -576,6 +605,8 @@ impl SrtlaConnection {
             srtla_ack_entries_total: 0,
             last_srtla_ack_ms: 0,
             srtla_ack_epoch: next_srtla_ack_epoch(),
+            bytes_sent_epoch: next_bytes_sent_epoch(),
+            bytes_accepted_total: 0,
             conn_timeout_ms: crate::config_snapshot::CONN_TIMEOUT_MS,
             delay_budget_ms: 0,
             rtt: RttTracker::default(),
@@ -665,6 +696,8 @@ impl SrtlaConnection {
             srtla_ack_entries_total: self.srtla_ack_entries_total,
             last_srtla_ack_age_ms: self.last_srtla_ack_age_ms(now_ms),
             srtla_ack_epoch: self.srtla_ack_epoch,
+            bytes_sent_epoch: self.bytes_sent_epoch,
+            bytes_accepted_total: self.bytes_accepted_total,
             last_received_ms: self.last_received,
         }
     }
@@ -1202,6 +1235,25 @@ impl SrtlaConnection {
         self.srtla_ack_epoch
     }
 
+    /// The epoch of this connection's `bytes_sent_total` run (see the field).
+    #[inline(always)]
+    pub fn bytes_sent_epoch(&self) -> u64 {
+        self.bytes_sent_epoch
+    }
+
+    /// Count bytes the kernel accepted from this connection's socket: the
+    /// shell calls this with the confirmed part of each batch flush.
+    #[inline]
+    pub fn note_bytes_accepted(&mut self, bytes: u64) {
+        self.bytes_accepted_total = self.bytes_accepted_total.saturating_add(bytes);
+    }
+
+    /// Bytes the kernel accepted from this connection (see the field).
+    #[inline(always)]
+    pub fn bytes_accepted_total(&self) -> u64 {
+        self.bytes_accepted_total
+    }
+
     /// Whether this link has gone silent past its liveness timeout
     /// (`conn_timeout_ms`, default `CONN_TIMEOUT`; runtime-tunable so the
     /// window can scale with the receiver's latency budget).
@@ -1425,5 +1477,29 @@ impl SrtlaConnection {
 
         // The attempt count survives: only REG3 proves the link is back.
         self.reconnection.on_socket_rebuilt(now);
+    }
+}
+
+#[cfg(test)]
+mod epoch_source_tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::next_epoch_from;
+
+    #[test]
+    fn epochs_count_up_from_one() {
+        let source = AtomicU64::new(1);
+        let epochs: Vec<u64> = (0..3).map(|_| next_epoch_from(&source)).collect();
+        assert_eq!(epochs, [1, 2, 3]);
+    }
+
+    #[test]
+    fn epochs_stop_rather_than_wrap_to_zero_or_repeat() {
+        let source = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_epoch_from(&source), u64::MAX - 1);
+        for _ in 0..2 {
+            let next = std::panic::catch_unwind(|| next_epoch_from(&source));
+            assert!(next.is_err(), "no epoch after the last one: {next:?}");
+        }
     }
 }
