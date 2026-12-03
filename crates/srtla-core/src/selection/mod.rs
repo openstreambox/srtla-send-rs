@@ -109,16 +109,40 @@ pub fn select_connection_idx(
 /// not carry a config.
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
+    // SRT ACKs every registered link has received: how many each link missed
+    // since it last heard anything (see `missed_the_ack_stream`). During an
+    // encoder pause nothing is acknowledged, and nothing counts.
+    let bond_acks: u64 = conns
+        .iter()
+        .filter(|c| c.connected)
+        .map(|c| c.srt_acks_rx_total())
+        .sum();
+    for c in conns.iter_mut() {
+        let own = if c.connected {
+            c.srt_acks_rx_total()
+        } else {
+            0
+        };
+        c.note_bond_acks(bond_acks.saturating_sub(own), current_time_ms);
+    }
     let mut any_healthy = false;
+    let mut any_pulled = false;
+    let mut any_recovering = false;
     for c in conns.iter_mut() {
         if c.refresh_stall_state(current_time_ms, config) {
             any_healthy = true;
+        } else if c.is_pulled_carrier(current_time_ms) {
+            any_pulled = true;
+        } else if c.is_recovering_latch() && !c.is_timed_out(current_time_ms) && c.is_schedulable()
+        {
+            any_recovering = true;
         }
     }
-    if config.stall_deselect {
-        for c in conns.iter_mut() {
-            c.apply_stall_gate_decision(any_healthy);
+    for c in conns.iter_mut() {
+        if config.stall_deselect {
+            c.apply_stall_gate_decision(any_healthy, any_pulled, any_recovering);
         }
+        c.note_payload_gate(current_time_ms);
     }
 }
 

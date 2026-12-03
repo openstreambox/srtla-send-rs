@@ -749,6 +749,48 @@ mod tests {
     }
 
     #[test]
+    fn a_blackholed_path_at_half_a_megabit_stops_getting_payload_within_500_ms() {
+        // 0.52 Mbit/s is about 49 packets/s. A path cut both ways goes silent
+        // while its sibling keeps hearing the receiver's SRT ACKs, so the
+        // silence pull takes it out once it owes one ACK batch, not 50
+        // packets (a second at this rate).
+        for rate in [40, 49, 67] {
+            for seed in 0..4u64 {
+                let mut sim = jittered([7, 25], 0x0520 ^ rate ^ (seed << 20));
+                let steps = [Step {
+                    at_ms: 20_000 + seed * 131,
+                    link: 0,
+                    state: PathState::Blackhole,
+                }];
+                let out = sim.run(rate, 40_000, &steps, 0);
+                assert_fed_at_most(&out, 500, &format!("{rate} pkt/s, seed {seed}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_dies_inbound_at_field_rate_stops_getting_payload_within_500_ms() {
+        // 4.5 Mbit/s is about 420 packets/s. The receiver still sends SRT
+        // ACKs down the dead link, so it never goes silent; the proof pull
+        // takes it out once it owes proof for 50 packets past their feedback
+        // time, without waiting for the latch's 1.5 s floor.
+        for rate in [200, 420] {
+            for seed in 0..4u64 {
+                let mut sim = jittered([7, 25], 0x4500 ^ rate ^ (seed << 20));
+                let steps = [Step {
+                    at_ms: 20_000 + seed * 131,
+                    link: 0,
+                    state: PathState::DeadInbound,
+                }];
+                let out = sim.run(rate, 40_000, &steps, 0);
+                assert!(out.gated_after_ms.is_some(), "{rate} pkt/s: {out:?}");
+                assert_fed_at_most(&out, 500, &format!("{rate} pkt/s, seed {seed}"));
+                assert!(out.stall_gate_events <= 1, "{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_dead_path_gets_no_payload_once_held_out() {
         // Neither new packets nor SRT retransmits may go there once it is
         // held out while its sibling is usable; only duplicate probes do.
@@ -791,9 +833,13 @@ mod tests {
                 let back = out
                     .readmitted_after_ms
                     .expect("the healed link must be readmitted");
-                // First echo within a keepalive period, then the 2 s dwell.
+                // First echo within a keepalive period (this model has no wake
+                // keepalive), then the dwell: one staleness window, since at
+                // these rates the latch grows out of a silence pull (blackhole)
+                // or a proof pull (inbound only), and the path delivered nothing.
+                let expect = 1_000..=2_000;
                 assert!(
-                    (2_000..=4_000).contains(&back),
+                    expect.contains(&back),
                     "{state:?} {rate} pkt/s: readmitted {back} ms after healing, {out:?}"
                 );
                 assert_eq!(out.stall_gate_events, 1, "{state:?} {rate} pkt/s, {out:?}");
@@ -985,11 +1031,11 @@ mod tests {
         // the path delivers, only the evidence for it is missing. What this
         // pins is what this setup measured (40 pkt/s in total, no other
         // loss, these two pairs of round trips), not general timing:
-        // - gaps of 1 s or less: no hold-out;
-        // - gaps of 2 s or more: one latch, once the link owes 50 unproven
-        //   sends (pulled at once, since it is also silent, then latched on
-        //   the 1.5 s floor). At 20 pkt/s per link that can come just after
-        //   the gap ends, before the next echo or ACK batch is back;
+        // - gaps of 1 s or less: no latch. The silence pull may take the link
+        //   out once it has been silent for 250 ms while it owes an ACK
+        //   batch, and must give it back when its return traffic resumes;
+        // - gaps of 2 s or more: one hold-out, a silence pull 250 ms into the
+        //   gap that escalates to the latch on the 1.5 s floor;
         // - the hold-out completes and the link rejoins 1.5 to 3 s after the
         //   configured gap ends, without a longer backoff;
         // - the sibling carries the stream meanwhile and the model's
@@ -997,7 +1043,27 @@ mod tests {
         for rtts in [[7, 25], [30, 30]] {
             for gap in [500, 1_000] {
                 let sim = return_gap_run(rtts, gap, false);
-                assert_never_held_out(&sim, &format!("{gap} ms return gap, {rtts:?}"));
+                let what = format!("{gap} ms return gap, {rtts:?}");
+                assert_eq!(
+                    [
+                        sim.conns[0].stall_gate_events(),
+                        sim.conns[1].stall_gate_events()
+                    ],
+                    [0, 0],
+                    "{what}: a short gap latched"
+                );
+                assert!(
+                    sim.gate_spans[1].is_empty(),
+                    "{what}: the sibling was held out"
+                );
+                for &(start, end) in &sim.gate_spans[0] {
+                    let end = end.unwrap_or(u64::MAX);
+                    assert!(
+                        start >= 20_000 + 200 && end <= 20_000 + gap + 2 * rtts[0] + 20,
+                        "{what}: held out {start}..{end}, not inside the gap"
+                    );
+                }
+                assert_eq!(sim.receiver_drops, 0, "{what}");
             }
             for gap in [2_000, 3_000, 6_000] {
                 let sim = return_gap_run(rtts, gap, false);
@@ -1006,7 +1072,7 @@ mod tests {
                     panic!("{what}: expected one hold-out, got {:?}", sim.gate_spans[0]);
                 };
                 assert!(
-                    (21_000..21_000 + gap).contains(&start),
+                    (20_200..20_000 + gap).contains(&start),
                     "{what}: held out at {start} ms"
                 );
                 let rejoin_after = end - (20_000 + gap);
@@ -1055,6 +1121,20 @@ mod tests {
                     sim.max_proof_age_ms[1]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn healthy_links_at_field_rate_are_never_held_out_in_half_an_hour() {
+        // 4.5 and 0.52 Mbit/s (420 and 49 packets/s) over a 7/25 ms jittered
+        // pair with 1 % loss each way on both links, and a capped faster link
+        // so the slower one carries a real share: thirty simulated minutes
+        // without a pull or a latch on either link.
+        for (rate, cap) in [(420, 300), (49, 0)] {
+            let mut sim = jittered([7, 25], 0x3030 ^ rate);
+            sim.cap_pps = [cap, 0];
+            let _ = sim.run(rate, 1_805_000, &lossy([10, 10]), 0);
+            assert_never_held_out(&sim, &format!("{rate} pkt/s, 30 min"));
         }
     }
 
