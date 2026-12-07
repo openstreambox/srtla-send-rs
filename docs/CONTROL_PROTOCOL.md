@@ -127,6 +127,22 @@ These are observations of arrival reports, not goodput:
 
 The same two totals are exported as Prometheus counters, `srtla_send_link_data_packets_queued_total` and `srtla_send_link_srtla_ack_entries_total`, under the existing `ip` label. They carry no epoch, so a scrape across a link's recreation may show a counter reset, or miss it if the new total has already caught up.
 
+#### Byte counts between two samples
+
+Housekeeping samples every counter in a snapshot at one instant, about once a second. Each `stats` push goes out right after a sample. The `--stats-file` writer republishes the latest sample on its own interval, so a file can be older than its `last_updated_ms` says when housekeeping falls behind. These fields let a consumer tell how many bytes a link sent between two known times:
+
+| field | meaning |
+| --- | --- |
+| `sender_session_id` | Top level. 32 hex digits drawn at random once per sender process. A restarted sender gets a new one, and its epochs start again from 1. |
+| `snapshot_mono_ms` | Top level. The host's `CLOCK_MONOTONIC` in milliseconds when the counters were sampled. It stays the same however often the snapshot is published, and it is the clock every process on the host can read. |
+| `snapshot_clock` | Top level, control socket only. `monotonic` when `snapshot_mono_ms` is the host's `CLOCK_MONOTONIC` (every unix build), `process` when it is only the sender's own clock (differences valid, comparisons with another process's clock not), which is also what a snapshot reads before its first sample. The `--stats-file` document carries `snapshot_mono_ms` only when it is `monotonic`. |
+| `bytes_sent_epoch` | Per link. Names the run `bytes_sent_total` and `bytes_accepted_total` count: set when the link's connection is created and kept across a socket replacement, because the counts carry on there. Never zero, never repeated within one `sender_session_id`. |
+| `bytes_accepted_total` | Per link. Bytes of the link's datagrams the kernel accepted for sending, counted when `sendmmsg` confirms them. |
+
+Compare two snapshots' counts only when they carry the same `sender_session_id` and the same `bytes_sent_epoch`, and rebaseline otherwise. A snapshot without `sender_session_id` comes from an older sender: a restart between two of its samples can repeat an epoch, so nothing else proves the counts belong to one run.
+
+Within one run, a link's `bytes_sent_total` grows by exactly the bytes queued on it between the two `snapshot_mono_ms`. Queued is not sent: when a batch fails to send, the part the kernel did not accept never reaches the interface, and the link goes into recovery. `bytes_accepted_total` leaves that part out: its growth is what the kernel took to send in the same span, which the interface transmits shortly after unless the kernel's own queue drops it. Every field above except `snapshot_clock` also appears in the `--stats-file` document, where each is optional.
+
 ## Subscriptions
 
 The Unix control socket supports server-push subscriptions. Polling `get_stats` at 1 Hz misses sub-second link-state changes (NAK bursts, quality drops, reconnects); subscriptions let clients receive push events on the same socket they already use for requests.
