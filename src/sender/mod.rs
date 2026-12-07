@@ -52,6 +52,8 @@ pub(crate) use packet_handler::flush_all_batches;
 // Re-exported so the ACK/NAK forward dedup tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use packet_handler::handle_uplink_packet;
+#[cfg(unix)]
+use packet_handler::resend_unacknowledged;
 // Re-exported for the NAK-attribution conformance tests so they drive the real
 // production path rather than a mirrored copy.
 #[cfg(test)]
@@ -472,8 +474,22 @@ pub async fn run_sender_with_config(
             let held =
                 connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
             if !held.is_empty() {
+                // What those links have not had acknowledged is most likely
+                // lost with their path. Send it again now instead of waiting
+                // for the receiver to ask.
+                let resent = resend_unacknowledged(
+                    &held,
+                    &mut connections,
+                    &mut conn_io,
+                    last_selected_idx,
+                    &mut seq_tracker,
+                    &config.snapshot(),
+                    srtla_core::utils::now_ms(),
+                )
+                .await;
                 info!(
-                    "queued reload removes {} uplink(s); no payload on them from now",
+                    "queued reload removes {} uplink(s): no payload on them from now, {resent} \
+                     unacknowledged packet(s) sent again on the others",
                     held.len()
                 );
             }
