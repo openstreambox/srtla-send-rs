@@ -45,8 +45,10 @@ mod tests {
     use srtla_core::utils::now_ms;
 
     use crate::config::ConfigSnapshot;
-    use crate::sender::{SequenceTracker, apply_link_feedback, choose_link};
-    use crate::test_helpers::create_test_connections;
+    use crate::sender::{
+        ConnIoMap, ForwardingPath, SequenceTracker, apply_link_feedback, choose_link,
+    };
+    use crate::test_helpers::{create_test_conn_io_to, create_test_connections};
 
     /// SRT receive latency, as CeraUI configures it.
     const LATENCY_MS: u64 = 2000;
@@ -123,6 +125,21 @@ mod tests {
         last_payload_after_cut_ms: Option<u64>,
         /// Payload packets put on the cut link more than 5 s after the cut.
         payload_after_5s: u64,
+        /// Simulated ms from the cut to the last original (not a retransmit,
+        /// not a probe) that left for the cut link, and how many did.
+        last_original_after_cut_ms: Option<u64>,
+        originals_into_dead_path: u64,
+    }
+
+    /// The send loop's forwarding path on loopback sockets, with one socket
+    /// per link standing in for the receiver so the test reads what each link
+    /// really carried.
+    struct Shell {
+        rt: tokio::runtime::Runtime,
+        path: ForwardingPath,
+        io: ConnIoMap,
+        sinks: [std::net::UdpSocket; 2],
+        client: std::net::SocketAddr,
     }
 
     struct Sim {
@@ -182,6 +199,13 @@ mod tests {
         /// start; `None` while it lasts.
         gate_spans: [Vec<(u64, Option<u64>)>; 2],
         t0: u64,
+        /// Set by `through_the_shell`: payload then takes the send loop's own
+        /// forwarding path instead of the mirrored routing in `send_payload`.
+        shell: Option<Shell>,
+        last_original_after_cut_ms: Option<u64>,
+        originals_into_dead_path: u64,
+        /// Data packets (payload and probes) read from each link's socket.
+        socket_packets: [u64; 2],
     }
 
     impl Sim {
@@ -228,7 +252,39 @@ mod tests {
                 return_gap: [None; 2],
                 gate_spans: [Vec::new(), Vec::new()],
                 t0: 0,
+                shell: None,
+                last_original_after_cut_ms: None,
+                originals_into_dead_path: 0,
+                socket_packets: [0; 2],
             }
+        }
+
+        /// Route payload through the send loop's forwarding path from here on.
+        fn through_the_shell(mut self) -> Self {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let sinks = [0, 1].map(|_| {
+                let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                sink.set_nonblocking(true).unwrap();
+                sink
+            });
+            let io = rt.block_on(async {
+                self.conns
+                    .iter()
+                    .zip(&sinks)
+                    .map(|(conn, sink)| {
+                        let io = create_test_conn_io_to(conn.local_ip, sink.local_addr().unwrap());
+                        (conn.conn_id, io)
+                    })
+                    .collect()
+            });
+            self.shell = Some(Shell {
+                rt,
+                path: ForwardingPath::default(),
+                io,
+                sinks,
+                client: "127.0.0.1:9".parse().unwrap(),
+            });
+            self
         }
 
         fn config(&self) -> ConfigSnapshot {
@@ -314,26 +370,100 @@ mod tests {
             pkt
         }
 
-        /// Drain `link`'s send batch onto the wire.
+        /// Drain `link`'s send batch onto the wire. With the shell set up the
+        /// batch leaves through the send loop's own flush and is read back
+        /// from the link's socket.
         fn flush(&mut self, link: usize, now: u64) {
+            if let Some(shell) = self.shell.as_mut() {
+                let conn = &mut self.conns[link];
+                let io = shell
+                    .io
+                    .get_mut(&conn.conn_id)
+                    .expect("every link has a socket");
+                shell
+                    .rt
+                    .block_on(shell.path.flush(conn, io, &mut self.tracker, now));
+                self.read_wire(now);
+                return;
+            }
             let batch = self.conns[link].take_batch(now);
             if batch.is_empty() {
                 return;
             }
             for (data, _, _) in batch.iter() {
-                let Some(seq) = srtla_protocol::SrtData::sequence_number(data) else {
-                    continue;
-                };
-                if let Some(at) = self.forward_arrival(link, now) {
-                    self.schedule(at, Ev::Arrive { link, seq });
+                self.on_wire(link, data, now);
+            }
+        }
+
+        /// One datagram left the sender on `link`.
+        fn on_wire(&mut self, link: usize, data: &[u8], now: u64) {
+            let Some(seq) = srtla_protocol::SrtData::sequence_number(data) else {
+                return;
+            };
+            if link == self.watch && self.watch_cut && !srtla_protocol::SrtData::is_retransmit(data)
+            {
+                self.last_original_after_cut_ms = Some(now - self.cut_started);
+                self.originals_into_dead_path += 1;
+            }
+            if let Some(at) = self.forward_arrival(link, now) {
+                self.schedule(at, Ev::Arrive { link, seq });
+            }
+        }
+
+        /// Read what the shell's sockets carried since the last call. A
+        /// loopback datagram is in the receiving socket's queue when the send
+        /// returns, so nothing is still on its way.
+        fn read_wire(&mut self, now: u64) {
+            let mut buf = [0u8; 2048];
+            for link in 0..2 {
+                while let Some(n) = self
+                    .shell
+                    .as_ref()
+                    .and_then(|shell| shell.sinks[link].recv(&mut buf).ok())
+                {
+                    if srtla_protocol::SrtData::sequence_number(&buf[..n]).is_some() {
+                        self.socket_packets[link] += 1;
+                    }
+                    self.on_wire(link, &buf[..n], now);
                 }
             }
+        }
+
+        /// `send_payload` through the send loop's forwarding path: the same
+        /// packet, but link choice, probes and flushes are the shell's, and
+        /// what counts is what its sockets carried.
+        fn send_payload_through_the_shell(
+            &mut self,
+            now: u64,
+            cfg: &ConfigSnapshot,
+            seq: u32,
+            rtx: bool,
+        ) -> usize {
+            let pkt = Self::data_packet(seq, rtx);
+            let shell = self.shell.as_mut().expect("the shell is set up");
+            shell.rt.block_on(shell.path.forward(
+                &pkt,
+                shell.client,
+                &mut self.conns,
+                &mut shell.io,
+                &mut self.last_idx,
+                &mut self.tracker,
+                cfg,
+                now,
+            ));
+            let idx = self.last_idx.expect("a link is always selectable");
+            self.payload_sent[idx] += 1;
+            self.read_wire(now);
+            idx
         }
 
         /// Route one payload packet the way the shell does: choose a link
         /// (retransmits get the best-path override), queue it, and queue a
         /// duplicate probe on each held-out link when its cadence is due.
         fn send_payload(&mut self, now: u64, cfg: &ConfigSnapshot, seq: u32, rtx: bool) -> usize {
+            if self.shell.is_some() {
+                return self.send_payload_through_the_shell(now, cfg, seq, rtx);
+            }
             let idx = choose_link(&mut self.conns, self.last_idx, now, cfg, rtx)
                 .expect("a link is always selectable");
             self.last_idx = Some(idx);
@@ -601,6 +731,7 @@ mod tests {
                         self.flush(link, now);
                     }
                 }
+                self.read_wire(now);
                 self.receiver_tick(now, ms);
                 for l in 0..2 {
                     let gated = self.conns[l].is_stall_gated();
@@ -642,6 +773,8 @@ mod tests {
             out.last_payload_after_cut_ms = self.last_payload_after_cut_ms;
             out.payload_after_5s =
                 self.dead_payload_ms.iter().filter(|&&t| t > 5_000).count() as u64;
+            out.last_original_after_cut_ms = self.last_original_after_cut_ms;
+            out.originals_into_dead_path = self.originals_into_dead_path;
             out.fresh_after_gate = self.fresh_after_gate;
             out.retransmits_after_gate = self.retransmits_after_gate;
             out.receiver_drops = self.receiver_drops;
@@ -786,6 +919,48 @@ mod tests {
                 assert!(out.gated_after_ms.is_some(), "{rate} pkt/s: {out:?}");
                 assert_fed_at_most(&out, 500, &format!("{rate} pkt/s, seed {seed}"));
                 assert!(out.stall_gate_events <= 1, "{out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_send_loops_own_path_stops_feeding_a_dead_path_at_field_rate() {
+        // The cuts of the two tests above, with every payload packet sent
+        // through the send loop's forwarding path onto loopback sockets. The
+        // bound is checked on the originals those sockets carried, so a send
+        // path that put payload on a link without asking link selection would
+        // fail here even if the mirrored routing above stayed correct.
+        for (state, rate) in [(PathState::DeadInbound, 420), (PathState::Blackhole, 49)] {
+            for seed in 0..2u64 {
+                let mut sim = jittered([7, 25], 0x4500 ^ rate ^ (seed << 20)).through_the_shell();
+                let steps = [Step {
+                    at_ms: 20_000 + seed * 131,
+                    link: 0,
+                    state,
+                }];
+                let out = sim.run(rate, 40_000, &steps, 0);
+                let what = format!("{state:?} at {rate} pkt/s, seed {seed}");
+                // Nothing reaches the simulated receiver except through a
+                // socket: the staying link's socket carried all it queued, bar
+                // a batch still open at the end, and the cut link's socket
+                // carried its share before the cut.
+                let queued = sim.conns[1].data_packets_queued_total();
+                assert!(
+                    sim.socket_packets[1] + 16 >= queued,
+                    "{what}: the socket carried {} of {queued} queued packets",
+                    sim.socket_packets[1]
+                );
+                assert!(
+                    sim.socket_packets.iter().all(|&n| n > rate * 5),
+                    "{what}: both sockets must have carried the stream, {:?}",
+                    sim.socket_packets
+                );
+                assert!(out.gated_after_ms.is_some(), "{what}: {out:?}");
+                assert!(
+                    out.last_original_after_cut_ms
+                        .is_none_or(|last| last <= 500),
+                    "{what}: the dead link still got an original after 500 ms, {out:?}"
+                );
             }
         }
     }

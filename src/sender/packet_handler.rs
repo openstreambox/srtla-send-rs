@@ -619,6 +619,63 @@ pub async fn handle_srt_datagram(
     }
 }
 
+/// The forwarding path of the send loop for one local SRT client, for tests
+/// that must route through the shell itself rather than a mirrored copy.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ForwardingPath {
+    client_pin: ClientPin,
+    no_link_log: NoLinkLog,
+    last_session_isn: Option<u32>,
+    critical_window: srtla_core::priority::CriticalWindow,
+}
+
+#[cfg(test)]
+impl ForwardingPath {
+    /// Forward `pkt` as the send loop does once registration is complete.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward(
+        &mut self,
+        pkt: &[u8],
+        src: SocketAddr,
+        connections: &mut [SrtlaConnection],
+        conn_io: &mut ConnIoMap,
+        last_selected_idx: &mut Option<usize>,
+        seq_tracker: &mut SequenceTracker,
+        config_snap: &ConfigSnapshot,
+        packet_time_ms: u64,
+    ) {
+        handle_srt_datagram(
+            pkt,
+            src,
+            connections,
+            conn_io,
+            last_selected_idx,
+            seq_tracker,
+            &mut self.client_pin,
+            &mut self.no_link_log,
+            &mut self.last_session_isn,
+            true,
+            config_snap,
+            &self.critical_window,
+            packet_time_ms,
+        )
+        .await;
+    }
+
+    /// Flush one link's batch as the send loop's periodic flush does, at the
+    /// caller's clock.
+    pub(crate) async fn flush(
+        &mut self,
+        conn: &mut SrtlaConnection,
+        io: &mut ConnIo,
+        seq_tracker: &mut SequenceTracker,
+        now: u64,
+    ) {
+        flush_connection(conn, io, seq_tracker, "periodic batch flush", now).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_via_connection(
     sel_idx: usize,
