@@ -37,6 +37,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         probe_log: FxHashMap::default(),
         pending_naks: FxHashMap::default(),
         highest_acked_seq: NO_ACK_YET,
+        newest_arrival_seq: NO_ACK_YET,
         last_received: Some(now_ms()),
         last_keepalive_sent: None,
         last_ack_or_rtt_sample_ms: 0,

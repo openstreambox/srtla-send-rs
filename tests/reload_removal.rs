@@ -2,14 +2,19 @@
 //! housekeeping tick that applies the new list.
 //!
 //! A supervisor removes a link when its path is gone. The reload is applied on
-//! the tick, up to a second later. The removed link must not take further
-//! payload in between: it takes none from the moment the list is queued.
+//! the tick, up to a second later. Two things must not wait for that: the
+//! removed link takes no further payload from the moment the list is queued,
+//! and what it sent without an arrival report is sent again on the links that
+//! stay.
 //!
 //! Unprivileged like `session_bytes_integration`: two loopback source
 //! addresses stand in for two modems and the receiver is an in-process UDP
-//! responder. This one also keeps, per uplink, which sequences arrived.
+//! responder. This one also keeps, per uplink, which sequences arrived, can
+//! swallow one uplink's data to play a dead path, and can report sequences as
+//! lost the way an SRT receiver does.
 #![cfg(all(unix, target_os = "linux"))]
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -20,8 +25,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use srtla_protocol::{
-    SRTLA_ID_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_KEEPALIVE, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2,
-    SRTLA_TYPE_REG3, SrtData,
+    SRT_TYPE_NAK, SRTLA_ID_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_KEEPALIVE, SRTLA_TYPE_REG1,
+    SRTLA_TYPE_REG2, SRTLA_TYPE_REG3, SrtData,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_srtla_send");
@@ -29,7 +34,7 @@ const STATS_INTERVAL_MS: u64 = 200;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const PAYLOAD_LEN: usize = 1316;
-/// Both scheduling modes.
+/// Both scheduling modes: they treat a loss report differently.
 const MODES: [&str; 2] = ["enhanced", "classic"];
 /// The uplink that stays, and the one the reload removes.
 const STAYING: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
@@ -44,11 +49,22 @@ struct Arrivals {
     /// Data sequences per uplink, in the order they arrived.
     on_staying: Vec<u32>,
     on_removed: Vec<u32>,
+    /// Sequences that arrived on the staying uplink marked as retransmissions.
+    retransmits_on_staying: HashSet<u32>,
+    /// What the removed uplink's path took while it was dead. Duplicate
+    /// probes are left out: their unique copy travels on another link.
+    swallowed: HashSet<u32>,
+    /// Where the staying uplink's socket is, for loss reports.
+    staying_peer: Option<SocketAddr>,
 }
 
 struct Receiver {
     port: u16,
+    socket: UdpSocket,
     arrivals: Arc<Mutex<Arrivals>>,
+    /// While set, data from the removed uplink is neither acknowledged nor
+    /// delivered, only remembered.
+    removed_path_is_dead: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -61,9 +77,15 @@ impl Receiver {
             .set_read_timeout(Some(Duration::from_millis(50)))
             .expect("receiver read timeout");
         let arrivals = Arc::new(Mutex::new(Arrivals::default()));
+        let removed_path_is_dead = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let (sock, seen, halt) = (socket, arrivals.clone(), stop.clone());
+        let (sock, seen, dead, halt) = (
+            socket.try_clone().expect("clone receiver socket"),
+            arrivals.clone(),
+            removed_path_is_dead.clone(),
+            stop.clone(),
+        );
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 2048];
             while !halt.load(Ordering::Relaxed) {
@@ -71,13 +93,15 @@ impl Receiver {
                     continue;
                 };
                 if n >= 2 {
-                    serve(&sock, &buf[..n], peer, &seen);
+                    serve(&sock, &buf[..n], peer, &seen, &dead);
                 }
             }
         });
         Self {
             port,
+            socket,
             arrivals,
+            removed_path_is_dead,
             stop,
             handle: Some(handle),
         }
@@ -85,6 +109,21 @@ impl Receiver {
 
     fn arrivals(&self) -> std::sync::MutexGuard<'_, Arrivals> {
         self.arrivals.lock().unwrap()
+    }
+
+    /// Report `lost` to the sender as an SRT receiver would: one NAK, sent
+    /// down the uplink that still works.
+    fn report_lost(&self, lost: &HashSet<u32>) {
+        let peer = self
+            .arrivals()
+            .staying_peer
+            .expect("the staying uplink must have delivered before a loss report");
+        let mut nak = vec![0u8; 16];
+        nak[0..2].copy_from_slice(&SRT_TYPE_NAK.to_be_bytes());
+        for seq in lost {
+            nak.extend_from_slice(&seq.to_be_bytes());
+        }
+        self.socket.send_to(&nak, peer).expect("send loss report");
     }
 }
 
@@ -97,13 +136,29 @@ impl Drop for Receiver {
     }
 }
 
-fn serve(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr, arrivals: &Mutex<Arrivals>) {
+fn serve(
+    socket: &UdpSocket,
+    pkt: &[u8],
+    peer: SocketAddr,
+    arrivals: &Mutex<Arrivals>,
+    removed_path_is_dead: &AtomicBool,
+) {
     if let Some(seq) = SrtData::sequence_number(pkt) {
         let mut seen = arrivals.lock().unwrap();
         if peer.ip() == REMOVED {
+            if removed_path_is_dead.load(Ordering::Relaxed) {
+                if !SrtData::is_retransmit(pkt) {
+                    seen.swallowed.insert(seq);
+                }
+                return;
+            }
             seen.on_removed.push(seq);
         } else {
+            seen.staying_peer = Some(peer);
             seen.on_staying.push(seq);
+            if SrtData::is_retransmit(pkt) {
+                seen.retransmits_on_staying.insert(seq);
+            }
         }
         drop(seen);
         // An SRTLA receiver acknowledges each packet on the link it arrived on.
@@ -293,6 +348,21 @@ impl Bond {
             .try_iter()
             .any(|line| line.contains("applying queued connection changes"))
     }
+
+    /// Drain what the sender forwarded to the encoder until a loss report
+    /// shows up: proof that the sender has handled it.
+    fn wait_for_forwarded_loss_report(&self) {
+        let mut buf = [0u8; 2048];
+        let seen = wait_for(STEP_TIMEOUT, || {
+            while let Ok((n, _)) = self.encoder.recv_from(&mut buf) {
+                if n >= 2 && u16::from_be_bytes([buf[0], buf[1]]) == SRT_TYPE_NAK {
+                    return Some(());
+                }
+            }
+            None
+        });
+        assert!(seen.is_some(), "the sender must forward the loss report");
+    }
 }
 
 /// `(weight_percent, bytes_sent_total)` per link from the stats document.
@@ -376,5 +446,97 @@ fn no_payload_on_the_removed_link(mode: &str) {
         "{} of {} packets sent after the reload was queued went to the removed uplink",
         on_removed.len(),
         burst.len()
+    );
+}
+
+/// A removed link's path is usually dead already, and by the time the reload
+/// is signalled the receiver has reported what it lost. The sender sends those
+/// packets again on the staying link at once, marked as retransmissions,
+/// without waiting for the encoder or for the tick.
+#[test]
+fn what_a_dead_link_lost_is_sent_again_before_the_reload_is_applied() {
+    // Classic mode charges a loss report at once and forgets the packet;
+    // enhanced mode parks it for a while. The repair must not depend on which.
+    for mode in MODES {
+        println!("scheduling mode: {mode}");
+        the_dead_links_losses_are_sent_again(mode);
+    }
+}
+
+fn the_dead_links_losses_are_sent_again(mode: &str) {
+    let receiver = Receiver::start();
+    let mut bond = Bond::start(&receiver, mode);
+    bond.wait_for_a_tick();
+
+    // Given: the second uplink's path dies with the stream running, and takes
+    // part of it. Only what it took from one short burst counts as lost here,
+    // so every lost packet is a few tens of milliseconds old when the reload
+    // comes, as it is when a supervisor reacts to a dead path.
+    receiver.removed_path_is_dead.store(true, Ordering::Relaxed);
+    let (burst, lost) = wait_for(STEP_TIMEOUT, || {
+        let burst = bond.inject(100);
+        thread::sleep(Duration::from_millis(10));
+        let seen = receiver.arrivals();
+        let lost: HashSet<u32> = seen
+            .swallowed
+            .iter()
+            .copied()
+            .filter(|seq| burst.contains(seq))
+            .collect();
+        (lost.len() >= 3).then_some((burst, lost))
+    })
+    .expect("the dead uplink must have taken part of the stream");
+    let staying_before: HashSet<u32> = receiver.arrivals().on_staying.iter().copied().collect();
+    assert!(
+        lost.is_disjoint(&staying_before),
+        "nothing the dead path took can have arrived another way yet"
+    );
+
+    // And: the receiver has reported those packets lost, and the sender has
+    // handled the report. No encoder answers it here, so nothing but the
+    // sender itself can repair them.
+    receiver.report_lost(&lost);
+    bond.wait_for_forwarded_loss_report();
+
+    // When: the supervisor removes the dead uplink.
+    bond.remove_the_second_uplink();
+
+    // Then: every packet the dead path took arrives over the staying uplink
+    // as a retransmission, before the reload is applied.
+    let missing = |seen: &Arrivals, lost: &HashSet<u32>| {
+        lost.iter()
+            .filter(|seq| !seen.retransmits_on_staying.contains(seq))
+            .count()
+    };
+    let repaired = wait_for(Duration::from_secs(3), || {
+        (missing(&receiver.arrivals(), &lost) == 0).then_some(())
+    });
+    assert!(
+        repaired.is_some(),
+        "{} of {} packets the dead uplink lost never arrived over the other",
+        missing(&receiver.arrivals(), &lost),
+        lost.len()
+    );
+    assert!(
+        !bond.reload_was_applied(),
+        "the repair must not wait for the tick that applies the reload"
+    );
+
+    // And: the same holds for what was still queued for the dead uplink when
+    // the reload was signalled, which the path took after the loss report.
+    bond.wait_for_log("connection changes applied successfully", STEP_TIMEOUT);
+    thread::sleep(Duration::from_millis(100));
+    let seen = receiver.arrivals();
+    let taken: HashSet<u32> = seen
+        .swallowed
+        .iter()
+        .copied()
+        .filter(|&seq| seq >= burst.start)
+        .collect();
+    assert_eq!(
+        missing(&seen, &taken),
+        0,
+        "of {} packets the dead uplink took from the last burst on",
+        taken.len()
     );
 }
