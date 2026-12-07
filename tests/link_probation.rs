@@ -131,18 +131,30 @@ fn spawn_sender(
     Sender { child }
 }
 
+/// The first ten probes and an ACK batch held back for 450 ms must admit the
+/// link before its receive timeout. Probes 20 ms apart need about 0.2 s for
+/// that, so a slow runner has 1.3 s to spare. Probes 200 ms apart need 1.8 s
+/// for the ten alone and miss the timeout however the runner is paced.
 #[test]
 fn probation_requires_batched_delivery_after_reload_and_falls_back_to_the_last_link() {
-    exercise_probation_after_reload(450, 1000);
+    exercise_probation_after_reload(450, 2000, 0);
 }
 
+/// The ACK for the first ten probes is held back for three seconds and until
+/// the link has sent 160 different probes, whichever comes later. The count
+/// keeps the check independent of the runner's pacing: a probe log that keeps
+/// only the newest 128 entries has dropped the first ten by then.
 #[test]
 fn probation_retains_the_first_ack_batch_across_a_three_second_delay() {
-    exercise_probation_after_reload(3000, 6000);
+    exercise_probation_after_reload(3000, 8000, 160);
 }
 
-fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
-    use std::collections::HashMap;
+fn exercise_probation_after_reload(
+    ack_delay_ms: u64,
+    timeout_ms: u64,
+    min_probes_before_ack: usize,
+) {
+    use std::collections::{HashMap, HashSet};
 
     const INITIAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
     const REMAINDER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
@@ -173,6 +185,7 @@ fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
     let mut batches = HashMap::<SocketAddr, Vec<u32>>::new();
     let mut unique = HashMap::<Ipv4Addr, usize>::new();
     let mut probes = HashMap::<Ipv4Addr, usize>::new();
+    let mut replacement_probe_seqs = HashSet::<u32>::new();
     let mut delayed = None;
     let mut replacement_proved_at = None;
     let mut seq = 0u32;
@@ -188,7 +201,9 @@ fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
             source.send_to(&packet, (INITIAL, port)).unwrap();
             next_send = now + Duration::from_millis(2);
         }
-        if delayed.as_ref().is_some_and(|(when, _, _)| now >= *when) {
+        if replacement_probe_seqs.len() >= min_probes_before_ack
+            && delayed.as_ref().is_some_and(|(when, _, _)| now >= *when)
+        {
             let (_, peer, ack): (_, _, Vec<u32>) = delayed.take().unwrap();
             socket.send_to(&SrtlaAck::encode(&ack), peer).unwrap();
             replacement_proved_at = Some(now);
@@ -208,6 +223,10 @@ fn exercise_probation_after_reload(ack_delay_ms: u64, timeout_ms: u64) {
                 }
                 if SrtData::is_retransmit(packet) {
                     *probes.entry(ip).or_default() += 1;
+                    if ip == REPLACEMENT_IP {
+                        replacement_probe_seqs
+                            .insert(u32::from_be_bytes(packet[..4].try_into().unwrap()));
+                    }
                 } else {
                     *unique.entry(ip).or_default() += 1;
                 }
