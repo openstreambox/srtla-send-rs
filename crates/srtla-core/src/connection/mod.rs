@@ -322,6 +322,11 @@ pub struct SrtlaConnection {
     pub highest_acked_seq: i32,
     #[cfg(not(feature = "test-internals"))]
     pub(crate) highest_acked_seq: i32,
+    /// Newest data sequence the receiver has reported as arrived on this link
+    /// (an SRTLA ACK for a packet this link sent), or [`NO_ACK_YET`]. One link
+    /// delivers in order, so whatever this link sent after it has no arrival
+    /// report yet. Serial order, like `highest_acked_seq`.
+    pub(crate) newest_arrival_seq: i32,
     pub last_received: Option<u64>,
     /// Timestamp of the last keepalive sent (for periodic telemetry)
     // Test-only exposure: production shell never touches this, but cross-crate
@@ -364,6 +369,11 @@ pub struct SrtlaConnection {
     pub stall_gated: bool,
     #[cfg(not(any(test, feature = "test-internals")))]
     pub(crate) stall_gated: bool,
+    /// Set while a queued reload is about to remove this link. The link
+    /// keeps its socket, registration and counters until the reload is applied
+    /// on the housekeeping tick, but it takes no further payload or probes:
+    /// the list that removes it is the supervisor saying the path is gone.
+    pub(crate) leaving: bool,
     /// `now_ms()` when the stall latch engaged; `0` = not latched. The latch
     /// outlives the raw [`Self::is_stalled`] signal on purpose: once a link
     /// stalls, cumulative SRT ACKs (delivered via the healthy links) drain its
@@ -550,12 +560,14 @@ impl SrtlaConnection {
             probe_log: FxHashMap::default(),
             pending_naks: FxHashMap::default(),
             highest_acked_seq: NO_ACK_YET,
+            newest_arrival_seq: NO_ACK_YET,
             last_received: None,
             last_keepalive_sent: None,
             last_ack_or_rtt_sample_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
+            leaving: false,
             stall_latched_since_ms: 0,
             stall_recovery_since_ms: 0,
             stall_gate_events: 0,
@@ -727,6 +739,23 @@ impl SrtlaConnection {
         self.batch_sender.queue_packet(data, None, send_time_ms)
     }
 
+    /// Queue a copy of a data packet another link sent and most likely lost,
+    /// with the retransmit flag already set by the caller.
+    ///
+    /// Returns true if the batch queue is full and needs flushing.
+    ///
+    /// Counted as a queued data packet, because the receiver acknowledges it
+    /// on this link like any other, and queued untracked like a duplicate
+    /// probe: it adds no in-flight, and a loss report for the sequence stays
+    /// with the link that sent the packet first. Unlike a probe it is not
+    /// logged, since its acknowledgement has nothing to prove about a link
+    /// that is already carrying.
+    pub fn queue_resend_copy(&mut self, data: &[u8], send_time_ms: u64) -> bool {
+        self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
+        self.bitrate.update_on_send(data.len() as u64);
+        self.batch_sender.queue_packet(data, None, send_time_ms)
+    }
+
     /// Record an outstanding probe, expiring stale entries when the log grows.
     ///
     /// Probes are only ever removed by their own ACK, which may never come, so
@@ -768,7 +797,7 @@ impl SrtlaConnection {
         seq: u32,
         send_time_ms: u64,
     ) -> Option<bool> {
-        if !(self.stall_gated || self.quality_excluded) || !self.connected {
+        if !(self.stall_gated || self.quality_excluded) || !self.connected || self.leaving {
             return None;
         }
         if !self.stall_probe_due() {
@@ -1154,7 +1183,29 @@ impl SrtlaConnection {
 
     /// Whether this link is eligible for packet scheduling.
     pub fn is_schedulable(&self) -> bool {
-        self.phase.is_schedulable()
+        self.phase.is_schedulable() && !self.leaving
+    }
+
+    /// Mark or unmark this link as removed by a queued reload. Returns `true`
+    /// when the mark changed.
+    pub fn set_leaving(&mut self, leaving: bool) -> bool {
+        let changed = self.leaving != leaving;
+        self.leaving = leaving;
+        changed
+    }
+
+    /// Whether a queued reload is about to remove this link.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Whether this link can take the stream on its own right now: it is
+    /// schedulable, fresh, and neither stalled nor pulled for silence.
+    pub fn can_carry_payload(&self, now_ms: u64) -> bool {
+        self.is_schedulable()
+            && !self.is_timed_out(now_ms)
+            && !self.stall_latched()
+            && !self.silence_pulled
     }
 
     /// Scheduling weight contributed by this link's phase
@@ -1263,6 +1314,7 @@ impl SrtlaConnection {
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.congestion.reset();
         self.batch_sender.reset();
         self.quality_cache = CachedQuality::default();
@@ -1283,6 +1335,7 @@ impl SrtlaConnection {
         self.probe_log.clear();
         self.pending_naks.clear();
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.batch_sender.reset();
         self.phase = LinkPhase::Registering;
         // A reset link has no delivery proof; clear the stall signal so it is

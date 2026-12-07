@@ -48,6 +48,8 @@ pub(crate) use packet_handler::flush_all_batches;
 // Re-exported so the ACK/NAK forward dedup tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use packet_handler::handle_uplink_packet;
+#[cfg(unix)]
+use packet_handler::resend_unacknowledged;
 // Re-exported for the NAK-attribution conformance tests so they drive the real
 // production path rather than a mirrored copy.
 #[cfg(test)]
@@ -438,6 +440,8 @@ pub async fn run_sender_with_config(
                 $plan,
                 $staged,
             );
+            // Whatever the applied list kept is not leaving any more.
+            connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
             if let Some(update) = $update {
                 link_source.commit(update);
             }
@@ -453,6 +457,36 @@ pub async fn run_sender_with_config(
                 }
             }
         }};
+    }
+
+    // The queued list is applied on the next housekeeping tick. Stop
+    // scheduling on the links it removes now, not up to a second later.
+    #[cfg(unix)]
+    macro_rules! hold_leaving_links {
+        () => {
+            let held =
+                connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
+            if !held.is_empty() {
+                // What those links have not had acknowledged is most likely
+                // lost with their path. Send it again now instead of waiting
+                // for the receiver to ask.
+                let resent = resend_unacknowledged(
+                    &held,
+                    &mut connections,
+                    &mut conn_io,
+                    last_selected_idx,
+                    &mut seq_tracker,
+                    &config.snapshot(),
+                    srtla_core::utils::now_ms(),
+                )
+                .await;
+                info!(
+                    "queued reload removes {} uplink(s): no payload on them from now, {resent} \
+                     unacknowledged packet(s) sent again on the others",
+                    held.len()
+                );
+            }
+        };
     }
 
     #[cfg(unix)]
@@ -505,6 +539,7 @@ pub async fn run_sender_with_config(
                                         "mapped reload refused; retaining live sockets: {error:#}"
                                     );
                                     link_source.admission_failed();
+                                    connections::fence_leaving(&mut connections, &conn_io, None);
                                 }
                             }
                         }
@@ -524,6 +559,7 @@ pub async fn run_sender_with_config(
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
+                            connections::fence_leaving(&mut connections, &conn_io, None);
                         }
                     }
                 }
@@ -714,6 +750,17 @@ pub async fn run_sender_with_config(
                                 apply_prepared_reload!(plan, None);
                             }
                         }
+                        // A link is held out of selection only while the
+                        // reload that removes it is on its way, and only
+                        // while another link can carry.
+                        #[cfg(unix)]
+                        if connections::settle_fence(
+                            &mut connections,
+                            &conn_io,
+                            reload_dns.in_flight() || pending_handoff.is_some(),
+                        ) {
+                            info!("links held for a reload are schedulable again");
+                        }
 
                         status_elapsed_ms = status_elapsed_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
                         if status_elapsed_ms >= STATUS_LOG_INTERVAL_MS {
@@ -783,6 +830,7 @@ pub async fn run_sender_with_config(
                             "uplink IP changes queued for next processing cycle: {}",
                             describe_weights(&ips, &weights)
                         );
+                        hold_leaving_links!();
                     }
                     reload::IpReload::Refuse(reason) => {
                         warn!(
@@ -820,6 +868,7 @@ pub async fn run_sender_with_config(
                     if new_links.is_empty() {
                         pending_changes = None;
                         pending_map = None;
+                        hold_leaving_links!();
                         // An adopted refusal fences queued and in-flight work,
                         // but must never replan the already running mapped rows.
                         if update.is_candidate() {
@@ -832,6 +881,7 @@ pub async fn run_sender_with_config(
                         pending_changes = Some(new_links);
                         pending_map = Some(update);
                         info!("uplink changes queued for next processing cycle");
+                        hold_leaving_links!();
                     }
                 }
             }
@@ -871,6 +921,7 @@ pub async fn run_sender_with_config(
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");
                         link_source.admission_failed();
+                        connections::fence_leaving(&mut connections, &conn_io, None);
                     }
                 }
             }
