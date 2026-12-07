@@ -844,11 +844,13 @@ impl SrtlaConnection {
         seq: u32,
         send_time_ms: u64,
     ) -> Option<bool> {
-        if !self.connected || self.is_timed_out(send_time_ms) {
+        if !self.connected {
             return None;
         }
+        // A fresh link that timed out gets no data probes: it registers again
+        // first. The stall guard's probes keep their own rule and go on.
         let probe_due = if self.probation.held {
-            self.probation.probe_due(send_time_ms)
+            !self.is_timed_out(send_time_ms) && self.probation.probe_due(send_time_ms)
         } else {
             (self.stall_gated || self.quality_excluded) && self.stall_probe_due()
         };
