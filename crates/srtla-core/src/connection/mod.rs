@@ -371,6 +371,11 @@ pub struct SrtlaConnection {
     pub stall_gated: bool,
     #[cfg(not(any(test, feature = "test-internals")))]
     pub(crate) stall_gated: bool,
+    /// Set while a queued reload is about to remove this link. The link
+    /// keeps its socket, registration and counters until the reload is applied
+    /// on the housekeeping tick, but it takes no further payload or probes:
+    /// the list that removes it is the supervisor saying the path is gone.
+    pub(crate) leaving: bool,
     /// `now_ms()` when the stall latch engaged; `0` = not latched. The latch
     /// outlives the raw [`Self::is_stalled`] signal on purpose: once a link
     /// stalls, cumulative SRT ACKs (delivered via the healthy links) drain its
@@ -613,6 +618,7 @@ impl SrtlaConnection {
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
+            leaving: false,
             stall_latched_since_ms: 0,
             stall_recovery_since_ms: 0,
             stall_gate_events: 0,
@@ -848,7 +854,7 @@ impl SrtlaConnection {
         seq: u32,
         send_time_ms: u64,
     ) -> Option<bool> {
-        if !self.connected {
+        if !self.connected || self.leaving {
             return None;
         }
         // A fresh link that timed out gets no data probes: it registers again
@@ -1248,7 +1254,7 @@ impl SrtlaConnection {
 
     /// Whether this link is eligible for packet scheduling.
     pub fn is_schedulable(&self) -> bool {
-        self.phase.is_schedulable() && !self.probation.held
+        self.phase.is_schedulable() && !self.probation.held && !self.leaving
     }
 
     pub fn has_delivered_data(&self) -> bool {
@@ -1280,6 +1286,29 @@ impl SrtlaConnection {
     pub fn defer_no_data_timeout(&mut self, now_ms: u64, has_alternative: bool) -> bool {
         self.probation
             .defer_timeout(now_ms, self.connected, has_alternative)
+    }
+
+    /// Mark or unmark this link as removed by a queued reload. Returns `true`
+    /// when the mark changed.
+    pub fn set_leaving(&mut self, leaving: bool) -> bool {
+        let changed = self.leaving != leaving;
+        self.leaving = leaving;
+        changed
+    }
+
+    /// Whether a queued reload is about to remove this link.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Whether this link can take the stream on its own right now: it is
+    /// schedulable, fresh, and neither stalled nor pulled for silence.
+    pub fn can_carry_payload(&self, now_ms: u64) -> bool {
+        self.is_schedulable()
+            && !self.is_timed_out(now_ms)
+            && !self.stall_latched()
+            && !self.silence_pulled
+            && !self.proof_pulled
     }
 
     /// Scheduling weight contributed by this link's phase
