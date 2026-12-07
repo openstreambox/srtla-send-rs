@@ -342,6 +342,7 @@ impl SrtlaConnection {
     /// not the session.
     pub fn reset_srt_session(&mut self) {
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
@@ -836,6 +837,33 @@ mod tests {
             conn.has_no_arrival_report(12),
             "a new SRT session may start anywhere in the sequence space"
         );
+    }
+
+    #[tokio::test]
+    async fn arrival_reports_start_over_with_the_srt_session() {
+        for classic_mode in [true, false] {
+            let mut conn = create_test_connection().await;
+            // The old session ran far ahead of where the next one starts.
+            conn.register_packet(1_000_000, 1_000);
+            assert!(conn.handle_srtla_ack_specific(1_000_000, classic_mode, 1_010));
+            assert_eq!(conn.newest_arrival_seq, 1_000_000);
+
+            // The encoder dials again on the live bond and starts at 40.
+            conn.reset_srt_session();
+            assert_eq!(conn.newest_arrival_seq, NO_ACK_YET);
+            for seq in 40..=42 {
+                conn.register_packet(seq, 2_000);
+            }
+
+            // Two packets are reported lost and the reports expire: the link
+            // holds neither any more, and nothing says they arrived.
+            assert!(conn.handle_nak(40, classic_mode, 2_020));
+            assert!(conn.handle_nak(41, classic_mode, 2_020));
+            conn.expire_pending_naks(2_020 + PENDING_NAK_TIMEOUT_MS);
+            assert!(conn.has_no_arrival_report(40), "classic={classic_mode}");
+            assert!(conn.has_no_arrival_report(41), "classic={classic_mode}");
+            assert!(conn.has_no_arrival_report(42), "classic={classic_mode}");
+        }
     }
 
     #[tokio::test]
