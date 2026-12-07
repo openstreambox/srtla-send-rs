@@ -1277,14 +1277,6 @@ impl SrtlaConnection {
         }
     }
 
-    pub fn probation_held(&self) -> bool {
-        self.probation.held
-    }
-
-    pub fn probation_probe_due(&mut self, now_ms: u64) -> bool {
-        self.probation.probe_due(now_ms)
-    }
-
     pub fn defer_no_data_timeout(&mut self, now_ms: u64, has_alternative: bool) -> bool {
         self.probation
             .defer_timeout(now_ms, self.connected, has_alternative)
