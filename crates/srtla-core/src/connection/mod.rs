@@ -1255,12 +1255,16 @@ impl SrtlaConnection {
 
     /// Whether this socket can keep an unproved sibling on probation or in backoff.
     /// The last link may still be schedulable even while its stall latch is set.
+    /// A link the stall guard has pulled does not count, whichever pull it is:
+    /// the guard takes it out as soon as the unproved sibling looks healthy,
+    /// and holding that sibling as well would leave no link to select.
     pub fn can_carry_proven_data(&self, now_ms: u64) -> bool {
         self.connected
             && self.is_schedulable()
             && !self.is_timed_out(now_ms)
             && !self.stall_latched()
             && !self.silence_pulled
+            && !self.proof_pulled
             && self.has_delivered_data()
     }
 

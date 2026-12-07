@@ -204,6 +204,55 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_link_carries_when_the_delivering_link_is_pulled_for_proof() {
+        // The only link that has delivered owes proof for its last sends, so
+        // the stall guard takes it out because the fresh link looks healthy.
+        // The fresh link must then carry: holding it for a carrier that is
+        // itself held would leave no link at all.
+        use crate::config_snapshot::PROOF_PULL_MIN_UNPROVEN_SENDS;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let mut connections = rt.block_on(create_test_connections(2));
+            connections[0].probation.reset_socket();
+            connections[0].window = 60_000;
+            let config = ConfigSnapshot {
+                mode,
+                ..ConfigSnapshot::default()
+            };
+            let now = now_ms();
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(1),
+                "{mode:?}: the delivering link carries while it proves delivery"
+            );
+            assert!(connections[0].probation_held());
+
+            connections[1].last_ack_or_rtt_sample_ms = now - 300;
+            connections[1].first_unproven_send_ms = now - 300;
+            connections[1].unproven_sends = PROOF_PULL_MIN_UNPROVEN_SENDS;
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(1), now, &config),
+                Some(0),
+                "{mode:?}: the fresh link carries once the delivering link is pulled"
+            );
+            assert!(connections[1].is_stall_gated());
+            assert!(!connections[1].stall_latched());
+            assert!(!connections[0].probation_held());
+
+            // Its next delivery proof lifts the pull, and the fresh link is
+            // held again.
+            connections[1].unproven_sends = 0;
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(0), now, &config),
+                Some(1),
+                "{mode:?}: the delivering link carries again once it proved delivery"
+            );
+            assert!(connections[0].probation_held());
+        }
+    }
+
+    #[test]
     fn test_select_connection_idx_classic() {
         // Test that classic mode always picks highest score
         let rt = tokio::runtime::Runtime::new().unwrap();
