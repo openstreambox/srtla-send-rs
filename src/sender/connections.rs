@@ -160,6 +160,81 @@ impl ReloadPlan {
     }
 }
 
+/// Stop scheduling on the links a queued reload removes.
+///
+/// A reload is applied on the housekeeping tick, up to a second after the
+/// signal. A link the new list no longer names used to keep its share of the
+/// payload for that long, and the usual reason a supervisor removes a link is
+/// that its path is gone. This marks those links as leaving, so selection and
+/// probing skip them at once. Nothing is torn down here: sockets,
+/// registrations and counters stay until the reload is applied, so replies to
+/// what the link already carries are still counted.
+///
+/// No link is marked unless a link that stays is registered and healthy, so a
+/// reload never moves the stream onto a link that cannot carry it any sooner
+/// than it did before. `queued` of `None`
+/// clears every mark. Returns the links this call newly marked.
+#[cfg(unix)]
+pub(super) fn fence_leaving(
+    connections: &mut [SrtlaConnection],
+    conn_io: &ConnIoMap,
+    queued: Option<&[UplinkSpec]>,
+) -> SmallVec<u64, 4> {
+    let staying: HashSet<u64> = queued
+        .map(|links| ReloadPlan::inspect(connections, conn_io, links).claimed)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    for conn in connections.iter_mut() {
+        if staying.contains(&conn.conn_id) {
+            conn.set_leaving(false);
+        }
+    }
+    let fence = queued.is_some() && any_link_carries(connections, conn_io, Some(&staying));
+    let mut marked = SmallVec::new();
+    for conn in connections.iter_mut() {
+        if !staying.contains(&conn.conn_id) && conn.set_leaving(fence) && fence {
+            marked.push(conn.conn_id);
+        }
+    }
+    marked
+}
+
+/// Release the marks [`fence_leaving`] set once they have no reload behind
+/// them, or once no other link can carry. Runs on the housekeeping tick.
+/// Returns `true` when it released a mark.
+#[cfg(unix)]
+pub(super) fn settle_fence(
+    connections: &mut [SrtlaConnection],
+    conn_io: &ConnIoMap,
+    reload_in_flight: bool,
+) -> bool {
+    if !connections.iter().any(SrtlaConnection::is_leaving)
+        || (reload_in_flight && any_link_carries(connections, conn_io, None))
+    {
+        return false;
+    }
+    fence_leaving(connections, conn_io, None);
+    true
+}
+
+/// Whether a link that is not leaving (and, with `among`, one of those ids)
+/// is registered and can carry the stream right now.
+#[cfg(unix)]
+fn any_link_carries(
+    connections: &[SrtlaConnection],
+    conn_io: &ConnIoMap,
+    among: Option<&HashSet<u64>>,
+) -> bool {
+    let now = now_ms();
+    connections.iter().any(|conn| {
+        among.is_none_or(|ids| ids.contains(&conn.conn_id))
+            && conn.can_carry_payload(now)
+            && super::uplink::has_live_registration(conn, conn_io, now)
+    })
+}
+
 fn ambiguous_mapped_keys(links: &[UplinkSpec]) -> HashSet<SocketKey> {
     let mut seen = HashSet::new();
     links
@@ -862,6 +937,126 @@ mod tests {
             .iter()
             .find(|c| c.local_ip == ip)
             .map(|c| conn_io[&c.conn_id].remote)
+    }
+
+    #[cfg(unix)]
+    fn leaving(connections: &[SrtlaConnection]) -> Vec<bool> {
+        connections
+            .iter()
+            .map(SrtlaConnection::is_leaving)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_reload_holds_the_link_it_removes_at_once() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let kept = specs_from_ips(&[connections[0].local_ip], &[]);
+
+        let held = fence_leaving(&mut connections, &conn_io, Some(&kept));
+        assert_eq!(held.as_slice(), [connections[1].conn_id]);
+        assert!(
+            fence_leaving(&mut connections, &conn_io, Some(&kept)).is_empty(),
+            "a link is reported once, when it is first held"
+        );
+
+        assert_eq!(leaving(&connections), [false, true]);
+        assert!(connections[0].is_schedulable());
+        assert!(
+            !connections[1].is_schedulable(),
+            "the removed link must take no payload before the reload is applied"
+        );
+        assert!(
+            connections[1].connected && conn_io.contains_key(&connections[1].conn_id),
+            "holding a link tears nothing down"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_link_is_held_unless_a_staying_link_can_carry() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let kept = specs_from_ips(&[connections[0].local_ip], &[]);
+
+        // The link that stays is not registered: the removed one is all there is.
+        connections[0].connected = false;
+        assert!(fence_leaving(&mut connections, &conn_io, Some(&kept)).is_empty());
+        assert_eq!(leaving(&connections), [false, false]);
+        assert!(connections[1].is_schedulable());
+
+        // A list that replaces every link leaves nothing that stays.
+        connections[0].connected = true;
+        let added: IpAddr = "127.0.0.1".parse().unwrap();
+        let replaced = specs_from_ips(&[added], &[]);
+        assert!(fence_leaving(&mut connections, &conn_io, Some(&replaced)).is_empty());
+        assert_eq!(leaving(&connections), [false, false]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_newer_list_decides_which_links_are_held() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let ips = [connections[0].local_ip, connections[1].local_ip];
+
+        fence_leaving(
+            &mut connections,
+            &conn_io,
+            Some(&specs_from_ips(&ips[..1], &[])),
+        );
+        assert_eq!(leaving(&connections), [false, true]);
+
+        // The next list removes the other link instead.
+        fence_leaving(
+            &mut connections,
+            &conn_io,
+            Some(&specs_from_ips(&ips[1..], &[])),
+        );
+        assert_eq!(leaving(&connections), [true, false]);
+
+        // A list that names both again holds neither.
+        fence_leaving(&mut connections, &conn_io, Some(&specs_from_ips(&ips, &[])));
+        assert_eq!(leaving(&connections), [false, false]);
+
+        // So does a reload that was refused or dropped.
+        fence_leaving(
+            &mut connections,
+            &conn_io,
+            Some(&specs_from_ips(&ips[..1], &[])),
+        );
+        assert!(fence_leaving(&mut connections, &conn_io, None).is_empty());
+        assert_eq!(leaving(&connections), [false, false]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_link_is_released_when_nothing_else_can_carry() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let kept = specs_from_ips(&[connections[0].local_ip], &[]);
+        fence_leaving(&mut connections, &conn_io, Some(&kept));
+
+        assert!(
+            !settle_fence(&mut connections, &conn_io, true),
+            "a reload on its way keeps the link held while the other carries"
+        );
+        assert_eq!(leaving(&connections), [false, true]);
+
+        // The staying link dies before the reload lands.
+        connections[0].connected = false;
+        assert!(settle_fence(&mut connections, &conn_io, true));
+        assert_eq!(leaving(&connections), [false, false]);
+        assert!(connections[1].is_schedulable());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_link_is_released_when_no_reload_is_behind_it() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let kept = specs_from_ips(&[connections[0].local_ip], &[]);
+        fence_leaving(&mut connections, &conn_io, Some(&kept));
+
+        assert!(settle_fence(&mut connections, &conn_io, false));
+        assert_eq!(leaving(&connections), [false, false]);
+        assert!(!settle_fence(&mut connections, &conn_io, false));
     }
 
     #[tokio::test]
