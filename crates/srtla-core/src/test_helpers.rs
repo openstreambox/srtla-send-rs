@@ -43,6 +43,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         unproven_sends: 0,
         first_unproven_send_ms: 0,
         stall_gated: false,
+        leaving: false,
         stall_latched_since_ms: 0,
         stall_recovery_since_ms: 0,
         stall_gate_events: 0,

@@ -45,6 +45,12 @@ pub fn select_connection_idx(
     current_time_ms: u64,
     config: &ConfigSnapshot,
 ) -> Option<usize> {
+    // A link a queued reload removes is held out of selection only while a
+    // link that stays can carry. Checked per packet, not on the tick: if the
+    // staying link stalls or times out before the reload lands, the held link
+    // is the stream's only way out.
+    release_leaving_without_carrier(conns, current_time_ms);
+
     // Stalled-link deselect (default on). A link is gated only when its stall
     // latch is engaged AND at least one healthier link can carry the traffic,
     // so the last usable link is never gated — the mode selectors then skip
@@ -122,6 +128,21 @@ fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config:
     }
 }
 
+/// Clear every reload hold when no link that stays can carry the stream.
+fn release_leaving_without_carrier(conns: &mut [SrtlaConnection], now_ms: u64) {
+    if !conns.iter().any(|c| c.leaving)
+        || conns
+            .iter()
+            .any(|c| !c.leaving && c.can_carry_payload(now_ms))
+    {
+        return;
+    }
+    tracing::info!("no staying uplink can carry: uplinks held for a reload are schedulable again");
+    for c in conns.iter_mut() {
+        c.leaving = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +171,108 @@ mod tests {
             Some(1),
             "Classic mode should pick highest score connection"
         );
+    }
+
+    #[test]
+    fn a_leaving_link_takes_no_payload_in_either_mode() {
+        // A link a queued reload removes scores best here, and is still
+        // connected and fresh. Selection must not hand it another packet.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let mut connections = rt.block_on(create_test_connections(3));
+            connections[0].in_flight_packets = 5;
+            connections[1].in_flight_packets = 0;
+            connections[2].in_flight_packets = 10;
+            let config = ConfigSnapshot {
+                mode,
+                quality_enabled: mode == SchedulingMode::Enhanced,
+                ..ConfigSnapshot::default()
+            };
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(1), now_ms(), &config),
+                Some(1),
+                "{mode:?}: the best link carries while nothing removes it"
+            );
+
+            assert!(connections[1].set_leaving(true));
+            assert!(!connections[1].is_schedulable());
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(1), now_ms(), &config),
+                Some(0),
+                "{mode:?}: a leaving link must not be selected"
+            );
+            assert!(
+                !connections[0].is_stall_gated() && !connections[2].is_stall_gated(),
+                "{mode:?}: a leaving link is not a healthier link to gate others for"
+            );
+
+            assert!(connections[1].set_leaving(false));
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(0), now_ms(), &config),
+                Some(1),
+                "{mode:?}: a released link carries again"
+            );
+        }
+    }
+
+    /// The hold exists because the staying link carries. If it stops being
+    /// able to before the reload lands, the next packet must go to the held
+    /// link, not wait for the housekeeping tick.
+    #[test]
+    fn a_held_link_carries_again_as_soon_as_no_staying_link_can() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let config = ConfigSnapshot {
+                mode,
+                quality_enabled: mode == SchedulingMode::Enhanced,
+                ..ConfigSnapshot::default()
+            };
+            let now = now_ms();
+            let mut connections = rt.block_on(create_test_connections(2));
+            connections[1].set_leaving(true);
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(0),
+                "{mode:?}: the staying link carries, the other stays held"
+            );
+            assert!(connections[1].is_leaving());
+
+            // The staying link stops answering.
+            connections[0].last_received = Some(now.saturating_sub(60_000));
+            assert!(connections[0].is_timed_out(now));
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(0), now, &config),
+                Some(1),
+                "{mode:?}: the held link is the only way out and must carry"
+            );
+            assert!(!connections[1].is_leaving());
+        }
+    }
+
+    #[test]
+    fn a_link_can_carry_only_while_it_is_healthy_and_staying() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let now = now_ms();
+        let fresh = || rt.block_on(create_test_connections(1)).remove(0);
+
+        assert!(fresh().can_carry_payload(now));
+
+        let mut stalled = fresh();
+        stalled.stall_latched_since_ms = now;
+        assert!(!stalled.can_carry_payload(now));
+
+        let mut silent = fresh();
+        silent.silence_pulled = true;
+        assert!(!silent.can_carry_payload(now));
+
+        let mut leaving = fresh();
+        leaving.set_leaving(true);
+        assert!(!leaving.can_carry_payload(now));
+
+        let mut timed_out = fresh();
+        timed_out.last_received = Some(now.saturating_sub(60_000));
+        assert!(timed_out.is_timed_out(now));
+        assert!(!timed_out.can_carry_payload(now));
     }
 
     #[test]
