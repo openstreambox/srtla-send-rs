@@ -253,6 +253,44 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_link_keeps_the_stall_guards_probes_but_gets_no_probation_probes() {
+        use crate::config_snapshot::STALL_PROBE_ONE_IN_N;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut connections = rt.block_on(create_test_connections(2));
+        let now = now_ms();
+        let pkt = [0u8; 16];
+        for conn in connections.iter_mut() {
+            conn.last_received = Some(now - 60_000);
+            assert!(conn.is_timed_out(now));
+        }
+
+        connections[0].stall_gated = true;
+        let probes = (0..STALL_PROBE_ONE_IN_N)
+            .filter(|&n| {
+                connections[0]
+                    .maybe_queue_probe_packet(&pkt, n, now)
+                    .is_some()
+            })
+            .count();
+        assert_eq!(probes, 1, "one stall probe per cadence, timed out or not");
+
+        connections[1].probation.reset_socket();
+        connections[1].probation.held = true;
+        assert!(
+            connections[1]
+                .maybe_queue_probe_packet(&pkt, 0, now)
+                .is_none()
+        );
+        connections[1].last_received = Some(now);
+        assert!(
+            connections[1]
+                .maybe_queue_probe_packet(&pkt, 0, now)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn test_select_connection_idx_classic() {
         // Test that classic mode always picks highest score
         let rt = tokio::runtime::Runtime::new().unwrap();
