@@ -41,6 +41,10 @@ use housekeeping::handle_housekeeping;
 #[allow(unused_imports)]
 pub use links::{LinkSource, SenderPaths, read_bind_map};
 use no_link_log::NoLinkLog;
+// Re-exported so the dead-link simulation can route payload through the send
+// loop's own forwarding path.
+#[cfg(test)]
+pub(crate) use packet_handler::ForwardingPath;
 // Re-exported so the ported DATA-padding test drives the same production flush
 // path the send loop uses, not a mirrored copy.
 #[cfg(test)]
