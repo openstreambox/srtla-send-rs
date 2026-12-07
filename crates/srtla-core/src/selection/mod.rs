@@ -179,17 +179,17 @@ mod tests {
                 select_connection_idx(&mut connections, None, now, &config),
                 Some(1)
             );
-            assert!(connections[0].probation_held());
-            assert!(connections[0].probation_probe_due(now));
-            assert!(!connections[0].probation_probe_due(now + 19));
-            assert!(connections[0].probation_probe_due(now + 20));
+            assert!(connections[0].probation.held);
+            assert!(connections[0].probation.probe_due(now));
+            assert!(!connections[0].probation.probe_due(now + 19));
+            assert!(connections[0].probation.probe_due(now + 20));
 
             connections[1].connected = false;
             assert_eq!(
                 select_connection_idx(&mut connections, None, now, &config),
                 Some(0)
             );
-            assert!(!connections[0].probation_held());
+            assert!(!connections[0].probation.held);
 
             connections[1].connected = true;
             connections[0].note_uplink_delivery(now);
@@ -226,7 +226,7 @@ mod tests {
                 Some(1),
                 "{mode:?}: the delivering link carries while it proves delivery"
             );
-            assert!(connections[0].probation_held());
+            assert!(connections[0].probation.held);
 
             connections[1].last_ack_or_rtt_sample_ms = now - 300;
             connections[1].first_unproven_send_ms = now - 300;
@@ -238,7 +238,7 @@ mod tests {
             );
             assert!(connections[1].is_stall_gated());
             assert!(!connections[1].stall_latched());
-            assert!(!connections[0].probation_held());
+            assert!(!connections[0].probation.held);
 
             // Its next delivery proof lifts the pull, and the fresh link is
             // held again.
@@ -248,7 +248,7 @@ mod tests {
                 Some(1),
                 "{mode:?}: the delivering link carries again once it proved delivery"
             );
-            assert!(connections[0].probation_held());
+            assert!(connections[0].probation.held);
         }
     }
 
