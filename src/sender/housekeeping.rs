@@ -71,6 +71,7 @@ pub async fn handle_housekeeping(
                 reader_handles,
                 packet_tx,
                 seq_tracker,
+                reg,
                 receiver_host,
                 current_ms,
             )
@@ -99,7 +100,8 @@ pub async fn handle_housekeeping(
                 match conn_io.get_mut(&conn.conn_id) {
                     Some(io) => {
                         if let Err(e) =
-                            reconnect_uplink(conn, io, receiver_host, seq_tracker, current_ms).await
+                            reconnect_uplink(conn, io, receiver_host, seq_tracker, reg, current_ms)
+                                .await
                         {
                             warn!("{} failed to reconnect: {}", label, e);
                             // Fall back to recovery if reconnect fails
@@ -150,6 +152,7 @@ pub async fn handle_housekeeping(
         && let Some(conn) = connections.iter().find(|c| c.conn_id == conn_id)
         && let Some(io) = conn_io.get(&conn.conn_id)
         && let Err(e) = io.try_send_reg1(&pkt, conn_id, reg, current_ms)
+        && e.kind() != ErrorKind::WouldBlock
     {
         warn!("Failed to send REG1 to uplink {conn_id:x}: {e:?}");
     }
@@ -262,6 +265,7 @@ fn register_recovering_link(
             let pkt = reg.build_reg1_for(conn.conn_id, now);
             if let Some(io) = io
                 && let Err(e) = io.try_send_reg1(&pkt, conn.conn_id, reg, now)
+                && e.kind() != ErrorKind::WouldBlock
             {
                 warn!("Failed to send REG1 to {label}: {e:?}");
             }

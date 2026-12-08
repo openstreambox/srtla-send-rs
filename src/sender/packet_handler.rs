@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 
 use anyhow::Result;
@@ -306,6 +307,7 @@ pub(crate) async fn handle_uplink_packet_at(
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
                     && let Err(e) = io.try_send_reg1(&*pkt, packet.conn_id, reg, now_ms)
+                    && e.kind() != ErrorKind::WouldBlock
                 {
                     warn!(
                         "{}: failed to send immediate REG1: {e}",

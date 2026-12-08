@@ -168,7 +168,8 @@ impl SrtlaRegistrationManager {
         true
     }
 
-    fn revoke_reg3_grant(&mut self, conn_id: u64) {
+    /// Cancel an outstanding REG3 grant, including when its socket is retired.
+    pub fn revoke_reg3_grant(&mut self, conn_id: u64) {
         self.awaiting_reg3.retain(|&id| id != conn_id);
     }
 
