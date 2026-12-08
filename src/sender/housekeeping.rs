@@ -148,9 +148,14 @@ pub async fn handle_housekeeping(
     // No registered uplink has heard the receiver for a while: ask it, beside
     // the keepalives above, whether it still knows the group.
     if let Some(check) = reg.group_check(connections, current_ms) {
-        for conn_id in &check.links {
-            if let Some(io) = conn_io.get(conn_id) {
-                let _ = io.send_control_padded(&check.request).await;
+        for &conn_id in &check.links {
+            let sent = match conn_io.get(&conn_id) {
+                Some(io) => io.send_control_padded(&check.request).await.is_ok(),
+                None => false,
+            };
+            if !sent {
+                debug!("group check REG2 not sent on uplink {conn_id:x}");
+                reg.group_check_not_sent(conn_id);
             }
         }
     }

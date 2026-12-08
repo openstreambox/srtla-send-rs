@@ -306,6 +306,23 @@ impl SrtlaRegistrationManager {
         })
     }
 
+    /// The receiver answered with something other than registration
+    /// traffic, so it knows the group and the round that asked is over. A
+    /// REG_NGP after this answers nothing of ours and cannot end the group.
+    /// Once the round has found the group gone, the other uplinks' REG_NGP
+    /// still belong to it and keep their place.
+    pub fn receiver_heard(&mut self) {
+        if !self.group_check_lost {
+            self.group_checks.clear();
+        }
+    }
+
+    /// The group check's REG2 did not leave on this uplink, so a REG_NGP on
+    /// it answers nothing that was asked.
+    pub fn group_check_not_sent(&mut self, conn_id: u64) {
+        self.group_checks.retain(|id| *id != conn_id);
+    }
+
     fn take_group_check(&mut self, conn_id: u64) -> bool {
         let Some(pos) = self.group_checks.iter().position(|&id| id == conn_id) else {
             return false;
@@ -370,6 +387,8 @@ impl SrtlaRegistrationManager {
                 // A registration in flight on this uplink owns the REG3.
                 if !self.awaiting_reg3.contains(&conn_id) && self.take_group_check(conn_id) {
                     debug!("uplink {:x}: the receiver still knows the group", conn_id);
+                    // One answer settles the round for every uplink.
+                    self.receiver_heard();
                     return Some(RegistrationEvent::GroupKept);
                 }
                 self.handle_reg3(conn_id).then_some(RegistrationEvent::Reg3)

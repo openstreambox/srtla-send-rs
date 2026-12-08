@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use srtla_core::registration::GROUP_CHECK_SILENCE_MS;
-use srtla_protocol::{RegPacket, SRTLA_ID_LEN, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG3};
+use srtla_protocol::{Keepalive, RegPacket, SRTLA_ID_LEN, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG3};
 use tokio::net::UdpSocket;
 
 use super::*;
@@ -264,4 +264,50 @@ async fn a_reg_ngp_no_check_asked_for_does_not_end_the_group() {
     assert_eq!(bond.registration_sends().await, Sends::new());
     assert_eq!(bond.fixture.reg.pending_reg2_conn(), None);
     assert!(bond.fixture.connections.iter().all(|conn| conn.connected));
+}
+
+#[tokio::test]
+async fn a_reg_ngp_after_the_receiver_is_heard_again_does_not_end_the_group() {
+    let mut bond = Bond::silent_for([2_500, 2_500]).await;
+    let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+    bond.tick(NOW).await;
+    let _ = bond.registration_sends().await;
+
+    // Traffic comes back on one link before the next tick. The round that
+    // asked is over on both, so a REG_NGP now answers nothing of ours.
+    bond.hears(1, &Keepalive::encode(NOW), NOW + 300).await;
+    assert!(!bond.fixture.reg.has_group_check(bond.id(0)));
+    bond.hears(0, &ngp, NOW + 400).await;
+
+    assert_eq!(bond.registration_sends().await, Sends::new());
+    assert_eq!(bond.fixture.reg.pending_reg2_conn(), None);
+    assert!(bond.fixture.connections.iter().all(|conn| conn.connected));
+}
+
+#[tokio::test]
+async fn a_reg_ngp_on_a_link_whose_check_did_not_leave_does_not_end_the_group() {
+    let mut bond = Bond::silent_for([2_500, 2_500]).await;
+    let group = bond.fixture.reg.current_group_reg2();
+    let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+    // Link 0 has no socket during the tick, so its check cannot leave.
+    let io = bond.fixture.conn_io.remove(&bond.id(0)).unwrap();
+    bond.tick(NOW).await;
+    bond.fixture.conn_io.insert(bond.id(0), io);
+    assert_eq!(
+        bond.registration_sends().await,
+        vec![(bond.source(1), group.to_vec())]
+    );
+    assert!(!bond.fixture.reg.has_group_check(bond.id(0)));
+
+    bond.hears(0, &ngp, NOW + 30).await;
+    assert_eq!(bond.registration_sends().await, Sends::new());
+    assert!(bond.fixture.connections.iter().all(|conn| conn.connected));
+
+    // The link that was asked still gets its answer.
+    bond.hears(1, &ngp, NOW + 40).await;
+    let sends = bond.registration_sends().await;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, bond.source(1));
+    assert!(RegPacket::is_reg1(&sends[0].1));
 }
