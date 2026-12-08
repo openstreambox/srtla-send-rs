@@ -1,10 +1,37 @@
 use std::fs;
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use srtla_protocol::SRTLA_TYPE_REG2;
 
 use super::fixture::{Fixture, IPV4, eventually};
+
+#[test]
+fn blocked_group_reg2_does_not_hold_a_ready_sibling_or_forwarding() {
+    let mut f = Fixture::spawn(true, "127.0.0.1\n127.0.0.2\n", &["blocked", "ready"]);
+    let reg1 = f.reg1();
+    let hold = f.path("pending-loopback-reg2");
+    fs::write(&hold, []).unwrap();
+    let group = f.reply_reg2(reg1);
+    eventually("first uplink REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made 127.0.0.1 REG2 pending")
+            .then_some(())
+    });
+
+    let start = Instant::now();
+    let ready_ip = Ipv4Addr::new(127, 0, 0, 2);
+    eprintln!("waiting up to 2 s for the ready uplink's REG2 with the first uplink still blocked");
+    let (_, ready) = f.recv_from(Duration::from_secs(2), |p, from| {
+        p == group && from.ip() == ready_ip
+    });
+    eprintln!("ready uplink REG2 arrived after {:?}", start.elapsed());
+    f.confirm(ready);
+    f.wait_stats(|s| s["active_links"] == 1 && s["links"][1]["connected"] == true);
+    f.data(1026, ready);
+    assert!(hold.exists());
+    f.shutdown();
+}
 
 fn first_join_preceding_log(f: &Fixture) -> String {
     // UDP may arrive before the sender finishes recording the attempt.

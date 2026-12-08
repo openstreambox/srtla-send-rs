@@ -305,7 +305,7 @@ pub(crate) async fn handle_uplink_packet_at(
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.send_control_padded(&*pkt).await
+                    && let Err(e) = io.try_send_reg1(&*pkt, packet.conn_id, reg, now_ms)
                 {
                     warn!(
                         "{}: failed to send immediate REG1: {e}",
