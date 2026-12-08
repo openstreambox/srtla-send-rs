@@ -94,6 +94,7 @@ pub(crate) async fn process_uplink_packet_at(
         }
 
         conn.note_packet_received(now);
+        reg.receiver_heard();
 
         if pt == SRT_TYPE_ACK {
             if let Some(ack) = ControlPacket::parse_srt_ack(data) {
