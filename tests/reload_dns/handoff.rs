@@ -3,7 +3,10 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use srtla_protocol::{Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG3};
+use srtla_protocol::{
+    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG2,
+    SRTLA_TYPE_REG3,
+};
 
 use super::fixture::{Fixture, IPV4, PAYLOAD};
 
@@ -195,4 +198,45 @@ fn remapped_reply_requires_a_fresh_keepalive_echo_on_the_staged_socket() {
         f.wait_stats(|s| s["session_bytes_sent"] == 4 * PAYLOAD)["total_links"],
         1
     );
+}
+
+#[test]
+fn a_reg3_to_a_refused_handoff_still_ends_the_group_check_round() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    f.go_silent();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+
+    // The next REG2 is the group check on the silent incumbent. It pauses the
+    // clock, so no tick sends another check or re-reads an interface until
+    // the REG_NGP below has been handled.
+    fs::write(f.path("freeze-clock"), []).unwrap();
+    let (check, from) = f.recv_from(Duration::from_secs(4), |p, from| {
+        from == old && p.starts_with(&srtla_protocol::SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    assert_eq!(check, group);
+    eprintln!("wire group check REG2 from {from}");
+
+    // The receiver answers the staged REG2 for this group, and the staged
+    // socket's interface goes away before the commit.
+    fs::write(f.path("iface-gone"), []).unwrap();
+    f.confirm(staged);
+    f.wait_log("staged socket's interface changed before commit");
+    fs::remove_file(f.path("iface-gone")).unwrap();
+
+    f.padded_reply(old, SRTLA_TYPE_REG_NGP);
+    f.wait_log("REG_NGP from uplink");
+    let log = f.log();
+    assert!(log.contains("fixture paused the housekeeping clock on incumbent REG2"));
+    assert!(
+        !log.contains("the receiver no longer knows the group"),
+        "a REG_NGP after the receiver answered the handoff's REG2 ended the group"
+    );
+    assert_eq!(log.matches("REG1 → uplink").count(), 1);
+
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+    f.keepalive_peer(old);
+    f.data(851, old);
 }

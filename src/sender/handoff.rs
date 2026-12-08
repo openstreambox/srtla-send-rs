@@ -171,6 +171,11 @@ impl Handoff {
         authority: (u64, u64, &mut SrtlaRegistrationManager),
     ) -> Result<()> {
         let (order, epoch, reg) = authority;
+        if epoch == self.epoch && self.request == reg.current_group_reg2() {
+            // The receiver answered this group's REG2, so it knows the group,
+            // whether or not the socket is admitted below.
+            reg.receiver_heard();
+        }
         ensure!(
             order == self.order && self.same_bond(live, epoch, reg),
             "handoff no longer describes the current reload or receiver"
