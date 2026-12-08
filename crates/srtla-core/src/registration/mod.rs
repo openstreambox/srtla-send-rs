@@ -526,6 +526,11 @@ impl SrtlaRegistrationManager {
 
         // Reset and recalculate - this is the authoritative count
         self.active_connections = new_count;
+        // The group has a registered link. Its REG3 wait must not carry over
+        // into a later recovery, even if the group is lost before the deadline.
+        if new_count > 0 && !self.group_registration_in_progress() && !self.is_probing() {
+            self.pending_timeout_at_ms = 0;
+        }
 
         // Snapshot the ids of the connected uplinks for the REG2 broadcast's
         // re-arm decision. Refreshed from the live slice every housekeeping
