@@ -1,4 +1,4 @@
-//! First sends for applied mapped additions, polled by the forwarding owner.
+//! First sends for applied additions, mapped or plain, polled by the forwarding owner.
 
 use std::future::{Future, pending, poll_fn};
 use std::io;

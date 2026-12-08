@@ -134,13 +134,14 @@
   applied by then. Adoption, not readiness, fences older work. A rejected read
   cannot replay configured rows on a mapped bond; a coherent replacement only
   commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
-  SIGHUP is upstream's best-effort reload plus the guard below.
-- An applied mapped reload that keeps a usable uplink in the established group
-  starts that group's REG2 on each new socket at apply time, without waiting
-  for a housekeeping refresh or blocking forwarding on writability. Pending
-  sends are bounded and apply only to the same map, group and socket. A staged
-  handoff's other replacements start the same way once the first one commits.
-  Initial group registration and normal retries keep their existing send paths.
+  SIGHUP is upstream's best-effort reload plus the join and the guard below.
+- An applied reload, mapped or plain, that keeps a usable uplink in the
+  established group starts that group's REG2 on each new socket at apply time,
+  without waiting for a housekeeping refresh or blocking forwarding on
+  writability. Pending sends are bounded and apply only to the same adopted
+  read, group and socket. A staged handoff's other replacements start the same
+  way once the first one commits. Initial group registration and normal retries
+  keep their existing send paths.
 - A mapped reload that drops a registered link waits for a staged replacement to
   register or a kept link to echo a keepalive sent after the request, else it is refused
   (ADR-003 §6).

@@ -543,6 +543,26 @@ pub async fn run_sender_with_receiver(
         }};
     }
 
+    // An applied reload, mapped or plain: each socket it added asks to join
+    // the live group now, not at the end of its startup grace.
+    #[cfg(unix)]
+    macro_rules! commit_reload_and_join {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let staged = $staged;
+            let added: SmallVec<_, 4> = staged
+                .iter()
+                .flatten()
+                .map(|(conn, _)| conn.conn_id)
+                .collect();
+            commit_reload!($plan, staged, $update);
+            reload_join = reload_join::ReloadJoin::start(
+                &added,
+                (&connections, &conn_io),
+                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+            );
+        }};
+    }
+
     #[cfg(unix)]
     macro_rules! resend_leaving_packets {
         ($held:expr, $limit:expr, $message:literal) => {{
@@ -638,11 +658,6 @@ pub async fn run_sender_with_receiver(
             let plan = $plan;
             let mut staged = $staged;
             let mut update = $update;
-            let added: SmallVec<_, 4> = staged
-                .iter()
-                .flatten()
-                .map(|(conn, _)| conn.conn_id)
-                .collect();
             let protect_incumbent = plan.needs_handoff(&connections, &conn_io);
             repair_mapped_removal!(&plan, &mut update.repair_budget, $proof_after);
             let live_survivor = plan.has_live_survivor(&connections, &conn_io, $proof_after);
@@ -674,12 +689,7 @@ pub async fn run_sender_with_receiver(
                 warn!("mapped reload refused: survivor failed while sending repairs");
                 link_source.admission_failed();
             } else {
-                commit_reload!(plan, staged, Some(update));
-                reload_join = reload_join::ReloadJoin::start(
-                    &added,
-                    (&connections, &conn_io),
-                    (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                );
+                commit_reload_and_join!(plan, staged, Some(update));
             }
         }};
     }
@@ -752,7 +762,7 @@ pub async fn run_sender_with_receiver(
                 }
                 update => {
                     let staged = connections::stage_best_effort(staged);
-                    commit_reload!(plan, staged, update);
+                    commit_reload_and_join!(plan, staged, update);
                 }
             }
         }};

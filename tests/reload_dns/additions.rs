@@ -69,6 +69,49 @@ fn applied_mapped_addition_joins_live_group_before_housekeeping_retry() {
 }
 
 #[test]
+fn applied_plain_addition_joins_live_group_before_housekeeping_retry() {
+    let mut f = Fixture::start(false, IPV4, None);
+    let (old, group) = f.register_group();
+    f.data(1001, old);
+
+    f.write_ips("127.0.0.1\n127.0.0.2\n");
+    f.hup();
+    let (first, new) = f.recv_from(Duration::from_secs(8), |packet, peer| {
+        if peer == old {
+            assert!(!packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes()));
+        }
+        peer.ip() == Ipv4Addr::new(127, 0, 0, 2)
+    });
+    assert_eq!(
+        first, group,
+        "first datagram must be REG2 for the live group"
+    );
+    let before_first_request = first_join_preceding_log(&f);
+    assert!(
+        !before_first_request.contains("initial registration timed out; retrying"),
+        "first REG2 on the added socket came from housekeeping retry, not the applied reload"
+    );
+
+    // Withhold REG3 until we've observed data on the original source tuple.
+    f.data(1002, old);
+    f.confirm(new);
+    let joined = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(
+        f.log()
+            .split_once("connection changes applied successfully")
+            .unwrap()
+            .1
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        1,
+        "reload must not send duplicate join requests"
+    );
+    assert_eq!(joined["links"][1]["connected"], true);
+    assert_eq!(joined["bind_map_status"]["state"], "absent");
+    f.shutdown();
+}
+
+#[test]
 fn mapped_addition_before_a_live_group_waits_for_initial_registration() {
     let mut f = Fixture::start(true, IPV4, Some("incumbent"));
     let reg1 = f.reg1();
