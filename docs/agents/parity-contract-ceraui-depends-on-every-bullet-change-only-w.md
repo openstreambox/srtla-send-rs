@@ -123,8 +123,9 @@
 - An applied reload, mapped or plain, that keeps a usable uplink in the
   established group starts that group's REG2 on each new socket at apply time,
   without waiting for a housekeeping refresh or blocking forwarding on
-  writability. Pending sends are bounded and apply only to the same adopted
-  read, group and socket. Initial
+  writability. Pending sends are bounded and apply only to the same group and
+  socket, and only until a newer read: an adopted pair read under `--bind-map`,
+  a valid IP list without it. Initial
   group registration, staged handoff and normal retries keep their existing
   send paths.
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no

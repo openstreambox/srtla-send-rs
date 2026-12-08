@@ -786,6 +786,12 @@ pub async fn run_sender_with_config(
                             );
                         }
                         reload_dns.supersede();
+                        // A newer list fences a join that has not sent yet, as
+                        // an adopted mapped read does through its order: the
+                        // uplink it was for may not be on this list.
+                        if reload_join.take().is_some() {
+                            debug!("newer IP list read cancels the pending reload join");
+                        }
                         pending_changes = Some(specs_from_ips(&ips, &weights));
                         info!(
                             "uplink IP changes queued for next processing cycle: {}",
