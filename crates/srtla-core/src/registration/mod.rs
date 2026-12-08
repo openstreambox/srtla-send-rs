@@ -109,6 +109,8 @@ pub struct SrtlaRegistrationManager {
     group_check_lost: bool,
     group_loss_epoch: u64,
     group_recovery: Option<GroupRecovery>,
+    /// An admitted REG3 can precede the next active-connection snapshot.
+    reg3_since_snapshot: bool,
     out_of_phase: OutOfPhaseCounters,
     /// The receiver has answered REG3 to the current `srtla_id`, so a REG2
     /// with it joins an existing group. Cleared when a re-home discards the
@@ -146,6 +148,7 @@ impl SrtlaRegistrationManager {
             group_check_lost: false,
             group_loss_epoch: 0,
             group_recovery: None,
+            reg3_since_snapshot: false,
             out_of_phase: OutOfPhaseCounters::default(),
             group_admitted: false,
         }
@@ -193,6 +196,7 @@ impl SrtlaRegistrationManager {
         self.group_check_lost = false;
         self.group_recovery = None;
         self.group_admitted = false;
+        self.reg3_since_snapshot = false;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -578,6 +582,7 @@ impl SrtlaRegistrationManager {
         // join. A later reply to the old group's REG2 must not start another
         // group while the broadcast is queued or the REG3 wait is still open.
         if self.active_connections == 0
+            && !self.reg3_since_snapshot
             && !self.group_registration_in_progress()
             && now_ms >= self.pending_timeout_at_ms
         {
@@ -672,6 +677,10 @@ impl SrtlaRegistrationManager {
         }
         self.has_connected = true;
         self.group_admitted = true;
+        self.reg3_since_snapshot = true;
+        if !self.group_registration_in_progress() && !self.is_probing() {
+            self.pending_timeout_at_ms = 0;
+        }
         true
     }
 
@@ -773,6 +782,7 @@ impl SrtlaRegistrationManager {
 
         // Reset and recalculate - this is the authoritative count
         self.active_connections = new_count;
+        self.reg3_since_snapshot = false;
         // The group has a registered link. Its REG3 wait must not carry over
         // into a later recovery, even if the group is lost before the deadline.
         if new_count > 0 && !self.group_registration_in_progress() && !self.is_probing() {
