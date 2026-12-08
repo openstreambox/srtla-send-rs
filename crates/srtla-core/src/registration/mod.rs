@@ -463,8 +463,22 @@ impl SrtlaRegistrationManager {
             }
         }
 
+        // After the REG3 wait, try the existing group once more on the
+        // current sockets. Reconnect backoff can otherwise leave no REG2
+        // in flight to elicit a fresh REG_NGP once it can be acted on.
+        if self.active_connections == 0
+            && !self.group_registration_in_progress()
+            && !self.is_probing()
+            && self.pending_timeout_at_ms != 0
+            && now >= self.pending_timeout_at_ms
+        {
+            self.pending_timeout_at_ms = 0;
+            self.broadcast_reg2_pending = true;
+        }
+
         // The shell sends this when the receiver's REG2 arrives. A broadcast
         // still pending here was not taken then, and goes out with this tick.
+        // So does the join retry above.
         sends.broadcast_reg2 = self.take_reg2_broadcast(connections);
 
         sends
