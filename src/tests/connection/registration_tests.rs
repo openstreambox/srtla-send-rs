@@ -40,6 +40,41 @@ mod tests {
     }
 
     #[test]
+    fn recovery_ngp_after_the_first_reg2_does_not_start_a_second_group() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        let first = 1;
+        let second = 2;
+        let start = 10_000;
+
+        reg.process_registration_packet(first, &ngp, start);
+        assert!(reg.reg1_if_ngp_immediate(first, start).is_some());
+
+        let mut group = reg.srtla_id;
+        group[SRTLA_ID_LEN / 2..].fill(0x5a);
+        let group_reg2 = RegPacket::reg2(&group);
+        reg.process_registration_packet(first, &group_reg2, start + 4);
+
+        reg.process_registration_packet(second, &ngp, start + 9);
+        assert!(
+            reg.reg1_if_ngp_immediate(second, start + 9).is_none(),
+            "a delayed REG_NGP must not start another group after REG2 was accepted"
+        );
+
+        let sends = reg.reg_driver_pending_sends(&[], start + 1_000);
+        assert!(sends.reg1.is_none());
+        assert_eq!(sends.broadcast_reg2, Some(group_reg2));
+
+        let deadline = start + 4 + REG3_TIMEOUT * 1_000;
+        reg.process_registration_packet(second, &ngp, deadline - 1);
+        assert!(reg.reg1_if_ngp_immediate(second, deadline - 1).is_none());
+
+        // No REG3 arrived. A fresh REG_NGP can drive recovery after the wait.
+        reg.process_registration_packet(second, &ngp, deadline);
+        assert!(reg.reg1_if_ngp_immediate(second, deadline).is_some());
+    }
+
+    #[test]
     fn test_reg2_handling() {
         let mut reg = SrtlaRegistrationManager::new();
 
