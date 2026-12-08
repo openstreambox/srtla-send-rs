@@ -145,6 +145,16 @@ pub async fn handle_housekeeping(
         }
     }
 
+    // No registered uplink has heard the receiver for a while: ask it, beside
+    // the keepalives above, whether it still knows the group.
+    if let Some(check) = reg.group_check(connections, current_ms) {
+        for conn_id in &check.links {
+            if let Some(io) = conn_io.get(conn_id) {
+                let _ = io.send_control_padded(&check.request).await;
+            }
+        }
+    }
+
     // Update active connections count (matches C implementation behavior)
     // C code resets active_connections=0 then counts non-timed-out connections
     reg.update_active_connections(connections);
@@ -291,6 +301,8 @@ mod tests {
         create_test_conn_io_map, create_test_connection, create_test_connections,
     };
 
+    #[cfg(target_os = "linux")]
+    mod group_check;
     #[cfg(target_os = "linux")]
     mod rebind;
 
