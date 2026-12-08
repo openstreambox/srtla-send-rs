@@ -119,11 +119,12 @@
   applied by then. Adoption, not readiness, fences older work. A rejected read
   cannot replay configured rows on a mapped bond; a coherent replacement only
   commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
-  SIGHUP is upstream's best-effort reload plus the guard below.
-- An applied mapped reload that keeps a usable uplink in the established group
-  starts that group's REG2 on each new socket at apply time, without waiting
-  for a housekeeping refresh or blocking forwarding on writability. Pending
-  sends are bounded and apply only to the same map, group and socket. Initial
+  SIGHUP is upstream's best-effort reload plus the join and the guard below.
+- An applied reload, mapped or plain, that keeps a usable uplink in the
+  established group starts that group's REG2 on each new socket at apply time,
+  without waiting for a housekeeping refresh or blocking forwarding on
+  writability. Pending sends are bounded and apply only to the same adopted
+  read, group and socket. Initial
   group registration, staged handoff and normal retries keep their existing
   send paths.
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
