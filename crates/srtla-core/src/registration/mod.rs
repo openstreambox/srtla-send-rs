@@ -312,7 +312,20 @@ impl SrtlaRegistrationManager {
             }
         }
 
-        // If flagged by REG2 reception, broadcast REG2 once to all uplinks
+        // After the REG3 wait, try the existing group once more on the
+        // current sockets. Reconnect backoff can otherwise leave no REG2
+        // in flight to elicit a fresh REG_NGP once it can be acted on.
+        if self.active_connections == 0
+            && !self.group_registration_in_progress()
+            && !self.is_probing()
+            && self.pending_timeout_at_ms != 0
+            && now >= self.pending_timeout_at_ms
+        {
+            self.pending_timeout_at_ms = 0;
+            self.broadcast_reg2_pending = true;
+        }
+
+        // Broadcast REG2 on acceptance of the group ID or a join retry.
         if self.broadcast_reg2_pending {
             let pkt = self.current_group_reg2();
             info!(
