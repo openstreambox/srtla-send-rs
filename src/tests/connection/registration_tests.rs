@@ -1434,4 +1434,96 @@ mod tests {
         ));
         assert!(still_registered(&reg));
     }
+
+    #[tokio::test]
+    async fn reg_ngp_after_the_receiver_is_heard_does_not_end_the_group() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        reg.receiver_heard();
+        assert!(ids.iter().all(|&id| !reg.has_group_check(id)));
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT + 300),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert_eq!(reg.active_connections(), 2);
+        assert_eq!(reg.reg1_target_conn(), None);
+    }
+
+    #[tokio::test]
+    async fn reg3_to_a_group_check_settles_the_round_on_every_uplink() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &SRTLA_TYPE_REG3.to_be_bytes(), CHECK_AT + 20),
+            Some(RegistrationEvent::GroupKept)
+        ));
+        assert!(matches!(
+            reg.process_registration_packet(
+                ids[1],
+                &SRTLA_TYPE_REG_NGP.to_be_bytes(),
+                CHECK_AT + 25
+            ),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert_eq!(reg.active_connections(), 2);
+        assert_eq!(reg.reg1_target_conn(), None);
+    }
+
+    #[tokio::test]
+    async fn reg_ngp_on_an_uplink_whose_check_was_not_sent_does_not_end_the_group() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        reg.group_check_not_sent(ids[0]);
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT + 20),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert_eq!(reg.active_connections(), 2);
+        assert!(matches!(
+            reg.process_registration_packet(ids[1], &ngp, CHECK_AT + 25),
+            Some(RegistrationEvent::GroupLost)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lost_group_keeps_the_other_answers_of_its_round() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        assert!(matches!(
+            reg.process_registration_packet(ids[1], &ngp, CHECK_AT + 20),
+            Some(RegistrationEvent::GroupLost)
+        ));
+        let reg1 = reg.reg1_if_ngp_immediate(ids[1], CHECK_AT + 20).unwrap();
+        // The receiver names the new group before the other uplink's answer
+        // to the same round arrives, and a late packet of the old group comes
+        // in between.
+        let mut id = [0; SRTLA_ID_LEN];
+        id.copy_from_slice(&reg1[2..2 + SRTLA_ID_LEN]);
+        id[SRTLA_ID_LEN / 2..].fill(0xcd);
+        assert!(matches!(
+            reg.process_registration_packet(ids[1], &RegPacket::reg2(&id), CHECK_AT + 25),
+            Some(RegistrationEvent::Reg2)
+        ));
+        assert_eq!(reg.pending_reg2_conn(), None);
+        reg.receiver_heard();
+
+        // That answer still belongs to the round and starts nothing.
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT + 30),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert!(reg.reg1_if_ngp_immediate(ids[0], CHECK_AT + 30).is_none());
+        assert_eq!(reg.reg1_target_conn(), None);
+    }
 }

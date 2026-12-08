@@ -307,17 +307,36 @@ fn a_sender_registers_again_soon_after_the_receiver_forgets_the_group() {
     let reg1 = receiver
         .first_reg1_since(forgotten)
         .expect("a new group starts with REG1");
+    let registered = forgotten.elapsed();
+
+    // The receiver counts a source once it has answered it; the sender counts
+    // an uplink once it has taken the REG3. Payload goes out only on uplinks
+    // the sender counts, so payload in the new group is the sender's side.
+    let carried = receiver.data_packets();
+    assert!(
+        wait_for(REGISTERS_AGAIN_WITHIN, || {
+            inject(&encoder, srt_port, seq);
+            seq += 20;
+            receiver.data_packets() > carried
+        }),
+        "the sender must carry payload in the new group"
+    );
+
     let unknown = receiver.reg2_seen().1 - at_start.1;
     println!(
-        "REG1 {:?} after the loss, both uplinks registered {:?} after it, {unknown} REG2 for the \
-         lost group",
+        "REG1 {:?} after the loss, both uplinks registered {registered:?} after it, payload again \
+         {:?} after it, {unknown} REG2 for the lost group",
         reg1 - forgotten,
         forgotten.elapsed()
     );
-    // One check per uplink found the loss. A second round may be on the wire
-    // before the first answer is read, never more.
+    // The checks found the loss, and no faster than once per housekeeping
+    // tick and uplink: the cadence itself is pinned with a controlled clock in
+    // the housekeeping tests. This bound only catches a flood, and grows with
+    // the time a busy host took to answer.
+    let ticks = (reg1 - forgotten).as_millis() as usize / 500 + 2;
     assert!(
-        (1..=4).contains(&unknown),
-        "{unknown} REG2 for the lost group"
+        (1..=2 * ticks).contains(&unknown),
+        "{unknown} REG2 for the lost group in {:?}",
+        reg1 - forgotten
     );
 }

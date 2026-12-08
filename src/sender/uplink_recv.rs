@@ -103,6 +103,7 @@ pub(crate) async fn process_uplink_packet_at(
             incoming.keepalive_send = Some(conn.keepalive_packet(now));
         }
         conn.note_packet_received(now);
+        reg.receiver_heard();
 
         if pt == SRT_TYPE_ACK {
             conn.note_srt_ack_rx(now);
