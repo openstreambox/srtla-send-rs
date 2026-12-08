@@ -349,13 +349,19 @@ impl SrtlaRegistrationManager {
             return;
         }
 
-        if self.active_connections == 0 && self.pending_reg2_conn.is_none() {
+        // Accepting REG2 clears pending_reg2_conn before the uplinks can
+        // join. A later reply to the old group's REG2 must not start another
+        // group while the broadcast is queued or the REG3 wait is still open.
+        if self.active_connections == 0
+            && !self.group_registration_in_progress()
+            && now_ms >= self.pending_timeout_at_ms
+        {
             debug!("REG_NGP from uplink {:x} accepted as REG1 target", conn_id);
             self.reg1_target_conn = Some(conn_id);
             self.reg1_next_send_at_ms = now_ms;
         } else {
             debug!(
-                "REG_NGP from uplink {:x} ignored (active connections present or pending)",
+                "REG_NGP from uplink {:x} ignored (active connections or registration in progress)",
                 conn_id
             );
         }
