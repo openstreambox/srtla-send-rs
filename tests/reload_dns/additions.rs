@@ -112,6 +112,31 @@ fn applied_plain_addition_joins_live_group_before_housekeeping_retry() {
 }
 
 #[test]
+fn a_newer_plain_list_fences_a_join_that_has_not_sent() {
+    let mut f = Fixture::start(false, IPV4, None);
+    let (old, _group) = f.register_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_ips("127.0.0.1\n::1\n");
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    eventually("IPv6 REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made IPv6 REG2 pending")
+            .then_some(())
+    });
+
+    // The next list drops the uplink whose join is still waiting to send.
+    f.write_ips("127.0.0.1\n");
+    f.hup();
+    f.wait_log("newer IP list read cancels the pending reload join");
+    fs::remove_file(f.path("pending-v6-reg2")).unwrap();
+    f.data(1012, old);
+    f.expect_no_ipv6();
+    f.shutdown();
+}
+
+#[test]
 fn mapped_addition_before_a_live_group_waits_for_initial_registration() {
     let mut f = Fixture::start(true, IPV4, Some("incumbent"));
     let reg1 = f.reg1();

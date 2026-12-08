@@ -138,10 +138,11 @@
 - An applied reload, mapped or plain, that keeps a usable uplink in the
   established group starts that group's REG2 on each new socket at apply time,
   without waiting for a housekeeping refresh or blocking forwarding on
-  writability. Pending sends are bounded and apply only to the same adopted
-  read, group and socket. A staged handoff's other replacements start the same
-  way once the first one commits. Initial group registration and normal retries
-  keep their existing send paths.
+  writability. Pending sends are bounded and apply only to the same group and
+  socket, and only until a newer read: an adopted pair read under `--bind-map`,
+  a valid IP list without it. A staged handoff's other replacements start the
+  same way once the first one commits. Initial group registration and normal
+  retries keep their existing send paths.
 - A mapped reload that drops a registered link waits for a staged replacement to
   register or a kept link to echo a keepalive sent after the request, else it is refused
   (ADR-003 §6).

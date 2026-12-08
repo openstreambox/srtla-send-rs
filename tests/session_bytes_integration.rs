@@ -44,6 +44,10 @@ const INJECT_BATCH: u32 = 200;
 const INJECT_SEQ_BASE: u32 = 1_000;
 /// The source a reload swaps in. The receiver can withhold its REG3.
 const REPLACEMENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+/// From the replacement's REG2 to the reorder seen in the stats: one
+/// housekeeping tick and scheduling headroom, leaving 1.5 s of the sender's
+/// 5 s startup grace for the delayed REG3 to be read.
+const REORDER_WITHIN_GRACE: Duration = Duration::from_millis(3_500);
 
 // ---- A minimal SRTLA receiver ----------------------------------------------
 
@@ -465,6 +469,11 @@ fn reloaded_link_joins_promptly_after_reordering_during_registration() {
         .registrations
         .recv_timeout(Duration::from_secs(3))
         .expect("replacement must send REG2 before the startup grace expires");
+    // The replacement's startup grace began when its socket was made, just
+    // before this REG2, and the sender holds no test clock. The reorder and
+    // the REG3 below have to fit in it: once it ends, housekeeping replaces
+    // the socket and the handshake cannot finish on the one that asked.
+    let reorder_by = Instant::now() + REORDER_WITHIN_GRACE;
     assert_eq!(
         replacement.ip(),
         REPLACEMENT_IP,
@@ -477,7 +486,7 @@ fn reloaded_link_joins_promptly_after_reordering_during_registration() {
 
     std::fs::write(&ips, "127.0.0.3\n127.0.0.1\n").expect("move replacement to first slot");
     sender.sighup();
-    wait_for(Duration::from_secs(3), || {
+    wait_for(reorder_by.saturating_duration_since(Instant::now()), || {
         let snapshot = read_stats(&stats)?;
         let rows = snapshot["connections"].as_array()?;
         // REG3 is still withheld. The inactive row can move to slot 0 only
@@ -487,7 +496,12 @@ fn reloaded_link_joins_promptly_after_reordering_during_registration() {
             && rows[1]["weight_percent"].as_u64()? > 0)
             .then_some(())
     })
-    .expect("reorder must move the unregistered socket to the first slot");
+    .unwrap_or_else(|| {
+        panic!(
+            "reorder must move the unregistered socket to the first slot within \
+             {REORDER_WITHIN_GRACE:?} of its REG2, inside its startup grace"
+        )
+    });
     assert!(receiver.replacement_keepalives.try_recv().is_err());
 
     receiver
@@ -500,7 +514,8 @@ fn reloaded_link_joins_promptly_after_reordering_during_registration() {
             .recv_timeout(Duration::from_secs(2))
             .expect("replacement must send keepalive after accepting delayed REG3"),
         replacement,
-        "the same socket must complete its original handshake",
+        "the same socket must complete its original handshake (a keepalive from another port \
+         means the startup grace ran out and housekeeping replaced the socket)",
     );
     assert_eq!(
         receiver.all_reg2.try_iter().collect::<Vec<_>>(),
