@@ -1316,7 +1316,7 @@ mod tests {
         let io = conn_io_to(recv_addr);
 
         let tiny = [0x90u8, 0x00];
-        io.send_control_padded(&tiny).await.unwrap();
+        io.try_send_control_padded(&tiny).unwrap();
 
         let mut buf = [0xffu8; 64];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
@@ -1335,7 +1335,7 @@ mod tests {
         );
 
         let big = [0xabu8; 40];
-        io.send_control_padded(&big).await.unwrap();
+        io.try_send_control_padded(&big).unwrap();
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
             .await
             .expect("passthrough control packet not received")

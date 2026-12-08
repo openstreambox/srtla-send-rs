@@ -124,7 +124,8 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
     assert_eq!(
         bond.reg
             .reg_driver_pending_sends(&bond.connections, now)
-            .broadcast_reg2,
+            .broadcast_reg2
+            .map(|b| b.packet),
         Some(group_reg2)
     );
     for conn in &mut bond.connections {

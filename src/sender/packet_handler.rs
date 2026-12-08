@@ -13,6 +13,7 @@ use tracing::{debug, info, trace, warn};
 use super::client_dedup::ClientDedup;
 use super::client_pin::{ClientPin, ClientVerdict};
 use super::connections::recover_connection;
+use super::housekeeping::broadcast_reg2;
 use super::no_link_log::{NoLinkLog, log_event};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnIoMap, UplinkPacket};
@@ -315,7 +316,7 @@ pub(crate) async fn handle_uplink_packet_at(
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.send_control_padded(&*pkt).await
+                    && let Err(e) = io.try_send_reg1(&*pkt, packet.conn_id, reg, now_ms)
                 {
                     warn!(
                         "{}: failed to send immediate REG1: {e}",
@@ -324,7 +325,7 @@ pub(crate) async fn handle_uplink_packet_at(
                 }
                 if let Some(ka) = incoming.keepalive_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.send_control_padded(&ka).await
+                    && let Err(e) = io.try_send_control_padded(&ka)
                 {
                     debug!(
                         "{}: failed to send the wake keepalive: {e}",
@@ -344,14 +345,8 @@ pub(crate) async fn handle_uplink_packet_at(
                 // not at the next housekeeping tick.
                 if incoming.reg2_accepted {
                     reg.update_active_connections(connections);
-                    if let Some(pkt) = reg.take_reg2_broadcast(connections) {
-                        for conn in connections.iter() {
-                            if let Some(io) = conn_io.get(&conn.conn_id)
-                                && let Err(e) = io.send_control_padded(&pkt).await
-                            {
-                                warn!("{}: failed to send REG2: {e}", conn.label);
-                            }
-                        }
+                    if let Some(broadcast) = reg.take_reg2_broadcast(connections) {
+                        broadcast_reg2(connections, conn_io, reg, &broadcast);
                     }
                 }
                 // The SRT peer told us how deep its receive buffer is. That is
@@ -1169,7 +1164,7 @@ mod tests {
             &mut ClientDedup::new(),
             None,
             &UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            &SequenceTracker::new(),
+            &mut SequenceTracker::new(),
             &config.snapshot(),
             &config,
             now + 1_005,

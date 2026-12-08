@@ -61,7 +61,15 @@ pub struct RegDriverSends {
     /// REG1 to a single target uplink: `(conn_id, packet)`.
     pub reg1: Option<(u64, [u8; SRTLA_TYPE_REG1_LEN])>,
     /// REG2 to broadcast to every uplink.
-    pub broadcast_reg2: Option<[u8; SRTLA_TYPE_REG2_LEN]>,
+    pub broadcast_reg2: Option<Reg2Broadcast>,
+}
+
+/// A REG2 for every uplink, with the REG3 grants that taking it created.
+#[derive(Debug)]
+pub struct Reg2Broadcast {
+    pub packet: [u8; SRTLA_TYPE_REG2_LEN],
+    /// Excludes a grant that an earlier REG2 is still using.
+    new_reg3_grants: SmallVec<u64, 4>,
 }
 
 /// The exchange started by a checked group loss. A retry of REG1 must
@@ -213,10 +221,12 @@ impl SrtlaRegistrationManager {
     /// handshake window — deliberately the liveness-safe direction: over-arming
     /// can only admit a REG3 for an uplink we did try to register, whereas
     /// under-arming would silently refuse a legitimate registration.
-    fn arm_reg3_grant(&mut self, conn_id: u64) {
-        if !self.awaiting_reg3.contains(&conn_id) {
-            self.awaiting_reg3.push(conn_id);
+    fn arm_reg3_grant(&mut self, conn_id: u64) -> bool {
+        if self.awaiting_reg3.contains(&conn_id) {
+            return false;
         }
+        self.awaiting_reg3.push(conn_id);
+        true
     }
 
     fn revoke_reg3_grant(&mut self, conn_id: u64) {
@@ -241,6 +251,16 @@ impl SrtlaRegistrationManager {
         // Allow the driver to retry at a 1s cadence while waiting on REG2
         self.reg1_next_send_at_ms = now + 1000;
         pkt
+    }
+
+    /// A blocked REG1 starts no reply wait. Keep its target for the next tick.
+    pub fn reg1_not_sent(&mut self, conn_id: u64, now: u64) {
+        if self.pending_reg2_conn == Some(conn_id) {
+            self.pending_reg2_conn = None;
+            self.pending_timeout_at_ms = 0;
+            // A reconnect send and the driver can run in the same tick.
+            self.reg1_next_send_at_ms = now.saturating_add(1);
+        }
     }
 
     /// Build a REG2 packet from the current SRTLA id and arm this uplink's
@@ -501,11 +521,12 @@ impl SrtlaRegistrationManager {
     pub fn take_reg2_broadcast(
         &mut self,
         connections: &[SrtlaConnection],
-    ) -> Option<[u8; SRTLA_TYPE_REG2_LEN]> {
+    ) -> Option<Reg2Broadcast> {
         if !self.broadcast_reg2_pending {
             return None;
         }
         let pkt = self.current_group_reg2();
+        let mut new_reg3_grants = SmallVec::new();
         info!(
             "broadcast REG2 to {} uplinks ({} bytes)",
             connections.len(),
@@ -525,10 +546,23 @@ impl SrtlaRegistrationManager {
                 );
                 continue;
             }
-            self.arm_reg3_grant(conn.conn_id);
+            if self.arm_reg3_grant(conn.conn_id) {
+                new_reg3_grants.push(conn.conn_id);
+            }
         }
         self.broadcast_reg2_pending = false;
-        Some(pkt)
+        Some(Reg2Broadcast {
+            packet: pkt,
+            new_reg3_grants,
+        })
+    }
+
+    /// Undo this broadcast's grant for a datagram that was not sent, while
+    /// preserving any grant that an earlier REG2 is still using.
+    pub fn broadcast_reg2_not_sent(&mut self, broadcast: &Reg2Broadcast, conn_id: u64) {
+        if broadcast.new_reg3_grants.contains(&conn_id) {
+            self.revoke_reg3_grant(conn_id);
+        }
     }
 
     /// Returns `true` when this REG_NGP answers a group check and ends the
@@ -974,7 +1008,67 @@ impl SrtlaRegistrationManager {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
     use super::*;
+
+    #[test]
+    fn unsent_reg1_keeps_the_target_without_waiting_for_a_reply() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let now = 1_000;
+        let _ = reg.build_reg1_for(7, now);
+        reg.reg1_not_sent(7, now);
+
+        assert_eq!(reg.pending_reg2_conn(), None);
+        assert!(reg.reg_driver_pending_sends(&[], now).reg1.is_none());
+        let sends = reg.reg_driver_pending_sends(&[], now + 1_000);
+        assert_eq!(sends.reg1.map(|(id, _)| id), Some(7));
+    }
+
+    #[test]
+    fn unsent_reg2_rolls_back_only_the_grant_created_by_this_broadcast() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let now = 1_000;
+        let links = [7, 8, 9].map(|id| {
+            SrtlaConnection::new_registering(
+                id,
+                id.to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+        });
+        reg.arm_reg3_grant(8);
+        reg.broadcast_reg2_pending = true;
+        let sends = reg.reg_driver_pending_sends(&links, now);
+        let broadcast = sends.broadcast_reg2.expect("a REG2 broadcast");
+        assert!([7, 8, 9].iter().all(|id| reg.awaiting_reg3.contains(id)));
+
+        reg.broadcast_reg2_not_sent(&broadcast, 7);
+        reg.broadcast_reg2_not_sent(&broadcast, 8);
+        assert_eq!(reg.awaiting_reg3.as_slice(), &[8, 9]);
+    }
+
+    #[test]
+    fn unsent_probe_cannot_supply_an_rtt_or_hold_the_probe_round() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let now = 1_000;
+        let mut links = [7, 8].map(|id| {
+            SrtlaConnection::new_registering(
+                id,
+                id.to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+        });
+        assert_eq!(reg.start_probing(&mut links, now).len(), 2);
+        reg.probe_not_sent(7);
+        reg.handle_probe_response(7, now + 5);
+        assert!(!reg.check_probing_complete(now + 5));
+
+        reg.handle_probe_response(8, now + 10);
+        assert!(reg.check_probing_complete(now + 10));
+        assert_eq!(reg.selected_conn_id(), Some(8));
+    }
 
     #[test]
     fn forget_connections_drops_only_removed_ids() {

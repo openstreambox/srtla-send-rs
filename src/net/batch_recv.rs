@@ -185,14 +185,12 @@ mod unix_impl {
             Ok(n)
         }
 
-        /// Try to send data without blocking.
-        ///
-        /// Returns WouldBlock if the socket is not ready.
-        #[allow(dead_code)]
+        /// Attempt one datagram on the nonblocking socket. The syscall can
+        /// succeed before Tokio has delivered the first writable notification.
         pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_io(Interest::WRITABLE, || {
-                SockRef::from(&self.inner).send_to(buf, &self.peer)
-            })
+            let n = SockRef::from(&self.inner).send_to(buf, &self.peer)?;
+            self.record_sent();
+            Ok(n)
         }
 
         /// Send several datagrams to the peer in one `sendmmsg` syscall.
@@ -836,7 +834,7 @@ mod fallback_impl {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use socket2::Socket;
+    use socket2::{SockRef, Socket};
     use srtla_core::utils::now_ms;
     use tokio::net::UdpSocket;
 
@@ -936,10 +934,11 @@ mod fallback_impl {
             Ok(sent)
         }
 
-        /// Try to send data without blocking.
-        #[allow(dead_code)]
+        /// Attempt one datagram without waiting for a writable notification.
         pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_send_to(buf, self.peer)
+            let n = SockRef::from(&self.inner).send_to(buf, &self.peer.into())?;
+            self.record_sent();
+            Ok(n)
         }
 
         /// Try to receive data without blocking.

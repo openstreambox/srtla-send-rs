@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 
 use anyhow::{Result, anyhow};
 use smallvec::SmallVec;
 use srtla_core::connection::SrtlaConnection;
-use srtla_core::registration::SrtlaRegistrationManager;
+use srtla_core::registration::{Reg2Broadcast, SrtlaRegistrationManager};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
@@ -85,7 +86,7 @@ pub async fn handle_housekeeping(
                 TickFlow::Continue => {}
                 TickFlow::Skip => continue,
                 TickFlow::Rebound => {
-                    register_recovering_link(conn, Some(io), reg, current_ms).await;
+                    register_recovering_link(conn, Some(io), reg, current_ms);
                     continue;
                 }
             }
@@ -127,7 +128,7 @@ pub async fn handle_housekeeping(
                     }
                 }
 
-                register_recovering_link(conn, conn_io.get(&conn.conn_id), reg, current_ms).await;
+                register_recovering_link(conn, conn_io.get(&conn.conn_id), reg, current_ms);
             } else {
                 debug!("{} timed out but in retry interval", conn.label);
             }
@@ -137,7 +138,7 @@ pub async fn handle_housekeeping(
         if let Some(ka) = conn.housekeeping_tick(classic, current_ms)
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            let _ = io.send_control_padded(&ka).await;
+            let _ = io.try_send_control_padded(&ka);
         }
 
         // The reader task self-heals via CONN_TIMEOUT, but a task death
@@ -158,7 +159,7 @@ pub async fn handle_housekeeping(
     if let Some(check) = reg.group_check(connections, current_ms) {
         for &conn_id in &check.links {
             let sent = match conn_io.get(&conn_id) {
-                Some(io) => io.send_control_padded(&check.request).await.is_ok(),
+                Some(io) => io.try_send_control_padded(&check.request).is_ok(),
                 None => false,
             };
             if !sent {
@@ -177,18 +178,12 @@ pub async fn handle_housekeeping(
     if let Some((conn_id, pkt)) = sends.reg1
         && let Some(conn) = connections.iter().find(|c| c.conn_id == conn_id)
         && let Some(io) = conn_io.get(&conn.conn_id)
-        && let Err(e) = io.send_control_padded(&pkt).await
+        && let Err(e) = io.try_send_reg1(&pkt, conn_id, reg, current_ms)
     {
         warn!("Failed to send REG1 to uplink {conn_id:x}: {e:?}");
     }
-    if let Some(pkt) = sends.broadcast_reg2 {
-        for (i, conn) in connections.iter().enumerate() {
-            if let Some(io) = conn_io.get(&conn.conn_id)
-                && io.send_control_padded(&pkt).await.is_ok()
-            {
-                debug!("REG2 → uplink #{i} sent");
-            }
-        }
+    if let Some(broadcast) = sends.broadcast_reg2 {
+        broadcast_reg2(connections, conn_io, reg, &broadcast);
     }
 
     // Check for connection failures and output appropriate error messages
@@ -272,7 +267,31 @@ pub async fn handle_housekeeping(
     Ok(())
 }
 
-async fn register_recovering_link(
+/// Send an accepted group's REG2 on every uplink. One that cannot take it now
+/// keeps no REG3 grant from it, and does not hold up the others.
+pub(super) fn broadcast_reg2(
+    connections: &[SrtlaConnection],
+    conn_io: &ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+    broadcast: &Reg2Broadcast,
+) {
+    for conn in connections {
+        let Some(io) = conn_io.get(&conn.conn_id) else {
+            reg.broadcast_reg2_not_sent(broadcast, conn.conn_id);
+            continue;
+        };
+        match io.try_send_control_padded(&broadcast.packet) {
+            Ok(_) => debug!("REG2 → uplink {} sent", conn.label),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                debug!("{}: REG2 not sent, the socket is full", conn.label);
+                reg.broadcast_reg2_not_sent(broadcast, conn.conn_id);
+            }
+            Err(e) => warn!("{}: failed to send REG2: {e}", conn.label),
+        }
+    }
+}
+
+fn register_recovering_link(
     conn: &SrtlaConnection,
     io: Option<&ConnIo>,
     reg: &mut SrtlaRegistrationManager,
@@ -284,7 +303,7 @@ async fn register_recovering_link(
             info!("{label} marked for recovery; re-sending REG1");
             let pkt = reg.build_reg1_for(conn.conn_id, now);
             if let Some(io) = io
-                && let Err(e) = io.send_control_padded(&pkt).await
+                && let Err(e) = io.try_send_reg1(&pkt, conn.conn_id, reg, now)
             {
                 warn!("Failed to send REG1 to {label}: {e:?}");
             }
@@ -292,11 +311,17 @@ async fn register_recovering_link(
         Some(_) => debug!("{label} recovering but another uplink is awaiting REG2; deferring"),
         None => {
             info!("{label} marked for recovery; re-sending REG2");
-            let pkt = reg.build_reg2(conn.conn_id);
-            if let Some(io) = io
-                && let Err(e) = io.send_control_padded(&pkt).await
-            {
-                warn!("Failed to send REG2 to {label}: {e:?}");
+            if let Some(io) = io {
+                let result = io.try_send_control_padded(&reg.current_group_reg2());
+                if !result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+                {
+                    reg.note_reg2_attempt(conn.conn_id);
+                }
+                if let Err(e) = result {
+                    warn!("Failed to send REG2 to {label}: {e:?}");
+                }
             }
         }
     }

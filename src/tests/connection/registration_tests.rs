@@ -63,7 +63,7 @@ mod tests {
 
         let sends = reg.reg_driver_pending_sends(&[], start + 1_000);
         assert!(sends.reg1.is_none());
-        assert_eq!(sends.broadcast_reg2, Some(group_reg2));
+        assert_eq!(sends.broadcast_reg2.map(|b| b.packet), Some(group_reg2));
 
         let deadline = start + 4 + REG3_TIMEOUT * 1_000;
         reg.process_registration_packet(second, &ngp, deadline - 1);
@@ -109,7 +109,8 @@ mod tests {
         assert!(!connections[0].try_begin_reconnect(retry));
         assert_eq!(
             reg.reg_driver_pending_sends(&connections, retry)
-                .broadcast_reg2,
+                .broadcast_reg2
+                .map(|b| b.packet),
             Some(reg.current_group_reg2()),
             "the group join must retry at the first tick after expiry, even during socket backoff"
         );

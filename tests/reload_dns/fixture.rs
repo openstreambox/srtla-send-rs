@@ -136,6 +136,10 @@ impl Fixture {
             .env("RELOAD_FIXTURE_FAIL_REPAIR", root.join("fail-repair"))
             .env("RELOAD_FIXTURE_FAIL_IPV6_REG2", root.join("fail-v6-reg2"))
             .env(
+                "RELOAD_FIXTURE_PENDING_LOOPBACK_REG2",
+                root.join("pending-loopback-reg2"),
+            )
+            .env(
                 "RELOAD_FIXTURE_PENDING_IPV6_REG2",
                 root.join("pending-v6-reg2"),
             )

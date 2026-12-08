@@ -59,7 +59,9 @@ use super::connections::{
     pinned_remotes, rebuild_uplink_socket, receiver_moved, recover_connection,
 };
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
+use super::uplink::{
+    ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for, start_uplink_probes,
+};
 use crate::net::{DnsResolver, ReceiverResolver, ResolvedAddrs, select_remote_for_source};
 
 /// At most one re-home *attempt* per minute, process-wide. The limit covers the
@@ -292,12 +294,7 @@ async fn rehome_bond(
     // everything else back to pre-REG1, including the probing state machine.
     // Re-probing then picks the REG1 target by RTT just like a fresh start.
     reg.reset_for_rehome();
-    let probes = reg.start_probing(connections, now);
-    for (conn_id, pkt) in probes {
-        if let Some(io) = conn_io.get(&conn_id) {
-            let _ = io.send_control_padded(&pkt).await;
-        }
-    }
+    start_uplink_probes(reg, connections, conn_io, now);
 }
 
 #[cfg(test)]

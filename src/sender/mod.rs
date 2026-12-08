@@ -408,12 +408,12 @@ pub async fn run_sender_with_receiver(
     // nothing to probe, so it stays NotStarted and is restarted once a SIGHUP
     // reload populates the pool (see the queued-changes block in the main loop).
     if !connections.is_empty() {
-        let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
-        for (conn_id, pkt) in probes {
-            if let Some(io) = conn_io.get(&conn_id) {
-                let _ = io.send_control_padded(&pkt).await;
-            }
-        }
+        uplink::start_uplink_probes(
+            &mut reg,
+            &mut connections,
+            &conn_io,
+            srtla_core::utils::now_ms(),
+        );
     }
 
     let (packet_tx, mut packet_rx) = create_uplink_channel();
@@ -533,12 +533,12 @@ pub async fn run_sender_with_receiver(
             sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
             // Bootstrap an empty start without restarting established groups.
             if !connections.is_empty() {
-                let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
-                for (conn_id, pkt) in probes {
-                    if let Some(io) = conn_io.get(&conn_id) {
-                        let _ = io.send_control_padded(&pkt).await;
-                    }
-                }
+                uplink::start_uplink_probes(
+                    &mut reg,
+                    &mut connections,
+                    &conn_io,
+                    srtla_core::utils::now_ms(),
+                );
             }
         }};
     }

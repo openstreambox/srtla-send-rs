@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 use srtla_core::connection::SrtlaConnection;
+use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_protocol::MIN_CONTROL_PKT_LEN;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -66,17 +68,33 @@ impl ConnIo {
     ///
     /// Mirrors the C `pad_sendto` (`srtla/src/protocol/pad_sendto.h`): frames
     /// already at or above the minimum go out unchanged; smaller ones go out as
-    /// a 32-byte frame with trailing zeros. Every control-plane sender
-    /// (keepalive, REG1/REG2, REG2 probes) routes through here; the DATA path
-    /// (`net::send_all_datagrams`, `sendmmsg`-based) deliberately bypasses it.
-    pub async fn send_control_padded(&self, pkt: &[u8]) -> std::io::Result<usize> {
+    /// a 32-byte frame with trailing zeros. This attempts one send without
+    /// waiting for the socket. `WouldBlock` means no datagram was queued.
+    pub fn try_send_control_padded(&self, pkt: &[u8]) -> io::Result<usize> {
         if pkt.len() >= MIN_CONTROL_PKT_LEN {
-            self.socket.send(pkt).await
+            self.socket.try_send(pkt)
         } else {
             let mut padded = [0u8; MIN_CONTROL_PKT_LEN];
             padded[..pkt.len()].copy_from_slice(pkt);
-            self.socket.send(&padded).await
+            self.socket.try_send(&padded)
         }
+    }
+
+    pub(super) fn try_send_reg1(
+        &self,
+        pkt: &[u8],
+        conn_id: ConnectionId,
+        reg: &mut SrtlaRegistrationManager,
+        now: u64,
+    ) -> io::Result<usize> {
+        let result = self.try_send_control_padded(pkt);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        {
+            reg.reg1_not_sent(conn_id, now);
+        }
+        result
     }
 }
 
@@ -84,6 +102,22 @@ impl ConnIo {
 /// single event-loop task and is only ever accessed serially, so a plain
 /// `HashMap` (not a concurrent map) is both correct and cheapest.
 pub type ConnIoMap = HashMap<ConnectionId, ConnIo>;
+
+pub(super) fn start_uplink_probes(
+    reg: &mut SrtlaRegistrationManager,
+    connections: &mut [SrtlaConnection],
+    conn_io: &ConnIoMap,
+    now: u64,
+) {
+    for (conn_id, pkt) in reg.start_probing(connections, now) {
+        if conn_io.get(&conn_id).is_none_or(|io| {
+            io.try_send_control_padded(&pkt)
+                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        }) {
+            reg.probe_not_sent(conn_id);
+        }
+    }
+}
 
 #[cfg(unix)]
 pub(super) fn has_live_registration(conn: &SrtlaConnection, io: &ConnIoMap, now: u64) -> bool {
