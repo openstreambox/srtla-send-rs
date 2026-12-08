@@ -694,9 +694,13 @@ pub async fn reconnect_uplink(
     io: &mut ConnIo,
     receiver_host: Option<&str>,
     seq_tracker: &mut SequenceTracker,
+    reg: &mut SrtlaRegistrationManager,
     now: u64,
 ) -> Result<()> {
     rebuild_uplink_socket(conn, io, seq_tracker, now)?;
+    // The connection ID survives the rebuild, but the old socket's REG2
+    // cannot authorize a REG3 on its replacement.
+    reg.revoke_reg3_grant(conn.conn_id);
     if let Some(host) = receiver_host {
         spawn_receiver_dns_drift_check(host, io.remote, now);
     }
@@ -1363,6 +1367,29 @@ mod tests {
         assert_eq!(entry.remote, v4);
     }
 
+    #[tokio::test]
+    async fn replacing_a_socket_retires_its_reg3_grant() {
+        let mut conn = crate::test_helpers::create_test_connection().await;
+        let mut io = crate::test_helpers::create_test_conn_io();
+        let old_generation = io.socket.generation();
+        let mut reg = SrtlaRegistrationManager::new();
+        let _ = reg.build_reg2(conn.conn_id);
+        assert!(reg.is_awaiting_reg3(conn.conn_id));
+
+        reconnect_uplink(
+            &mut conn,
+            &mut io,
+            Some("127.0.0.1"),
+            &mut SequenceTracker::new(),
+            &mut reg,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_ne!(io.socket.generation(), old_generation);
+        assert!(!reg.is_awaiting_reg3(conn.conn_id));
+    }
+
     /// The written form stays the link's identity, while the socket is bound to
     /// the plain IPv4 address and its datagrams really reach an IPv4-only
     /// receiver.
@@ -1590,6 +1617,7 @@ mod tests {
                         &mut readers,
                         &tx,
                         &mut sequences,
+                        &mut SrtlaRegistrationManager::new(),
                         Some("127.0.0.1"),
                         1100,
                     )

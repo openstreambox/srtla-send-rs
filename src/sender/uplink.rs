@@ -10,7 +10,7 @@ use srtla_protocol::MIN_CONTROL_PKT_LEN;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::net::{
     BatchUdpSocket, EgressLifecycle, RecvMmsgBuffer, RouteHealth, UplinkBinder, UplinkSpec,
@@ -93,6 +93,7 @@ impl ConnIo {
             .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
         {
             reg.reg1_not_sent(conn_id, now);
+            debug!("REG1 not sent on uplink {conn_id:x}: socket is not writable");
         }
         result
     }
