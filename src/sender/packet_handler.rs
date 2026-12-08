@@ -289,7 +289,6 @@ pub(crate) async fn handle_uplink_packet_at(
         return;
     }
     if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
-        let was_connected = connections[idx].connected;
         match super::uplink_recv::process_uplink_packet_at(
             &mut connections[idx],
             reg,
@@ -303,11 +302,6 @@ pub(crate) async fn handle_uplink_packet_at(
         .await
         {
             Ok(mut incoming) => {
-                if !was_connected && connections[idx].connected {
-                    // Finish the REG3 wait even if housekeeping rebinds this
-                    // link before taking its next active-connection snapshot.
-                    reg.update_active_connections(connections);
-                }
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
