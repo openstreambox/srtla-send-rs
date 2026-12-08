@@ -131,6 +131,7 @@ impl Fixture {
                 "RELOAD_FIXTURE_FREEZE_AFTER_REG2",
                 root.join("freeze-clock"),
             )
+            .env("RELOAD_FIXTURE_IFACE_GONE", root.join("iface-gone"))
             .env("RUST_LOG", "debug")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -322,6 +323,11 @@ impl Fixture {
 
     pub fn keepalive_peer(&self, peer: SocketAddr) {
         self.peer.set(Some(peer));
+    }
+
+    /// Stop answering the registered uplink's keepalives, so it hears nothing.
+    pub fn go_silent(&self) {
+        self.peer.set(Some(SocketAddr::from(([127, 0, 0, 9], 9))));
     }
 
     pub fn shutdown(&mut self) {
