@@ -247,7 +247,7 @@ pub async fn handle_uplink_packet(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
 ) {
@@ -278,7 +278,7 @@ pub(crate) async fn handle_uplink_packet_at(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
     now_ms: u64,
@@ -331,6 +331,29 @@ pub(crate) async fn handle_uplink_packet_at(
                         connections[idx].label
                     );
                 }
+                // The receiver no longer knows the group, so no uplink is
+                // registered any more. Each one starts over as it does after
+                // its connection timeout, and joins the group the REG1 above
+                // opens.
+                if incoming.group_lost {
+                    for conn in connections.iter_mut().filter(|conn| conn.connected) {
+                        recover_connection(conn, seq_tracker);
+                    }
+                }
+                // The receiver named the group: every uplink asks to join now,
+                // not at the next housekeeping tick.
+                if incoming.reg2_accepted {
+                    reg.update_active_connections(connections);
+                    if let Some(pkt) = reg.take_reg2_broadcast(connections) {
+                        for conn in connections.iter() {
+                            if let Some(io) = conn_io.get(&conn.conn_id)
+                                && let Err(e) = io.send_control_padded(&pkt).await
+                            {
+                                warn!("{}: failed to send REG2: {e}", conn.label);
+                            }
+                        }
+                    }
+                }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on
                 // the shared config where the next `ConfigSnapshot` picks it up
@@ -378,7 +401,7 @@ pub async fn drain_packet_queue(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
 ) {

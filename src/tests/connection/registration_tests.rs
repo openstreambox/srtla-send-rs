@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
 
-    use srtla_core::connection::STARTUP_GRACE_MS;
+    use srtla_core::connection::{STARTUP_GRACE_MS, SrtlaConnection};
     use srtla_core::registration::*;
     use srtla_core::utils::now_ms;
     use srtla_protocol::*;
@@ -1233,5 +1233,205 @@ mod tests {
             reg.has_connected(),
             "has_connected must survive a re-home because it selects the normal forwarding path"
         );
+    }
+
+    const CHECK_AT: u64 = 1_000_000;
+
+    /// Two registered uplinks, each last heard from `silent_ms` before
+    /// [`CHECK_AT`].
+    async fn registered_uplinks(
+        silent_ms: [u64; 2],
+    ) -> (SrtlaRegistrationManager, Vec<SrtlaConnection>) {
+        let mut connections = vec![
+            create_test_connection().await,
+            create_test_connection().await,
+        ];
+        for (conn, silent_ms) in connections.iter_mut().zip(silent_ms) {
+            conn.connected = true;
+            conn.last_received = Some(CHECK_AT - silent_ms);
+        }
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.update_active_connections(&connections);
+        (reg, connections)
+    }
+
+    fn checked_links(
+        reg: &mut SrtlaRegistrationManager,
+        connections: &[SrtlaConnection],
+        now: u64,
+    ) -> Option<Vec<u64>> {
+        reg.group_check(connections, now)
+            .map(|check| check.links.to_vec())
+    }
+
+    #[tokio::test]
+    async fn group_check_needs_every_registered_uplink_silent() {
+        let (mut reg, mut connections) =
+            registered_uplinks([GROUP_CHECK_SILENCE_MS, GROUP_CHECK_SILENCE_MS + 700]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+
+        let check = reg.group_check(&connections, CHECK_AT).unwrap();
+        assert_eq!(check.request, reg.current_group_reg2());
+        assert_eq!(check.links.to_vec(), ids);
+        assert!(
+            ids.iter().all(|&id| !reg.is_awaiting_reg3(id)),
+            "a group check must not arm the registration effects of REG3"
+        );
+
+        // One uplink heard the receiver inside the silence: the group is alive.
+        connections[1].last_received = Some(CHECK_AT + 1_000 - GROUP_CHECK_SILENCE_MS + 1);
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT + 1_000),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn group_check_leaves_out_uplinks_that_are_not_registered_or_timed_out() {
+        let (mut reg, mut connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+
+        // Past its connection timeout: housekeeping reconnects that one.
+        connections[0].last_received = Some(CHECK_AT - 60_000);
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT),
+            Some(vec![ids[1]])
+        );
+
+        // Registering again: it has its own REG2 on the way.
+        connections[0].mark_for_recovery();
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT + 1_000),
+            Some(vec![ids[1]])
+        );
+
+        connections[1].mark_for_recovery();
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT + 2_000),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn group_check_waits_for_a_registration_in_flight() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+
+        reg.set_pending_reg2_conn(Some(connections[0].conn_id));
+        assert_eq!(checked_links(&mut reg, &connections, CHECK_AT), None);
+
+        reg.set_pending_reg2_conn(None);
+        reg.set_broadcast_reg2_pending(true);
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT + 1_000),
+            None
+        );
+
+        reg.set_broadcast_reg2_pending(false);
+        assert!(
+            checked_links(&mut reg, &connections, CHECK_AT + 2_000).is_some(),
+            "the check resumes once the registration is settled"
+        );
+    }
+
+    #[tokio::test]
+    async fn group_check_goes_out_once_per_housekeeping_tick() {
+        let (mut reg, connections) = registered_uplinks([2_000, 2_000]).await;
+
+        assert!(checked_links(&mut reg, &connections, CHECK_AT).is_some());
+        // A second pass in the same tick (an early wake-up) sends nothing and
+        // keeps the answers of the round that is out.
+        assert_eq!(checked_links(&mut reg, &connections, CHECK_AT + 400), None);
+        assert!(reg.has_group_check(connections[0].conn_id));
+        assert!(checked_links(&mut reg, &connections, CHECK_AT + 1_000).is_some());
+    }
+
+    #[tokio::test]
+    async fn reg3_answers_a_group_check_once_and_registers_nothing() {
+        let (mut reg, connections) = registered_uplinks([2_000, 2_000]).await;
+        let id = connections[0].conn_id;
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        assert!(matches!(
+            reg.process_registration_packet(id, &reg3, CHECK_AT + 20),
+            Some(RegistrationEvent::GroupKept)
+        ));
+        assert_eq!(reg.out_of_phase_reg3(), 0);
+        assert_eq!(reg.active_connections(), 2);
+
+        // A second REG3 answers nothing, as before.
+        assert!(
+            reg.process_registration_packet(id, &reg3, CHECK_AT + 30)
+                .is_none()
+        );
+        assert_eq!(reg.out_of_phase_reg3(), 1);
+    }
+
+    #[tokio::test]
+    async fn reg3_for_a_registration_is_not_taken_for_a_group_check_answer() {
+        let (mut reg, connections) = registered_uplinks([2_000, 2_000]).await;
+        let id = connections[0].conn_id;
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        reg.arm_reg3_gate(id);
+        assert!(matches!(
+            reg.process_registration_packet(id, &SRTLA_TYPE_REG3.to_be_bytes(), CHECK_AT + 20),
+            Some(RegistrationEvent::Reg3)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reg_ngp_to_a_group_check_starts_one_registration() {
+        let (mut reg, connections) = registered_uplinks([2_000, 2_400]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        assert!(matches!(
+            reg.process_registration_packet(ids[1], &ngp, CHECK_AT + 20),
+            Some(RegistrationEvent::GroupLost)
+        ));
+        assert_eq!(reg.active_connections(), 0);
+        let reg1 = reg.reg1_if_ngp_immediate(ids[1], CHECK_AT + 20);
+        assert!(reg1.is_some_and(|pkt| RegPacket::is_reg1(&pkt)));
+        assert_eq!(reg.pending_reg2_conn(), Some(ids[1]));
+
+        // The other uplink's answer to the same round.
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT + 25),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert!(reg.reg1_if_ngp_immediate(ids[0], CHECK_AT + 25).is_none());
+        assert_eq!(reg.pending_reg2_conn(), Some(ids[1]));
+    }
+
+    #[tokio::test]
+    async fn reg_ngp_without_a_group_check_does_not_end_the_group() {
+        let (mut reg, mut connections) = registered_uplinks([3_000, 3_000]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        let still_registered = |reg: &SrtlaRegistrationManager| {
+            reg.active_connections() == 2 && reg.reg1_target_conn().is_none()
+        };
+
+        // Nothing was asked.
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert!(still_registered(&reg));
+
+        // The round that asked is over: an uplink heard the receiver again.
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        connections[1].last_received = Some(CHECK_AT + 900);
+        assert_eq!(
+            checked_links(&mut reg, &connections, CHECK_AT + 1_000),
+            None
+        );
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &ngp, CHECK_AT + 1_010),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert!(still_registered(&reg));
     }
 }
