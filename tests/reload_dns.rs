@@ -11,7 +11,8 @@ mod handoff;
 use std::fs;
 use std::time::Duration;
 
-use fixture::{Fixture, IPV4, IPV6, PAYLOAD, eventually_bounded};
+use fixture::{Fixture, IPV4, IPV6, PAYLOAD, RPC_TIMEOUT, eventually_bounded};
+use serde_json::{Value, json};
 
 #[test]
 fn registered_idle_link_uses_startup_and_runtime_timeouts() {
@@ -27,13 +28,13 @@ fn registered_idle_link_uses_startup_and_runtime_timeouts() {
     assert_eq!(link["srtla_ack_epoch"], epoch, "idle socket was replaced");
     assert_eq!(link["connected"], true, "idle link lost registration");
 
-    let reply = f.rpc_request("set_conn_timeout", serde_json::json!({"ms": 1000}));
+    let reply = f.rpc_request("set_conn_timeout", json!({"ms": 1000}), RPC_TIMEOUT);
     assert_eq!(reply["ms"], 1000);
     eventually_bounded(
         "silent link reconnected after the runtime update",
         Duration::from_secs(3),
-        || {
-            let stats = f.stats();
+        |remaining| {
+            let stats = f.rpc_request("get_stats", Value::Null, RPC_TIMEOUT.min(remaining));
             let link = &stats["links"][0];
             (link["connected"] == false && link["srtla_ack_epoch"] != epoch).then_some(())
         },

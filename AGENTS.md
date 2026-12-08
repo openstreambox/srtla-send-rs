@@ -91,6 +91,7 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - Refuse zero-valid-IP reload while keeping live links; clean SIGTERM/SIGINT exits 0 within the device's 10 s window, during startup too: a signal the runtime has seen is handled before the next uplink is set up.
 - Control frames are padded to at least 32 bytes; DATA is never padded.
 - Only classic/enhanced scheduling; never restore retired experimental modes or selectors.
+- Apply the configured per-link liveness timeout from registration, including idle links. Refresh it during housekeeping.
 - Keep CONN_TIMEOUT = 5 s; CeraUI supplies --conn-timeout-ms 15000. Never bake 15 s into the binary.
 - No bindings directory, npm package or binding tag namespace here; the TypeScript helper lives and is tested in CeraUI.
 - Package is srtla, artifact srtla_<ver>_<arch>.deb; tags match Cargo.toml; release builds stay Bookworm with GLIBC_2.36 ceiling; package modes never follow the caller's umask.

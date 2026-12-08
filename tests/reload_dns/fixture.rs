@@ -17,6 +17,7 @@ use srtla_protocol::{
 pub const IPV4: &str = "127.0.0.1\n";
 pub const IPV6: &str = "::1\n";
 pub const PAYLOAD: usize = 1316;
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BOUND: Duration = Duration::from_secs(8);
 
 pub struct Fixture {
@@ -201,7 +202,7 @@ impl Fixture {
         assert_eq!(next.local_addr().unwrap().port(), port);
         self.peer.set(None);
         fs::write(self.path("move"), []).unwrap();
-        eventually_bounded("actual receiver re-home", Duration::from_secs(40), || {
+        eventually_bounded("actual receiver re-home", Duration::from_secs(40), |_| {
             self.log()
                 .contains("re-homing the whole bond")
                 .then_some(())
@@ -407,14 +408,12 @@ impl Fixture {
     }
 
     pub fn stats(&self) -> Value {
-        self.rpc_request("get_stats", Value::Null)
+        self.rpc_request("get_stats", Value::Null, RPC_TIMEOUT)
     }
 
-    pub fn rpc_request(&self, method: &str, params: Value) -> Value {
+    pub fn rpc_request(&self, method: &str, params: Value, timeout: Duration) -> Value {
         let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        socket.set_read_timeout(Some(timeout)).unwrap();
         writeln!(
             socket,
             "{}",
@@ -518,21 +517,23 @@ impl Drop for Fixture {
     }
 }
 
-pub fn eventually<T>(what: &str, observe: impl FnMut() -> Option<T>) -> T {
-    eventually_bounded(what, BOUND, observe)
+pub fn eventually<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    eventually_bounded(what, BOUND, |_| observe())
 }
 
 pub fn eventually_bounded<T>(
     what: &str,
     budget: Duration,
-    mut observe: impl FnMut() -> Option<T>,
+    mut observe: impl FnMut(Duration) -> Option<T>,
 ) -> T {
     let deadline = Instant::now() + budget;
     loop {
-        if let Some(value) = observe() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "missing {what}");
+        if let Some(value) = observe(remaining) {
+            assert!(Instant::now() < deadline, "late {what}");
             return value;
         }
-        assert!(Instant::now() < deadline, "missing {what}");
         std::thread::park_timeout(Duration::from_millis(10));
     }
 }
