@@ -1475,6 +1475,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reg3_registering_another_uplink_settles_the_round() {
+        let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let joining = ids[0].wrapping_add(ids[1]).wrapping_add(1);
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        // A third uplink's REG2 for the group left after the round did.
+        reg.arm_reg3_gate(joining);
+        assert!(matches!(
+            reg.process_registration_packet(joining, &SRTLA_TYPE_REG3.to_be_bytes(), CHECK_AT + 20),
+            Some(RegistrationEvent::Reg3)
+        ));
+        assert!(matches!(
+            reg.process_registration_packet(
+                ids[0],
+                &SRTLA_TYPE_REG_NGP.to_be_bytes(),
+                CHECK_AT + 25
+            ),
+            Some(RegistrationEvent::RegNgp)
+        ));
+        assert_eq!(reg.reg1_target_conn(), None);
+    }
+
+    #[tokio::test]
     async fn reg_ngp_on_an_uplink_whose_check_was_not_sent_does_not_end_the_group() {
         let (mut reg, connections) = registered_uplinks([2_500, 2_500]).await;
         let ids = [connections[0].conn_id, connections[1].conn_id];

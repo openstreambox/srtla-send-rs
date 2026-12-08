@@ -306,8 +306,9 @@ impl SrtlaRegistrationManager {
         })
     }
 
-    /// The receiver answered with something other than registration
-    /// traffic, so it knows the group and the round that asked is over. A
+    /// The receiver sent what only a known group gets (anything but
+    /// registration traffic, or a REG3 that completes a registration), so it
+    /// knows the group and the round that asked is over. A
     /// REG_NGP after this answers nothing of ours and cannot end the group.
     /// Once the round has found the group gone, the other uplinks' REG_NGP
     /// still belong to it and keep their place.
@@ -391,7 +392,12 @@ impl SrtlaRegistrationManager {
                     self.receiver_heard();
                     return Some(RegistrationEvent::GroupKept);
                 }
-                self.handle_reg3(conn_id).then_some(RegistrationEvent::Reg3)
+                if !self.handle_reg3(conn_id) {
+                    return None;
+                }
+                // A registration accepted in this group is an answer too.
+                self.receiver_heard();
+                Some(RegistrationEvent::Reg3)
             }
             Some(SRTLA_TYPE_REG_ERR) => {
                 debug!("REG_ERR from uplink {:x}", conn_id);
