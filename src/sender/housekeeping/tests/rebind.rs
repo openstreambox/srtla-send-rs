@@ -157,7 +157,7 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
             &mut bond.reg,
             &mut bond.seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             at,
             &mut bond.all_failed_at,
             &mut bond.reader_handles,

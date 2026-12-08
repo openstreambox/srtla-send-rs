@@ -11,7 +11,34 @@ mod handoff;
 use std::fs;
 use std::time::Duration;
 
-use fixture::{Fixture, IPV4, IPV6, PAYLOAD};
+use fixture::{Fixture, IPV4, IPV6, PAYLOAD, eventually_bounded};
+
+#[test]
+fn registered_idle_link_uses_startup_and_runtime_timeouts() {
+    let f = Fixture::start(false, IPV4, None);
+    f.register();
+    let epoch = f.stats()["links"][0]["srtla_ack_epoch"].clone();
+
+    // The fixture starts with a 15 s timeout. Stay beyond the 5 s default
+    // plus one housekeeping tick, without sending DATA or echoing keepalives.
+    std::thread::sleep(Duration::from_secs(7));
+    let after_default = f.stats();
+    let link = &after_default["links"][0];
+    assert_eq!(link["srtla_ack_epoch"], epoch, "idle socket was replaced");
+    assert_eq!(link["connected"], true, "idle link lost registration");
+
+    let reply = f.rpc_request("set_conn_timeout", serde_json::json!({"ms": 1000}));
+    assert_eq!(reply["ms"], 1000);
+    eventually_bounded(
+        "silent link reconnected after the runtime update",
+        Duration::from_secs(3),
+        || {
+            let stats = f.stats();
+            let link = &stats["links"][0];
+            (link["connected"] == false && link["srtla_ack_epoch"] != epoch).then_some(())
+        },
+    );
+}
 
 #[test]
 fn held_reload_dns_keeps_data_flowing_and_banks_the_final_retiring_bytes() {

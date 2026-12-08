@@ -14,6 +14,7 @@ use super::sequence::SequenceTracker;
 use super::uplink::{
     ConnIo, ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for,
 };
+use crate::config::ConfigSnapshot;
 
 pub const GLOBAL_TIMEOUT_MS: u64 = 10_000;
 
@@ -28,7 +29,7 @@ pub async fn handle_housekeeping(
     reg: &mut SrtlaRegistrationManager,
     seq_tracker: &mut SequenceTracker,
     receiver_host: &str,
-    classic: bool,
+    config: &ConfigSnapshot,
     now_ms: u64,
     all_failed_at: &mut Option<u64>,
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
@@ -37,6 +38,7 @@ pub async fn handle_housekeeping(
 ) -> Result<()> {
     // If we're waiting on a REG2 response past the timeout, proactively retry REG1
     let current_ms = now_ms;
+    let classic = config.mode.is_classic();
     let _ = reg.clear_pending_if_timed_out(current_ms);
 
     if reg.is_probing() {
@@ -58,6 +60,7 @@ pub async fn handle_housekeeping(
 
     // housekeeping: drive registration, send keepalives
     for conn in connections.iter_mut() {
+        conn.set_conn_timeout_ms(config.conn_timeout_ms);
         // Re-resolve the egress interface by NAME and re-read the route
         // invariant before anything else touches this link's socket. A replug
         // leaves the socket holding an ifindex that no longer names the device,
@@ -321,7 +324,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             now_ms(),
             &mut all_failed_at,
             &mut reader_handles,
@@ -380,7 +383,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0,
             &mut all_failed_at,
             &mut reader_handles,
@@ -398,7 +401,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0 + GLOBAL_TIMEOUT_MS - 1000,
             &mut all_failed_at,
             &mut reader_handles,
@@ -418,7 +421,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0 + GLOBAL_TIMEOUT_MS + 1000,
             &mut all_failed_at,
             &mut reader_handles,
@@ -497,7 +500,7 @@ mod tests {
                 &mut self.reg,
                 &mut self.seq_tracker,
                 "rec.example.com",
-                false,
+                &ConfigSnapshot::default(),
                 now,
                 &mut self.all_failed_at,
                 &mut self.reader_handles,

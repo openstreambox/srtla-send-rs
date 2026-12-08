@@ -60,7 +60,8 @@ Params: `{ "enabled": bool }`. Result: `{ "enabled": bool }`.
 
 ### `set_conn_timeout`
 
-Set the per-link liveness timeout in milliseconds.
+Set the per-link liveness timeout in milliseconds. Housekeeping uses the new
+value on its next tick, including for links that are idle.
 
 Params: `{ "ms": u64 }`. Result: `{ "ms": <applied> }`. The value is clamped to 1000..=60000, and the response carries the applied value, so a client should trust the response rather than its input.
 

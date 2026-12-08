@@ -407,14 +407,23 @@ impl Fixture {
     }
 
     pub fn stats(&self) -> Value {
+        self.rpc_request("get_stats", Value::Null)
+    }
+
+    pub fn rpc_request(&self, method: &str, params: Value) -> Value {
         let mut socket = UnixStream::connect(self.path("rpc")).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        socket
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get_stats\"}\n")
-            .unwrap();
-        read_json(&mut BufReader::new(socket))["result"].clone()
+        writeln!(
+            socket,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        )
+        .unwrap();
+        let reply = read_json(&mut BufReader::new(socket));
+        assert!(reply["error"].is_null(), "{method} failed: {reply}");
+        reply["result"].clone()
     }
 
     pub fn wait_stats(&self, predicate: impl Fn(&Value) -> bool) -> Value {
@@ -509,11 +518,11 @@ impl Drop for Fixture {
     }
 }
 
-pub fn eventually<T>(what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
-    eventually_bounded(what, BOUND, &mut observe)
+pub fn eventually<T>(what: &str, observe: impl FnMut() -> Option<T>) -> T {
+    eventually_bounded(what, BOUND, observe)
 }
 
-fn eventually_bounded<T>(
+pub fn eventually_bounded<T>(
     what: &str,
     budget: Duration,
     mut observe: impl FnMut() -> Option<T>,
