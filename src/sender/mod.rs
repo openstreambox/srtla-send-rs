@@ -609,7 +609,7 @@ pub async fn run_sender_with_config(
                                     &mut client_dedup,
                                     client_pin.addr(),
                                     &local_listener,
-                                    &seq_tracker,
+                                    &mut seq_tracker,
                                     &config_snap,
                                     &config,
                                 )
@@ -632,7 +632,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                                 now_ms,
@@ -646,7 +646,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                             ).await;
@@ -755,7 +755,7 @@ pub async fn run_sender_with_config(
                             &mut client_dedup,
                             client_pin.addr(),
                             &local_listener,
-                            &seq_tracker,
+                            &mut seq_tracker,
                             &config_snap,
                             &config,
                         )
@@ -825,7 +825,7 @@ pub async fn run_sender_with_config(
                 &mut client_dedup,
                 client_pin.addr(),
                 &local_listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config_snap,
                 &config,
             )

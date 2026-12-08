@@ -209,6 +209,9 @@
   `1000..=60000` ms and also settable at runtime via `set_conn_timeout`. The 15 s value
   that matches the receiver's `CONN_TIMEOUT` is **not baked into the binary**; the CeraUI
   package sets it on the command line. Do not change the constant here.
+  The group check (README, "Lost group") does not touch it: a single silent uplink still
+  waits for this timeout, and only a receiver that answers REG_NGP to a check on an
+  uplink ends the group earlier.
 - **Re-home and stall deselect are upstream defaults, ON.** `--no-rehome` and
   `--no-stall-deselect` are the opt-outs. Neither is a CERALIVE experimental flag; they
   are upstream behavior and are documented by upstream's README sections below.
