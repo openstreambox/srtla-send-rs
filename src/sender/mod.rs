@@ -455,6 +455,26 @@ pub async fn run_sender_with_config(
         }};
     }
 
+    // A directly applied reload, mapped or plain: each socket it added asks to
+    // join the live group now, not at the end of its startup grace.
+    #[cfg(unix)]
+    macro_rules! commit_reload_and_join {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let staged = $staged;
+            let added: SmallVec<_, 4> = staged
+                .iter()
+                .flatten()
+                .map(|(conn, _)| conn.conn_id)
+                .collect();
+            commit_reload!($plan, staged, $update);
+            reload_join = reload_join::ReloadJoin::start(
+                &added,
+                (&connections, &conn_io),
+                (link_source.adopted_order(), rehome.rehome_count(), &reg),
+            );
+        }};
+    }
+
     #[cfg(unix)]
     macro_rules! check_reload_shutdown {
         () => {
@@ -508,19 +528,7 @@ pub async fn run_sender_with_config(
                                 }
                             }
                         }
-                        Ok(staged) => {
-                            let added: SmallVec<_, 4> = staged
-                                .iter()
-                                .flatten()
-                                .map(|(conn, _)| conn.conn_id)
-                                .collect();
-                            commit_reload!(plan, staged, Some(update));
-                            reload_join = reload_join::ReloadJoin::start(
-                                &added,
-                                (&connections, &conn_io),
-                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                            );
-                        }
+                        Ok(staged) => commit_reload_and_join!(plan, staged, Some(update)),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -529,7 +537,7 @@ pub async fn run_sender_with_config(
                 }
                 update => {
                     let staged = connections::stage_best_effort(staged);
-                    commit_reload!(plan, staged, update);
+                    commit_reload_and_join!(plan, staged, update);
                 }
             }
         }};
@@ -778,6 +786,12 @@ pub async fn run_sender_with_config(
                             );
                         }
                         reload_dns.supersede();
+                        // A newer list fences a join that has not sent yet, as
+                        // an adopted mapped read does through its order: the
+                        // uplink it was for may not be on this list.
+                        if reload_join.take().is_some() {
+                            debug!("newer IP list read cancels the pending reload join");
+                        }
                         pending_changes = Some(specs_from_ips(&ips, &weights));
                         info!(
                             "uplink IP changes queued for next processing cycle: {}",

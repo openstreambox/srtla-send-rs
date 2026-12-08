@@ -17,7 +17,8 @@
 #![cfg(all(unix, target_os = "linux"))]
 
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -25,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use srtla_protocol::{
-    SRTLA_ID_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_KEEPALIVE, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2,
-    SRTLA_TYPE_REG3,
+    SRTLA_ID_LEN, SRTLA_TYPE_ACK, SRTLA_TYPE_KEEPALIVE, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1,
+    SRTLA_TYPE_REG2, SRTLA_TYPE_REG3,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_srtla_send");
@@ -41,6 +42,12 @@ const PAYLOAD_LEN: usize = 1316;
 /// uplink instead of parking on whichever one was selected first.
 const INJECT_BATCH: u32 = 200;
 const INJECT_SEQ_BASE: u32 = 1_000;
+/// The source a reload swaps in. The receiver can withhold its REG3.
+const REPLACEMENT_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+/// From the replacement's REG2 to the reorder seen in the stats: one
+/// housekeeping tick and scheduling headroom, leaving 1.5 s of the sender's
+/// 5 s startup grace for the delayed REG3 to be read.
+const REORDER_WITHIN_GRACE: Duration = Duration::from_millis(3_500);
 
 // ---- A minimal SRTLA receiver ----------------------------------------------
 
@@ -53,12 +60,20 @@ const INJECT_SEQ_BASE: u32 = 1_000;
 struct MiniReceiver {
     port: u16,
     data_packets: Arc<AtomicU64>,
+    /// Every REG2 that named the current group, answered or not.
+    registrations: mpsc::Receiver<(SocketAddr, [u8; SRTLA_ID_LEN])>,
+    /// The source of every REG2, whatever it named.
+    all_reg2: mpsc::Receiver<SocketAddr>,
+    replacement_keepalives: mpsc::Receiver<SocketAddr>,
+    socket: UdpSocket,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MiniReceiver {
-    fn start() -> Self {
+    /// With `delay_replacement`, a REG2 from [`REPLACEMENT_IP`] gets no REG3
+    /// until the test sends one itself.
+    fn start(delay_replacement: bool) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind mini receiver");
         let port = socket.local_addr().expect("receiver addr").port();
         socket
@@ -68,10 +83,15 @@ impl MiniReceiver {
         let data_packets = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
+        let (registration_tx, registrations) = mpsc::channel();
+        let (reg2_tx, all_reg2) = mpsc::channel();
+        let (keepalive_tx, replacement_keepalives) = mpsc::channel();
+        let reply_socket = socket.try_clone().expect("clone receiver socket");
         let counter = data_packets.clone();
         let halt = stop.clone();
         let handle = thread::spawn(move || {
             let mut buf = [0u8; 2048];
+            let mut group = None;
             while !halt.load(Ordering::Relaxed) {
                 let Ok((n, peer)) = socket.recv_from(&mut buf) else {
                     continue;
@@ -79,13 +99,33 @@ impl MiniReceiver {
                 if n < 2 {
                     continue;
                 }
-                serve(&socket, &buf[..n], peer, &counter);
+                if buf[..2] == SRTLA_TYPE_REG2.to_be_bytes() {
+                    let _ = reg2_tx.send(peer);
+                }
+                let is_replacement = peer.ip() == REPLACEMENT_IP;
+                if is_replacement && buf[..2] == SRTLA_TYPE_KEEPALIVE.to_be_bytes() {
+                    let _ = keepalive_tx.send(peer);
+                }
+                if let Some(id) = serve(
+                    &socket,
+                    &buf[..n],
+                    peer,
+                    &counter,
+                    &mut group,
+                    delay_replacement && is_replacement,
+                ) {
+                    let _ = registration_tx.send((peer, id));
+                }
             }
         });
 
         Self {
             port,
             data_packets,
+            registrations,
+            all_reg2,
+            replacement_keepalives,
+            socket: reply_socket,
             stop,
             handle: Some(handle),
         }
@@ -101,7 +141,15 @@ impl Drop for MiniReceiver {
     }
 }
 
-fn serve(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr, data_packets: &AtomicU64) {
+/// Returns the group a REG2 named when it is the current one.
+fn serve(
+    socket: &UdpSocket,
+    pkt: &[u8],
+    peer: SocketAddr,
+    data_packets: &AtomicU64,
+    group: &mut Option<[u8; SRTLA_ID_LEN]>,
+    delay_reg3: bool,
+) -> Option<[u8; SRTLA_ID_LEN]> {
     // SRT data packets carry a clear high bit; everything else is SRTLA control.
     if pkt[0] & 0x80 == 0 {
         data_packets.fetch_add(1, Ordering::Relaxed);
@@ -112,7 +160,7 @@ fn serve(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr, data_packets: &Atomic
             ack[4..8].copy_from_slice(&seq.to_be_bytes());
             let _ = socket.send_to(&ack, peer);
         }
-        return;
+        return None;
     }
 
     match u16::from_be_bytes([pkt[0], pkt[1]]) {
@@ -123,18 +171,25 @@ fn serve(socket: &UdpSocket, pkt: &[u8], peer: SocketAddr, data_packets: &Atomic
             reply[0..2].copy_from_slice(&SRTLA_TYPE_REG2.to_be_bytes());
             reply[2..2 + SRTLA_ID_LEN].copy_from_slice(&pkt[2..2 + SRTLA_ID_LEN]);
             reply[2 + SRTLA_ID_LEN / 2..].fill(0xab);
+            *group = Some(reply[2..].try_into().unwrap());
             let _ = socket.send_to(&reply, peer);
         }
-        SRTLA_TYPE_REG2 => {
-            let mut reply = [0u8; 2];
-            reply.copy_from_slice(&SRTLA_TYPE_REG3.to_be_bytes());
-            let _ = socket.send_to(&reply, peer);
+        SRTLA_TYPE_REG2 if pkt.len() == 2 + SRTLA_ID_LEN => {
+            let id = pkt[2..].try_into().unwrap();
+            if *group == Some(id) {
+                if !delay_reg3 {
+                    let _ = socket.send_to(&SRTLA_TYPE_REG3.to_be_bytes(), peer);
+                }
+                return Some(id);
+            }
+            let _ = socket.send_to(&SRTLA_TYPE_REG_NGP.to_be_bytes(), peer);
         }
         SRTLA_TYPE_KEEPALIVE => {
             let _ = socket.send_to(pkt, peer);
         }
         _ => {}
     }
+    None
 }
 
 // ---- Driving the sender -----------------------------------------------------
@@ -158,6 +213,32 @@ impl Sender {
             .expect("run kill -HUP");
         assert!(status.success(), "kill -HUP failed");
     }
+}
+
+/// Start the sender on an OS-picked SRT port with two-source telemetry, and
+/// return it with that port.
+fn spawn_sender(ips: &Path, stats: &Path, receiver_port: u16) -> (Sender, u16) {
+    let child = Command::new(BIN)
+        .args([
+            "0",
+            "127.0.0.1",
+            &receiver_port.to_string(),
+            ips.to_str().unwrap(),
+            "--stats-file",
+            stats.to_str().unwrap(),
+            "--stats-file-interval",
+            &STATS_INTERVAL_MS.to_string(),
+        ])
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn srtla_send");
+    // Owned by the kill-and-reap guard before the first step that can panic.
+    let mut sender = Sender { child };
+    let srt_port = listening_port(&mut sender.child);
+    (sender, srt_port)
 }
 
 /// The port the sender reports binding in its listener log. It is started on
@@ -188,7 +269,7 @@ fn listening_port(child: &mut Child) -> u16 {
 
 /// Read the published telemetry document, tolerating the atomic-publish window
 /// in which the file does not yet exist.
-fn read_stats(path: &std::path::Path) -> Option<serde_json::Value> {
+fn read_stats(path: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -263,33 +344,14 @@ fn inject(encoder: &UdpSocket, port: u16, first_seq: u32, count: u32) {
 
 #[test]
 fn bond_bytes_sent_total_is_monotonic_across_a_sighup_link_removal() {
-    let receiver = MiniReceiver::start();
+    let receiver = MiniReceiver::start(false);
     let dir = tempfile::tempdir().expect("tempdir");
     let ips = dir.path().join("ips.txt");
     let stats = dir.path().join("stats.json");
     std::fs::write(&ips, "127.0.0.1\n127.0.0.2\n").expect("write ips file");
 
     let encoder = UdpSocket::bind("127.0.0.1:0").expect("bind injector");
-    let child = Command::new(BIN)
-        .args([
-            "0",
-            "127.0.0.1",
-            &receiver.port.to_string(),
-            ips.to_str().unwrap(),
-            "--stats-file",
-            stats.to_str().unwrap(),
-            "--stats-file-interval",
-            &STATS_INTERVAL_MS.to_string(),
-        ])
-        .env("RUST_LOG", "info")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn srtla_send");
-    // Owned by the kill-and-reap guard before the first step that can panic.
-    let mut sender = Sender { child };
-    let srt_port = listening_port(&mut sender.child);
+    let (sender, srt_port) = spawn_sender(&ips, &stats, receiver.port);
 
     // Given: BOTH uplinks have finished REG1/REG2/REG3 and are schedulable.
     let ready = wait_for(READY_TIMEOUT, || {
@@ -365,5 +427,99 @@ fn bond_bytes_sent_total_is_monotonic_across_a_sighup_link_removal() {
     assert!(
         receiver.data_packets.load(Ordering::Relaxed) > 0,
         "the mini receiver never saw forwarded data; the bond was not actually carrying"
+    );
+}
+
+/// A source added by a plain IP list joins the live group at once, and the
+/// socket that asked is the one that finishes the handshake.
+#[test]
+fn reloaded_link_joins_promptly_after_reordering_during_registration() {
+    let receiver = MiniReceiver::start(true);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ips = dir.path().join("ips.txt");
+    let stats = dir.path().join("stats.json");
+    std::fs::write(&ips, "127.0.0.1\n127.0.0.2\n").expect("write ips file");
+    let (sender, _srt_port) = spawn_sender(&ips, &stats, receiver.port);
+
+    let first = receiver
+        .registrations
+        .recv_timeout(READY_TIMEOUT)
+        .expect("first link REG2");
+    let second = receiver
+        .registrations
+        .recv_timeout(READY_TIMEOUT)
+        .expect("second link REG2");
+    assert_ne!(first.0.ip(), second.0.ip(), "both sources must register");
+    assert_eq!(first.1, second.1, "both sources must join one group");
+    wait_for(READY_TIMEOUT, || {
+        let snapshot = read_stats(&stats)?;
+        (snapshot["connections"].as_array()?.len() == 2 && all_links_active(&snapshot))
+            .then_some(())
+    })
+    .expect("sender must have accepted both REG3 replies");
+
+    assert!(receiver.registrations.try_iter().count() == 0);
+    // Discard the initial registration.
+    receiver.all_reg2.try_iter().for_each(drop);
+    std::fs::write(&ips, "127.0.0.1\n127.0.0.3\n").expect("replace second source");
+    sender.sighup();
+    // A reload can land on the next one-second housekeeping tick. Three seconds
+    // allows scheduling headroom but stays below the five-second startup grace.
+    let (replacement, group_id) = receiver
+        .registrations
+        .recv_timeout(Duration::from_secs(3))
+        .expect("replacement must send REG2 before the startup grace expires");
+    // The replacement's startup grace began when its socket was made, just
+    // before this REG2, and the sender holds no test clock. The reorder and
+    // the REG3 below have to fit in it: once it ends, housekeeping replaces
+    // the socket and the handshake cannot finish on the one that asked.
+    let reorder_by = Instant::now() + REORDER_WITHIN_GRACE;
+    assert_eq!(
+        replacement.ip(),
+        REPLACEMENT_IP,
+        "only the replacement should register"
+    );
+    assert_eq!(
+        group_id, first.1,
+        "replacement must join the existing group"
+    );
+
+    std::fs::write(&ips, "127.0.0.3\n127.0.0.1\n").expect("move replacement to first slot");
+    sender.sighup();
+    wait_for(reorder_by.saturating_duration_since(Instant::now()), || {
+        let snapshot = read_stats(&stats)?;
+        let rows = snapshot["connections"].as_array()?;
+        // REG3 is still withheld. The inactive row can move to slot 0 only
+        // once the reorder has applied and the new order has been published.
+        (rows.len() == 2
+            && rows[0]["weight_percent"].as_u64()? == 0
+            && rows[1]["weight_percent"].as_u64()? > 0)
+            .then_some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "reorder must move the unregistered socket to the first slot within \
+             {REORDER_WITHIN_GRACE:?} of its REG2, inside its startup grace"
+        )
+    });
+    assert!(receiver.replacement_keepalives.try_recv().is_err());
+
+    receiver
+        .socket
+        .send_to(&SRTLA_TYPE_REG3.to_be_bytes(), replacement)
+        .expect("release delayed REG3");
+    assert_eq!(
+        receiver
+            .replacement_keepalives
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replacement must send keepalive after accepting delayed REG3"),
+        replacement,
+        "the same socket must complete its original handshake (a keepalive from another port \
+         means the startup grace ran out and housekeeping replaced the socket)",
+    );
+    assert_eq!(
+        receiver.all_reg2.try_iter().collect::<Vec<_>>(),
+        [replacement],
+        "only the replacement may send REG2 after the first reload",
     );
 }
