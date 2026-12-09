@@ -400,3 +400,32 @@ fn remove_only_reload_applies_when_group_recovery_expires() {
         "reload discarded REG1 before its existing reply deadline"
     );
 }
+
+#[test]
+fn remove_only_reload_preserves_recovery_socket_across_housekeeping() {
+    let (f, reg1, _) = lose_group_during_remove_only_reload();
+    let old = reg1.1;
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+
+    // Leave the sender ticking while the receiver's REG2 is in transit.
+    assert_eq!(
+        f.wait_next_stats(|s| s["active_links"] == 0)["total_links"],
+        2
+    );
+    let new_group = f.reply_reg2(reg1);
+    let (_, peer) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        packet == new_group && peer.ip() == old.ip()
+    });
+    assert_eq!(peer, old, "REG2 must come from the original REG1 socket");
+
+    // Let housekeeping run again with REG3 outstanding.
+    assert_eq!(
+        f.wait_next_stats(|s| s["active_links"] == 0)["total_links"],
+        2
+    );
+    f.confirm(old);
+    let recovered = f.wait_next_stats(|s| s["active_links"] == 1);
+    assert_eq!(recovered["total_links"], 2);
+    assert_eq!(recovered["links"][0]["link_id"], "incumbent");
+    assert_eq!(recovered["links"][0]["connected"], true);
+}

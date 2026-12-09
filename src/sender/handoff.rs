@@ -62,7 +62,7 @@ impl Handoff {
         let asked_ms = now_ms();
         // One still joining counts: it can finish within the deadline.
         let kept_link = live.0.iter().any(|c| plan.keeps(c.conn_id));
-        let waiting_for_group_recovery = plan.removes_recovering_uplink(reg, asked_ms);
+        let waiting_for_group_recovery = plan.recovery_uplink_to_preserve(reg, asked_ms).is_some();
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -199,7 +199,9 @@ impl Handoff {
             return HandoffAction::Wait;
         }
         let now = now_ms();
-        if self.plan.removes_recovering_uplink(reg, now) && self.same_receiver(live, epoch) {
+        if self.plan.recovery_uplink_to_preserve(reg, now).is_some()
+            && self.same_receiver(live, epoch)
+        {
             self.waiting_for_group_recovery = true;
             return HandoffAction::Wait;
         }
