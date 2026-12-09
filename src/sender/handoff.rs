@@ -198,7 +198,9 @@ impl Handoff {
             return HandoffAction::Wait;
         }
         let now = now_ms();
-        if self.plan.removes_recovering_uplink(reg, now) && self.same_receiver(live, epoch) {
+        if self.plan.recovery_uplink_to_preserve(reg, now).is_some()
+            && self.same_receiver(live, epoch)
+        {
             self.waiting_for_group_recovery = true;
             return HandoffAction::Wait;
         }
