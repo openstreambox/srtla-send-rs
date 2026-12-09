@@ -159,6 +159,18 @@ impl ReloadPlan {
         })
     }
 
+    /// The socket this remove-only reload would retire while its recovery
+    /// exchange can still complete.
+    #[cfg(unix)]
+    pub(super) fn recovery_uplink_to_preserve(
+        &self,
+        reg: &SrtlaRegistrationManager,
+        now: u64,
+    ) -> Option<u64> {
+        reg.group_recovery_uplink(now)
+            .filter(|&id| !self.keeps(id) && self.claimed.iter().all(Option::is_some))
+    }
+
     #[cfg(unix)]
     pub(super) fn keeps(&self, conn_id: u64) -> bool {
         self.claimed.contains(&Some(conn_id))

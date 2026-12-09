@@ -34,6 +34,7 @@ pub async fn handle_housekeeping(
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
     packet_tx: &UnboundedSender<UplinkPacket>,
     rehome: &mut RehomeGate,
+    protected_recovery: Option<ConnectionId>,
 ) -> Result<()> {
     // If we're waiting on a REG2 response past the timeout, proactively retry REG1
     let current_ms = now_ms;
@@ -86,6 +87,11 @@ pub async fn handle_housekeeping(
 
         // Simple reconnect-on-timeout, then allow reg driver to proceed
         if conn.is_timed_out(current_ms) {
+            // A remove-only reload is waiting for this exchange. Keep the
+            // socket through its reply deadline unless egress forced a rebind.
+            if protected_recovery == Some(conn.conn_id) {
+                continue;
+            }
             if conn.try_begin_reconnect(current_ms) {
                 let label = conn.label.clone();
                 if conn.telemetry(current_ms).connection_established_ms == 0 {
@@ -136,6 +142,21 @@ pub async fn handle_housekeeping(
         if reader_dead && let Some(io) = conn_io.get(&conn.conn_id) {
             warn!("{}: uplink reader task ended; restarting", conn.label);
             restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+        }
+    }
+
+    // No registered uplink has heard the receiver for a while: ask it, beside
+    // the keepalives above, whether it still knows the group.
+    if let Some(check) = reg.group_check(connections, current_ms) {
+        for &conn_id in &check.links {
+            let sent = match conn_io.get(&conn_id) {
+                Some(io) => io.send_control_padded(&check.request).await.is_ok(),
+                None => false,
+            };
+            if !sent {
+                debug!("group check REG2 not sent on uplink {conn_id:x}");
+                reg.group_check_not_sent(conn_id);
+            }
         }
     }
 
@@ -286,6 +307,8 @@ mod tests {
     };
 
     #[cfg(target_os = "linux")]
+    mod group_check;
+    #[cfg(target_os = "linux")]
     mod rebind;
 
     #[tokio::test]
@@ -327,6 +350,7 @@ mod tests {
             &mut reader_handles,
             &packet_tx,
             &mut RehomeGate::new(false),
+            None,
         )
         .await
         .expect("housekeeping on an active connection must not fail");
@@ -386,6 +410,7 @@ mod tests {
             &mut reader_handles,
             &packet_tx,
             &mut RehomeGate::new(false),
+            None,
         )
         .await;
         assert!(armed.is_ok(), "arming the all-failed timer must not error");
@@ -404,6 +429,7 @@ mod tests {
             &mut reader_handles,
             &packet_tx,
             &mut RehomeGate::new(false),
+            None,
         )
         .await;
         assert!(
@@ -424,6 +450,7 @@ mod tests {
             &mut reader_handles,
             &packet_tx,
             &mut RehomeGate::new(false),
+            None,
         )
         .await;
         assert!(
@@ -503,6 +530,7 @@ mod tests {
                 &mut self.reader_handles,
                 &packet_tx,
                 gate,
+                None,
             )
             .await
         }

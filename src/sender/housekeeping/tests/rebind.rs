@@ -163,6 +163,7 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
             &mut bond.reader_handles,
             &tx,
             &mut RehomeGate::new(false),
+            None,
         )
         .await
         .unwrap();
@@ -235,7 +236,7 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
         &mut ClientDedup::new(),
         None,
         &listener,
-        &bond.seq_tracker,
+        &mut bond.seq_tracker,
         &config.snapshot(),
         &config,
         retry_at,

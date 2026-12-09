@@ -416,6 +416,7 @@ pub async fn run_sender_with_config(
             &mut reader_handles,
             &packet_tx,
             &mut rehome,
+            None,
         )
         .await
         {
@@ -493,6 +494,37 @@ pub async fn run_sender_with_config(
     }
 
     #[cfg(unix)]
+    macro_rules! admit_mapped_reload {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let plan = $plan;
+            let staged = $staged;
+            let update = $update;
+            if plan.needs_handoff(&connections, &conn_io)
+                || plan
+                    .recovery_uplink_to_preserve(&reg, srtla_core::utils::now_ms())
+                    .is_some()
+            {
+                match handoff::Handoff::new(
+                    (plan, staged, update),
+                    (&connections, &conn_io),
+                    (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                ) {
+                    Ok(waiting) => {
+                        info!("mapped reload waiting for a replacement to deliver");
+                        pending_handoff = Some(waiting);
+                    }
+                    Err(error) => {
+                        warn!("mapped reload refused; retaining live sockets: {error:#}");
+                        link_source.admission_failed();
+                    }
+                }
+            } else {
+                commit_mapped_reload!(plan, staged, update);
+            }
+        }};
+    }
+
+    #[cfg(unix)]
     macro_rules! apply_prepared_reload {
         ($plan:expr, $answer:expr) => {{
             check_reload_shutdown!();
@@ -513,25 +545,7 @@ pub async fn run_sender_with_config(
             match update {
                 Some(update) if update.is_candidate() => {
                     match staged.collect::<Result<connections::StagedUplinks>>() {
-                        Ok(staged) if plan.needs_handoff(&connections, &conn_io) => {
-                            match handoff::Handoff::new(
-                                (plan, staged, update),
-                                (&connections, &conn_io),
-                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                            ) {
-                                Ok(waiting) => {
-                                    info!("mapped reload waiting for a replacement to deliver");
-                                    pending_handoff = Some(waiting);
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "mapped reload refused; retaining live sockets: {error:#}"
-                                    );
-                                    link_source.admission_failed();
-                                }
-                            }
-                        }
-                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
+                        Ok(staged) => admit_mapped_reload!(plan, staged, update),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -552,16 +566,23 @@ pub async fn run_sender_with_config(
         ($($sighup_branch:tt)*) => {
             loop {
                 #[cfg(unix)]
-                if pending_handoff.as_ref().is_some_and(|waiting| {
-                    waiting.ready_without_join(
+                if let Some(mut waiting) = pending_handoff.take() {
+                    let action = waiting.action(
                         (&connections, &conn_io),
                         (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                    )
-                }) && let Some(waiting) = pending_handoff.take()
-                {
-                    check_reload_shutdown!();
-                    info!("mapped handoff safe without a new join");
-                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                    );
+                    match action {
+                        handoff::HandoffAction::Wait => pending_handoff = Some(waiting),
+                        handoff::HandoffAction::Commit => {
+                            check_reload_shutdown!();
+                            info!("mapped handoff safe without a new join");
+                            commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        }
+                        handoff::HandoffAction::Reevaluate => {
+                            check_reload_shutdown!();
+                            admit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        }
+                    }
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
@@ -609,7 +630,7 @@ pub async fn run_sender_with_config(
                                     &mut client_dedup,
                                     client_pin.addr(),
                                     &local_listener,
-                                    &seq_tracker,
+                                    &mut seq_tracker,
                                     &config_snap,
                                     &config,
                                 )
@@ -632,7 +653,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                                 now_ms,
@@ -646,7 +667,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                             ).await;
@@ -658,6 +679,12 @@ pub async fn run_sender_with_config(
                     _ = housekeeping_timer.tick() => {
                         let classic = config.mode().is_classic();
                         let tick_now_ms = srtla_core::utils::now_ms();
+                        #[cfg(unix)]
+                        let protected_recovery = pending_handoff.as_ref().and_then(|waiting| {
+                            waiting.plan.recovery_uplink_to_preserve(&reg, tick_now_ms)
+                        });
+                        #[cfg(not(unix))]
+                        let protected_recovery = None;
                         if let Err(err) = handle_housekeeping(
                             &mut connections,
                             &mut conn_io,
@@ -670,12 +697,13 @@ pub async fn run_sender_with_config(
                             &mut reader_handles,
                             &packet_tx,
                             &mut rehome,
+                            protected_recovery,
                         ).await {
                             warn!("housekeeping failed: {err}");
                         }
                         #[cfg(unix)]
                         if pending_handoff.as_ref().is_some_and(|waiting| {
-                            !waiting.same_bond((&connections, &conn_io), rehome.rehome_count(), &reg)
+                            !waiting.still_current((&connections, &conn_io), rehome.rehome_count(), &reg)
                         }) {
                             pending_handoff = None;
                             warn!("mapped handoff refused: receiver changed before confirmation");
@@ -755,7 +783,7 @@ pub async fn run_sender_with_config(
                             &mut client_dedup,
                             client_pin.addr(),
                             &local_listener,
-                            &seq_tracker,
+                            &mut seq_tracker,
                             &config_snap,
                             &config,
                         )
@@ -825,7 +853,7 @@ pub async fn run_sender_with_config(
                 &mut client_dedup,
                 client_pin.addr(),
                 &local_listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config_snap,
                 &config,
             )
