@@ -493,6 +493,35 @@ pub async fn run_sender_with_config(
     }
 
     #[cfg(unix)]
+    macro_rules! admit_mapped_reload {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let plan = $plan;
+            let staged = $staged;
+            let update = $update;
+            if plan.needs_handoff(&connections, &conn_io)
+                || plan.removes_recovering_uplink(&reg, srtla_core::utils::now_ms())
+            {
+                match handoff::Handoff::new(
+                    (plan, staged, update),
+                    (&connections, &conn_io),
+                    (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                ) {
+                    Ok(waiting) => {
+                        info!("mapped reload waiting for a replacement to deliver");
+                        pending_handoff = Some(waiting);
+                    }
+                    Err(error) => {
+                        warn!("mapped reload refused; retaining live sockets: {error:#}");
+                        link_source.admission_failed();
+                    }
+                }
+            } else {
+                commit_mapped_reload!(plan, staged, update);
+            }
+        }};
+    }
+
+    #[cfg(unix)]
     macro_rules! apply_prepared_reload {
         ($plan:expr, $answer:expr) => {{
             check_reload_shutdown!();
@@ -513,25 +542,7 @@ pub async fn run_sender_with_config(
             match update {
                 Some(update) if update.is_candidate() => {
                     match staged.collect::<Result<connections::StagedUplinks>>() {
-                        Ok(staged) if plan.needs_handoff(&connections, &conn_io) => {
-                            match handoff::Handoff::new(
-                                (plan, staged, update),
-                                (&connections, &conn_io),
-                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                            ) {
-                                Ok(waiting) => {
-                                    info!("mapped reload waiting for a replacement to deliver");
-                                    pending_handoff = Some(waiting);
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "mapped reload refused; retaining live sockets: {error:#}"
-                                    );
-                                    link_source.admission_failed();
-                                }
-                            }
-                        }
-                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
+                        Ok(staged) => admit_mapped_reload!(plan, staged, update),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
@@ -552,16 +563,23 @@ pub async fn run_sender_with_config(
         ($($sighup_branch:tt)*) => {
             loop {
                 #[cfg(unix)]
-                if pending_handoff.as_ref().is_some_and(|waiting| {
-                    waiting.ready_without_join(
+                if let Some(mut waiting) = pending_handoff.take() {
+                    let action = waiting.action(
                         (&connections, &conn_io),
                         (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                    )
-                }) && let Some(waiting) = pending_handoff.take()
-                {
-                    check_reload_shutdown!();
-                    info!("mapped handoff safe without a new join");
-                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                    );
+                    match action {
+                        handoff::HandoffAction::Wait => pending_handoff = Some(waiting),
+                        handoff::HandoffAction::Commit => {
+                            check_reload_shutdown!();
+                            info!("mapped handoff safe without a new join");
+                            commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        }
+                        handoff::HandoffAction::Reevaluate => {
+                            check_reload_shutdown!();
+                            admit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        }
+                    }
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
@@ -675,7 +693,7 @@ pub async fn run_sender_with_config(
                         }
                         #[cfg(unix)]
                         if pending_handoff.as_ref().is_some_and(|waiting| {
-                            !waiting.same_bond((&connections, &conn_io), rehome.rehome_count(), &reg)
+                            !waiting.still_current((&connections, &conn_io), rehome.rehome_count(), &reg)
                         }) {
                             pending_handoff = None;
                             warn!("mapped handoff refused: receiver changed before confirmation");

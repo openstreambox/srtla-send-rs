@@ -159,6 +159,19 @@ impl ReloadPlan {
         })
     }
 
+    /// Keep a remove-only reload from retiring the socket that started group
+    /// recovery while its registration exchange can still complete.
+    #[cfg(unix)]
+    pub(super) fn removes_recovering_uplink(
+        &self,
+        reg: &SrtlaRegistrationManager,
+        now: u64,
+    ) -> bool {
+        reg.group_recovery_uplink(now)
+            .is_some_and(|id| !self.keeps(id))
+            && self.claimed.iter().all(Option::is_some)
+    }
+
     #[cfg(unix)]
     pub(super) fn keeps(&self, conn_id: u64) -> bool {
         self.claimed.contains(&Some(conn_id))
