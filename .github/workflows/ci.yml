@@ -431,7 +431,7 @@ jobs:
 
   test-macos:
     name: Test (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 20
     needs: changes
     if: needs.changes.outputs.code == 'true'
