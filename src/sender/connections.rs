@@ -163,6 +163,23 @@ impl ReloadPlan {
     pub(super) fn keeps(&self, conn_id: u64) -> bool {
         self.claimed.contains(&Some(conn_id))
     }
+
+    #[cfg(unix)]
+    pub(super) fn removes_recovering_uplink(
+        &self,
+        reg: &SrtlaRegistrationManager,
+        now: u64,
+    ) -> bool {
+        reg.group_recovery_uplink(now)
+            .is_some_and(|id| !self.keeps(id))
+            && self.keeps_only_existing_uplinks()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn keeps_only_existing_uplinks(&self) -> bool {
+        !self.claimed.is_empty() && self.claimed.iter().all(Option::is_some)
+    }
+
 }
 
 /// Stop scheduling on the links a queued reload removes.

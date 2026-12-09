@@ -34,7 +34,14 @@ pub(super) struct Handoff {
     request: Request,
     asked_ms: u64,
     deadline: Instant,
+    waiting_for_group_recovery: bool,
     attempt: JoinAttempt,
+}
+
+pub(super) enum HandoffAction {
+    Wait,
+    Commit,
+    Reevaluate,
 }
 
 pub(super) struct Witness {
@@ -55,6 +62,7 @@ impl Handoff {
         let asked_ms = now_ms();
         // One still joining counts: it can finish within the deadline.
         let kept_link = live.0.iter().any(|c| plan.keeps(c.conn_id));
+        let waiting_for_group_recovery = plan.removes_recovering_uplink(reg, asked_ms);
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -157,18 +165,23 @@ impl Handoff {
             request,
             asked_ms,
             deadline,
+            waiting_for_group_recovery,
             attempt,
         })
     }
 
-    pub(super) fn same_bond(
+    pub(super) fn still_current(
         &self,
         live: (&[SrtlaConnection], &ConnIoMap),
         epoch: u64,
         reg: &SrtlaRegistrationManager,
     ) -> bool {
+        self.same_receiver(live, epoch)
+            && (self.waiting_for_group_recovery || self.request == reg.current_group_reg2())
+    }
+
+    fn same_receiver(&self, live: (&[SrtlaConnection], &ConnIoMap), epoch: u64) -> bool {
         epoch == self.epoch
-            && self.request == reg.current_group_reg2()
             && super::connections::pinned_remotes(live.0, live.1) == self.plan.pinned
     }
 
@@ -176,13 +189,30 @@ impl Handoff {
     /// keepalive sent after it was asked for, or nothing it drops still works
     /// and no socket is joining.
     /// An older reply says nothing about a path that has since died.
-    pub(super) fn ready_without_join(
-        &self,
+    pub(super) fn action(
+        &mut self,
         live: (&[SrtlaConnection], &ConnIoMap),
         authority: (u64, u64, &SrtlaRegistrationManager),
-    ) -> bool {
+    ) -> HandoffAction {
         let (order, epoch, reg) = authority;
+        if order != self.order {
+            return HandoffAction::Wait;
+        }
         let now = now_ms();
+        if self.plan.removes_recovering_uplink(reg, now) && self.same_receiver(live, epoch) {
+            self.waiting_for_group_recovery = true;
+            return HandoffAction::Wait;
+        }
+        if self.waiting_for_group_recovery {
+            return if self.same_receiver(live, epoch) {
+                HandoffAction::Reevaluate
+            } else {
+                HandoffAction::Wait
+            };
+        }
+        if self.request != reg.current_group_reg2() {
+            return HandoffAction::Wait;
+        }
         let delivered = live.0.iter().any(|c| {
             c.echoed_keepalive_sent_ms > self.asked_ms
                 && self.plan.keeps(c.conn_id)
@@ -191,10 +221,14 @@ impl Handoff {
         // Never apply early over a join in flight: its reply would be discarded.
         let nothing_to_protect =
             self.staged.iter().all(Option::is_none) && !self.plan.needs_handoff(live.0, live.1);
-        (delivered || nothing_to_protect)
-            && order == self.order
+        if (delivered || nothing_to_protect)
             && Instant::now() < self.deadline
-            && self.same_bond(live, epoch, reg)
+            && self.same_receiver(live, epoch)
+        {
+            HandoffAction::Commit
+        } else {
+            HandoffAction::Wait
+        }
     }
 
     pub(super) fn confirm(
@@ -210,7 +244,9 @@ impl Handoff {
             reg.receiver_heard();
         }
         ensure!(
-            order == self.order && self.same_bond(live, epoch, reg),
+            order == self.order
+                && self.same_receiver(live, epoch)
+                && self.request == reg.current_group_reg2(),
             "handoff no longer describes the current reload or receiver"
         );
         ensure!(
@@ -251,7 +287,9 @@ fn unpad_control(packet: &[u8], bare_len: usize) -> &[u8] {
 
 pub(super) async fn next(handoff: &mut Option<Handoff>) -> Result<Witness> {
     match handoff {
-        Some(handoff) => handoff.attempt.as_mut().await,
-        None => pending().await,
+        // Recheck the recovery on incoming packets and housekeeping ticks.
+        // The handoff's original deadline only bounds its delivery wait.
+        Some(handoff) if !handoff.waiting_for_group_recovery => handoff.attempt.as_mut().await,
+        _ => pending().await,
     }
 }
