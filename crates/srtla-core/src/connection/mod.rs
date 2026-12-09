@@ -346,6 +346,8 @@ pub struct SrtlaConnection {
     /// stale. `0` = no proof yet. Read only by the `stall_deselect` selection
     /// guard; never a liveness/timeout signal.
     pub last_ack_or_rtt_sample_ms: u64,
+    /// Send time of the newest keepalive echoed on this uplink.
+    pub echoed_keepalive_sent_ms: u64,
     /// Payload packets handed to this link since its last delivery proof
     /// ([`Self::last_ack_or_rtt_sample_ms`]). Reset only where that proof is
     /// stamped (and on a reset), never by NAKs or cumulative SRT ACKs: those
@@ -617,6 +619,7 @@ impl SrtlaConnection {
             last_received: None,
             last_keepalive_sent: None,
             last_ack_or_rtt_sample_ms: 0,
+            echoed_keepalive_sent_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
@@ -1165,6 +1168,9 @@ impl SrtlaConnection {
         }
         if rtt::keepalive_echo_proves_delivery(data, now_ms) {
             self.note_delivery_proof(now_ms);
+            if let Some(sent_ms) = Keepalive::timestamp(data) {
+                self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
+            }
         }
     }
 
@@ -1481,6 +1487,7 @@ impl SrtlaConnection {
         // engagements over the link's life, and a reset is often the *result*
         // of the stall it just latched on.
         self.last_ack_or_rtt_sample_ms = 0;
+        self.echoed_keepalive_sent_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.stall_gated = false;

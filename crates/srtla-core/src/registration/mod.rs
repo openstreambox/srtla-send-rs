@@ -64,6 +64,14 @@ pub struct RegDriverSends {
     pub broadcast_reg2: Option<[u8; SRTLA_TYPE_REG2_LEN]>,
 }
 
+/// The exchange started by a checked group loss. A retry of REG1 must
+/// not extend the wait for that exchange indefinitely.
+struct GroupRecovery {
+    conn_id: u64,
+    deadline_ms: u64,
+    awaiting_reg2: bool,
+}
+
 pub struct SrtlaRegistrationManager {
     pub srtla_id: [u8; SRTLA_ID_LEN],
     pending_reg2_conn: Option<u64>,
@@ -99,6 +107,7 @@ pub struct SrtlaRegistrationManager {
     /// This round of checks already ended the group. The other uplinks'
     /// answers to the same round change nothing.
     group_check_lost: bool,
+    group_recovery: Option<GroupRecovery>,
     out_of_phase: OutOfPhaseCounters,
 }
 
@@ -129,6 +138,7 @@ impl SrtlaRegistrationManager {
             group_checks: SmallVec::new(),
             group_check_sent_at_ms: 0,
             group_check_lost: false,
+            group_recovery: None,
             out_of_phase: OutOfPhaseCounters::default(),
         }
     }
@@ -173,6 +183,7 @@ impl SrtlaRegistrationManager {
         self.connected_snapshot.clear();
         self.group_checks.clear();
         self.group_check_lost = false;
+        self.group_recovery = None;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -520,6 +531,11 @@ impl SrtlaRegistrationManager {
                 conn_id
             );
             self.group_check_lost = true;
+            self.group_recovery = Some(GroupRecovery {
+                conn_id,
+                deadline_ms: now_ms + REG2_TIMEOUT * 1000,
+                awaiting_reg2: true,
+            });
             // Every uplink was registered in the group that is gone.
             self.active_connections = 0;
             self.connected_snapshot.clear();
@@ -568,6 +584,14 @@ impl SrtlaRegistrationManager {
             );
             self.pending_reg2_conn = None;
             self.pending_timeout_at_ms = now_ms + REG3_TIMEOUT * 1000;
+            if let Some(recovery) = &mut self.group_recovery
+                && recovery.conn_id == conn_id
+                && recovery.awaiting_reg2
+                && now_ms < recovery.deadline_ms
+            {
+                recovery.deadline_ms = self.pending_timeout_at_ms;
+                recovery.awaiting_reg2 = false;
+            }
             self.broadcast_reg2_pending = true;
             // stop sending REG1 until next REG_NGP
             self.reg1_target_conn = None;
@@ -598,6 +622,13 @@ impl SrtlaRegistrationManager {
             return false;
         }
         self.revoke_reg3_grant(conn_id);
+        if self
+            .group_recovery
+            .as_ref()
+            .is_some_and(|recovery| !recovery.awaiting_reg2)
+        {
+            self.group_recovery = None;
+        }
         self.has_connected = true;
         true
     }
@@ -719,6 +750,16 @@ impl SrtlaRegistrationManager {
         self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
     }
 
+    /// The uplink that initiated an unexpired recovery after a group check.
+    /// The first accepted REG2 advances to the normal REG3 deadline, and the
+    /// first accepted REG3 ends the wait.
+    pub fn group_recovery_uplink(&self, now: u64) -> Option<u64> {
+        self.group_recovery
+            .as_ref()
+            .filter(|recovery| now < recovery.deadline_ms)
+            .map(|recovery| recovery.conn_id)
+    }
+
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
         if let Some(conn_id) = self.pending_reg2_conn
             && self.pending_timeout_at_ms != 0
@@ -767,6 +808,13 @@ impl SrtlaRegistrationManager {
         self.awaiting_reg3.retain(|id| !removed.contains(id));
         self.connected_snapshot.retain(|id| !removed.contains(id));
         self.group_checks.retain(|id| !removed.contains(id));
+        if self
+            .group_recovery
+            .as_ref()
+            .is_some_and(|recovery| removed.contains(&recovery.conn_id))
+        {
+            self.group_recovery = None;
+        }
         self.probe_results.retain(|r| !removed.contains(&r.conn_id));
     }
 }

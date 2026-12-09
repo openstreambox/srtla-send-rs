@@ -158,6 +158,35 @@ impl ReloadPlan {
                 .iter()
                 .any(|conn| usable(conn) && self.claimed.contains(&Some(conn.conn_id)))
     }
+
+    #[cfg(unix)]
+    pub(super) fn removes_recovering_uplink(
+        &self,
+        reg: &SrtlaRegistrationManager,
+        now: u64,
+    ) -> bool {
+        reg.group_recovery_uplink(now)
+            .is_some_and(|id| !self.keeps(id))
+            && self.keeps_only_existing_uplinks()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn keeps_only_existing_uplinks(&self) -> bool {
+        !self.claimed.is_empty() && self.claimed.iter().all(Option::is_some)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn drops_live_uplink(&self, connections: &[SrtlaConnection], io: &ConnIoMap) -> bool {
+        let now = now_ms();
+        connections.iter().any(|conn| {
+            !self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn keeps(&self, conn_id: u64) -> bool {
+        self.claimed.contains(&Some(conn_id))
+    }
 }
 
 /// Stop scheduling on the links a queued reload removes.

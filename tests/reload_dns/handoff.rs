@@ -1,17 +1,18 @@
 use std::fs;
-use std::net::{Ipv4Addr, UdpSocket};
-use std::time::Duration;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use srtla_protocol::{
-    Keepalive, MIN_CONTROL_PKT_LEN, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG2,
-    SRTLA_TYPE_REG3,
+    Keepalive, MIN_CONTROL_PKT_LEN, REG2_TIMEOUT, SRTLA_TYPE_REG_ERR, SRTLA_TYPE_REG_NGP,
+    SRTLA_TYPE_REG2, SRTLA_TYPE_REG3,
 };
 
-use super::fixture::{Fixture, IPV4, PAYLOAD};
+use super::fixture::{Fixture, IPV4, PAYLOAD, eventually};
 
 const REPLACEMENT: &str = "127.0.0.2\n";
 const NEW_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
 fn check_kept(s: &Value, weight: u64) {
     assert_eq!(s["total_links"], 1);
@@ -214,7 +215,7 @@ fn a_reg3_to_a_refused_handoff_still_ends_the_group_check_round() {
     // the REG_NGP below has been handled.
     fs::write(f.path("freeze-clock"), []).unwrap();
     let (check, from) = f.recv_from(Duration::from_secs(4), |p, from| {
-        from == old && p.starts_with(&srtla_protocol::SRTLA_TYPE_REG2.to_be_bytes())
+        from == old && p.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
     });
     assert_eq!(check, group);
     eprintln!("wire group check REG2 from {from}");
@@ -239,4 +240,68 @@ fn a_reg3_to_a_refused_handoff_still_ends_the_group_check_round() {
     fs::remove_file(f.path("freeze-clock")).unwrap();
     f.keepalive_peer(old);
     f.data(851, old);
+}
+
+// Pause just after the check leaves so housekeeping cannot rebuild the
+// recovering sockets before the receiver replies to REG1.
+fn lose_group_during_remove_only_reload() -> (Fixture, (Vec<u8>, SocketAddr), SocketAddr) {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (old, group) = f.register_group();
+    assert_eq!(old.ip(), Ipv4Addr::LOCALHOST);
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+    f.confirm(standby);
+    f.wait_stats(|s| s["active_links"] == 2);
+    f.go_silent();
+
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+    f.wait_log("waiting for a replacement to deliver");
+
+    fs::write(f.path("freeze-clock"), []).unwrap();
+    f.recv_from(Duration::from_secs(4), |packet, peer| {
+        packet == group && peer == old
+    });
+    f.padded_reply(old, SRTLA_TYPE_REG_NGP);
+    let reg1 = f.reg1();
+    assert_eq!(reg1.1, old);
+    (f, reg1, standby)
+}
+
+#[test]
+fn remove_only_reload_waits_for_group_recovery_and_fresh_delivery() {
+    let (f, reg1, standby) = lose_group_during_remove_only_reload();
+    let old = reg1.1;
+    let new_group = f.reply_reg2(reg1);
+    // REG2 has changed the group, but the incumbent must still finish its join.
+    let (_, first) = f.recv_from(Duration::from_secs(2), |packet, _| packet == new_group);
+    let (_, second) = f.recv_from(Duration::from_secs(2), |packet, _| packet == new_group);
+    assert!((first == old && second == standby) || (first == standby && second == old));
+    let replies = f.log().matches("REG3 from uplink").count();
+    f.confirm(old);
+    f.confirm(standby);
+    eventually("both recovery confirmations", || {
+        (f.log().matches("REG3 from uplink").count() == replies + 2).then_some(())
+    });
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+    // Recovering the group does not replace the required fresh standby echo.
+    assert_eq!(
+        f.wait_next_stats(|s| s["active_links"] == 2)["total_links"],
+        2
+    );
+    f.keepalive_peer(standby);
+    let applied = f.wait_stats(|s| s["total_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "standby");
+}
+
+#[test]
+fn remove_only_reload_applies_when_group_recovery_expires() {
+    let (f, _, _) = lose_group_during_remove_only_reload();
+    let started = Instant::now();
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+    let applied = f.wait_stats(|s| s["total_links"] == 1);
+    assert_eq!(applied["links"][0]["link_id"], "standby");
+    assert!(
+        started.elapsed() >= Duration::from_secs(REG2_TIMEOUT) - Duration::from_millis(250),
+        "reload discarded REG1 before its existing reply deadline"
+    );
 }

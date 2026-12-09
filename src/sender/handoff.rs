@@ -19,7 +19,7 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::connections::{ReloadPlan, StagedUplinks};
 use super::links::MapUpdate;
-use super::uplink::ConnIoMap;
+use super::uplink::{ConnIoMap, has_live_registration};
 
 type Request = [u8; SRTLA_TYPE_REG2_LEN];
 type JoinAttempt = Pin<Box<dyn Future<Output = Result<Witness>> + Send>>;
@@ -31,8 +31,16 @@ pub(super) struct Handoff {
     pub order: u64,
     pub epoch: u64,
     request: Request,
+    asked_ms: u64,
     deadline: Instant,
+    waiting_for_group_recovery: bool,
     attempt: JoinAttempt,
+}
+
+pub(super) enum HandoffAction {
+    Wait,
+    Commit,
+    Reevaluate,
 }
 
 pub(super) struct Witness {
@@ -49,6 +57,9 @@ impl Handoff {
         let (plan, staged, update) = work;
         let (order, epoch, reg) = authority;
         let request = reg.current_group_reg2();
+        let asked_ms = now_ms();
+        let remove_only = plan.keeps_only_existing_uplinks();
+        let waiting_for_group_recovery = plan.removes_recovering_uplink(reg, asked_ms);
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -110,7 +121,7 @@ impl Handoff {
             }));
         }
         ensure!(
-            !joins.is_empty(),
+            !joins.is_empty() || remove_only,
             "no new staged socket can replace the last registered path"
         );
         // These futures run only while selected, and dropping them relinquishes
@@ -129,7 +140,7 @@ impl Handoff {
                         Poll::Pending => index += 1,
                     }
                 }
-                if joins.is_empty() {
+                if joins.is_empty() && !remove_only {
                     Poll::Ready(None)
                 } else {
                     Poll::Pending
@@ -148,20 +159,70 @@ impl Handoff {
             order,
             epoch,
             request,
+            asked_ms,
             deadline,
+            waiting_for_group_recovery,
             attempt,
         })
     }
 
-    pub(super) fn same_bond(
+    pub(super) fn still_current(
         &self,
         live: (&[SrtlaConnection], &ConnIoMap),
         epoch: u64,
         reg: &SrtlaRegistrationManager,
     ) -> bool {
+        self.same_receiver(live, epoch)
+            && (self.waiting_for_group_recovery || self.request == reg.current_group_reg2())
+    }
+
+    fn same_receiver(&self, live: (&[SrtlaConnection], &ConnIoMap), epoch: u64) -> bool {
         epoch == self.epoch
-            && self.request == reg.current_group_reg2()
             && super::connections::pinned_remotes(live.0, live.1) == self.plan.pinned
+    }
+
+    /// The switch is safe without a staged join: a kept link has carried a
+    /// keepalive sent after it was asked for, or nothing it drops still works
+    /// and no socket is joining.
+    /// An older reply says nothing about a path that has since died.
+    pub(super) fn action(
+        &mut self,
+        live: (&[SrtlaConnection], &ConnIoMap),
+        authority: (u64, u64, &SrtlaRegistrationManager),
+    ) -> HandoffAction {
+        let (order, epoch, reg) = authority;
+        if order != self.order {
+            return HandoffAction::Wait;
+        }
+        let now = now_ms();
+        if self.plan.removes_recovering_uplink(reg, now) && self.same_receiver(live, epoch) {
+            self.waiting_for_group_recovery = true;
+            return HandoffAction::Wait;
+        }
+        if self.waiting_for_group_recovery {
+            return if self.same_receiver(live, epoch) {
+                HandoffAction::Reevaluate
+            } else {
+                HandoffAction::Wait
+            };
+        }
+        if !self.plan.keeps_only_existing_uplinks() || self.request != reg.current_group_reg2() {
+            return HandoffAction::Wait;
+        }
+        let delivered = live.0.iter().any(|c| {
+            c.echoed_keepalive_sent_ms > self.asked_ms
+                && self.plan.keeps(c.conn_id)
+                && has_live_registration(c, live.1, now)
+        });
+        let nothing_to_protect = !self.plan.drops_live_uplink(live.0, live.1);
+        if (delivered || nothing_to_protect)
+            && Instant::now() < self.deadline
+            && self.same_receiver(live, epoch)
+        {
+            HandoffAction::Commit
+        } else {
+            HandoffAction::Wait
+        }
     }
 
     pub(super) fn confirm(
@@ -177,7 +238,9 @@ impl Handoff {
             reg.receiver_heard();
         }
         ensure!(
-            order == self.order && self.same_bond(live, epoch, reg),
+            order == self.order
+                && self.same_receiver(live, epoch)
+                && self.request == reg.current_group_reg2(),
             "handoff no longer describes the current reload or receiver"
         );
         ensure!(
@@ -218,7 +281,9 @@ fn unpad_control(packet: &[u8], bare_len: usize) -> &[u8] {
 
 pub(super) async fn next(handoff: &mut Option<Handoff>) -> Result<Witness> {
     match handoff {
-        Some(handoff) => handoff.attempt.as_mut().await,
-        None => pending().await,
+        // Recheck the recovery on incoming packets and housekeeping ticks.
+        // The handoff's original deadline only bounds its delivery wait.
+        Some(handoff) if !handoff.waiting_for_group_recovery => handoff.attempt.as_mut().await,
+        _ => pending().await,
     }
 }
