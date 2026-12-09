@@ -59,7 +59,7 @@ impl Handoff {
         let request = reg.current_group_reg2();
         let asked_ms = now_ms();
         let remove_only = plan.keeps_only_existing_uplinks();
-        let waiting_for_group_recovery = plan.removes_recovering_uplink(reg, asked_ms);
+        let waiting_for_group_recovery = plan.recovery_uplink_to_preserve(reg, asked_ms).is_some();
         let deadline = Instant::now() + Duration::from_secs(REG3_TIMEOUT);
         let mut joins = SmallVec::<JoinAttempt, 4>::new();
         for (index, (_, io)) in staged
@@ -195,7 +195,9 @@ impl Handoff {
             return HandoffAction::Wait;
         }
         let now = now_ms();
-        if self.plan.removes_recovering_uplink(reg, now) && self.same_receiver(live, epoch) {
+        if self.plan.recovery_uplink_to_preserve(reg, now).is_some()
+            && self.same_receiver(live, epoch)
+        {
             self.waiting_for_group_recovery = true;
             return HandoffAction::Wait;
         }
