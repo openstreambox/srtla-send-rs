@@ -458,14 +458,13 @@ pub struct SrtlaConnection {
     /// Unique across the process, so a link removed and re-added never
     /// repeats an earlier epoch.
     pub(crate) srtla_ack_epoch: u64,
-    /// Per-link liveness timeout in ms. Refreshed from the config snapshot on
-    /// every selection pass so `is_timed_out` (called from paths that do not
-    /// carry a config) always sees the current runtime value.
+    /// Per-link liveness timeout in ms, cached for `is_timed_out` callers.
+    /// The sender sets it when a link joins the pool and refreshes it during
+    /// housekeeping. Selection also refreshes it from its config snapshot.
     pub(crate) conn_timeout_ms: u64,
     /// One-way delivery deadline in ms — the receive buffer the SRT peer
-    /// declared in its handshake. Refreshed from the config snapshot alongside
-    /// `conn_timeout_ms`, for the same reason: `update_stall_latch` runs from
-    /// paths that do not carry a config. Zero until the handshake crosses (see
+    /// declared in its handshake. Refreshed during selection for
+    /// `update_stall_latch` paths that do not carry a config. Zero until the handshake crosses (see
     /// [`crate::config_snapshot::ConfigSnapshot::negotiated_latency_ms`]).
     pub(crate) delay_budget_ms: u32,
     // Sub-structs for organized state management
@@ -924,6 +923,11 @@ impl SrtlaConnection {
     /// Reset the initial-registration startup grace window from `now_ms`.
     pub fn reset_startup_grace(&mut self, now_ms: u64) {
         self.reconnection.reset_startup_grace(now_ms);
+    }
+
+    /// Apply the sender's configured per-link liveness timeout in milliseconds.
+    pub fn set_conn_timeout_ms(&mut self, timeout_ms: u64) {
+        self.conn_timeout_ms = timeout_ms;
     }
 
     /// Transition this link into the registered state after REG3 arrives.

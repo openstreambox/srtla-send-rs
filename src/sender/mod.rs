@@ -303,6 +303,10 @@ pub async fn run_sender_with_config(
         &binder,
         &mut conn_io,
     ));
+    let timeout_ms = config.snapshot().conn_timeout_ms;
+    for conn in &mut connections {
+        conn.set_conn_timeout_ms(timeout_ms);
+    }
     if let Some(update) = startup_map {
         #[cfg(target_os = "linux")]
         if let Some(generation) = update.generation() {
@@ -403,14 +407,14 @@ pub async fn run_sender_with_config(
     // Main loop - run housekeeping frequently like C version
     // Run housekeeping once before entering the main event loop so we start in a clean state.
     {
-        let classic = config.mode().is_classic();
+        let config_snap = config.snapshot();
         if let Err(err) = handle_housekeeping(
             &mut connections,
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
             receiver_host,
-            classic,
+            &config_snap,
             srtla_core::utils::now_ms(),
             &mut all_failed_at,
             &mut reader_handles,
@@ -438,6 +442,10 @@ pub async fn run_sender_with_config(
                 $plan,
                 $staged,
             );
+            let timeout_ms = config.snapshot().conn_timeout_ms;
+            for conn in &mut connections {
+                conn.set_conn_timeout_ms(timeout_ms);
+            }
             if let Some(update) = $update {
                 link_source.commit(update);
             }
@@ -656,7 +664,7 @@ pub async fn run_sender_with_config(
                         }
                     }
                     _ = housekeeping_timer.tick() => {
-                        let classic = config.mode().is_classic();
+                        let housekeeping_snap = config.snapshot();
                         let tick_now_ms = srtla_core::utils::now_ms();
                         if let Err(err) = handle_housekeeping(
                             &mut connections,
@@ -664,7 +672,7 @@ pub async fn run_sender_with_config(
                             &mut reg,
                             &mut seq_tracker,
                             receiver_host,
-                            classic,
+                            &housekeeping_snap,
                             tick_now_ms,
                             &mut all_failed_at,
                             &mut reader_handles,
@@ -685,7 +693,6 @@ pub async fn run_sender_with_config(
                         // Run the weak-link classifier and per-link CC
                         // controller, stamp results onto each connection
                         // for selection to consume, and surface via stats.
-                        let housekeeping_snap = config.snapshot();
                         let classification = weak_link_filter
                             .classify(&connections, housekeeping_snap.negotiated_latency_ms);
                         let link_cc_snapshots = link_cc_controller
