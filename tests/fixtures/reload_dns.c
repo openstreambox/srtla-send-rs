@@ -56,6 +56,20 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
     int reg2 = addr && len == 258 && pkt[0] == 0x92 && pkt[1] == 0x01;
     if (unplugged(fd))
         return -1;
+    if (reg2 && addrlen >= sizeof(struct sockaddr_in) && addr->sa_family == AF_INET) {
+        const char *hold = getenv("RELOAD_FIXTURE_PENDING_LOOPBACK_REG2");
+        struct sockaddr_in local;
+        socklen_t size = sizeof(local);
+        if (hold && access(hold, F_OK) == 0 &&
+            getsockname(fd, (struct sockaddr *)&local, &size) == 0 &&
+            local.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+            static atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!atomic_flag_test_and_set(&logged))
+                fputs("fixture made 127.0.0.1 REG2 pending\n", stderr);
+            errno = EAGAIN;
+            return -1;
+        }
+    }
     if (reg2 && addrlen >= sizeof(struct sockaddr_in6) && addr->sa_family == AF_INET6) {
         if (fault && unlink(fault) == 0) {
             fputs("fixture rejected one IPv6 REG2 send\n", stderr);

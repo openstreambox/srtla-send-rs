@@ -16,7 +16,7 @@ pub(super) enum ProbingState {
 #[derive(Debug, Clone)]
 pub(super) struct ProbeResult {
     pub conn_id: u64,
-    pub probe_sent_ms: u64,
+    pub probe_sent_ms: Option<u64>,
     pub rtt_ms: Option<u64>,
 }
 
@@ -46,7 +46,7 @@ impl SrtlaRegistrationManager {
             probes.push((conn.conn_id, pkt));
             self.probe_results.push(ProbeResult {
                 conn_id: conn.conn_id,
-                probe_sent_ms: now,
+                probe_sent_ms: Some(now),
                 rtt_ms: None,
             });
         }
@@ -66,6 +66,13 @@ impl SrtlaRegistrationManager {
         probes
     }
 
+    /// Keep a blocked uplink as a fallback REG1 target, but take no RTT sample.
+    pub fn probe_not_sent(&mut self, conn_id: u64) {
+        if let Some(result) = self.probe_results.iter_mut().find(|r| r.conn_id == conn_id) {
+            result.probe_sent_ms = None;
+        }
+    }
+
     pub fn handle_probe_response(&mut self, conn_id: u64, now: u64) {
         if self.probing_state != ProbingState::WaitingForProbes {
             return;
@@ -73,8 +80,9 @@ impl SrtlaRegistrationManager {
 
         if let Some(result) = self.probe_results.iter_mut().find(|r| r.conn_id == conn_id)
             && result.rtt_ms.is_none()
+            && let Some(sent) = result.probe_sent_ms
         {
-            let rtt = now.saturating_sub(result.probe_sent_ms);
+            let rtt = now.saturating_sub(sent);
             result.rtt_ms = Some(rtt);
             info!(
                 "Probe response from connection {:x} (RTT: {}ms)",
@@ -88,7 +96,10 @@ impl SrtlaRegistrationManager {
             return false;
         }
 
-        let all_responded = self.probe_results.iter().all(|r| r.rtt_ms.is_some());
+        let all_responded = self
+            .probe_results
+            .iter()
+            .all(|r| r.probe_sent_ms.is_none() || r.rtt_ms.is_some());
         let timed_out = now >= self.pending_timeout_at_ms;
 
         if all_responded || timed_out {
@@ -105,7 +116,11 @@ impl SrtlaRegistrationManager {
                     self.probe_results.len()
                 );
             } else {
-                info!("All {} probe responses received", responded_count);
+                info!(
+                    "Probe round complete - {} of {} connections responded",
+                    responded_count,
+                    self.probe_results.len()
+                );
             }
 
             if let Some(best) = self
@@ -157,7 +172,7 @@ impl SrtlaRegistrationManager {
     pub fn simulate_probe_result(&mut self, conn_id: u64, rtt_ms: u64, now: u64) {
         self.probe_results.push(ProbeResult {
             conn_id,
-            probe_sent_ms: now.saturating_sub(rtt_ms),
+            probe_sent_ms: Some(now.saturating_sub(rtt_ms)),
             rtt_ms: Some(rtt_ms),
         });
     }

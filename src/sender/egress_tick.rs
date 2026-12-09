@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use srtla_core::connection::SrtlaConnection;
+use srtla_core::registration::SrtlaRegistrationManager;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
@@ -41,6 +42,7 @@ pub async fn handle_egress(
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
     packet_tx: &UnboundedSender<UplinkPacket>,
     seq_tracker: &mut SequenceTracker,
+    reg: &mut SrtlaRegistrationManager,
     receiver_host: &str,
     now_ms: u64,
 ) -> TickFlow {
@@ -73,7 +75,7 @@ pub async fn handle_egress(
              than reusing the stale socket"
         );
     }
-    if let Err(e) = reconnect_uplink(conn, io, receiver_host, seq_tracker, now_ms).await {
+    if let Err(e) = reconnect_uplink(conn, io, receiver_host, seq_tracker, reg, now_ms).await {
         warn!("{label}: failed to rebind after an egress fault: {e}");
         recover_connection(conn, seq_tracker);
         TickFlow::Skip
