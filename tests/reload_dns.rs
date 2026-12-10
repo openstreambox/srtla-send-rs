@@ -12,6 +12,68 @@ use std::fs;
 use std::time::Duration;
 
 use fixture::{Fixture, IPV4, IPV6, PAYLOAD};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn applied_map(generation: u64, ips: &str) -> serde_json::Value {
+    json!({
+        "generation": generation,
+        "ips_file_sha256": Sha256::digest(ips).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    })
+}
+
+#[test]
+fn stats_pushes_name_the_map_that_supplied_the_sampled_links() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    f.register();
+    let first = f.wait_next_stats(|s| s["links"][0]["connected"] == true);
+    let startup_map = applied_map(1, IPV4);
+    assert_eq!(first["applied_bind_map"], startup_map);
+
+    // Rewrite the same publication, then land a new one without signalling.
+    // Neither changes the identity of the sockets visible to the sender.
+    f.write_map(IPV4, 1, &["incumbent"]);
+    assert_eq!(f.wait_next_stats(|_| true)["applied_bind_map"], startup_map);
+    const UPDATED: &str = "127.0.0.1 2\n127.0.0.2\n";
+    f.write_map(UPDATED, 2, &["incumbent", "addition"]);
+    assert_eq!(f.wait_next_stats(|_| true)["applied_bind_map"], startup_map);
+
+    let mut feed = f.stats_feed();
+    f.hup();
+    f.wait_log("uplink changes queued for next processing cycle");
+    let updated = f.wait_stats(|s| s["links"][0]["weight"] == 2);
+    let next_map = applied_map(2, UPDATED);
+    assert_eq!(updated["applied_bind_map"], next_map);
+    let pushes = feed.drain();
+    assert!(pushes.iter().any(|s| s["links"][0]["weight"] == 1));
+    for stats in pushes {
+        let expected = if stats["links"][0]["weight"] == 2 {
+            &next_map
+        } else {
+            &startup_map
+        };
+        assert_eq!(&stats["applied_bind_map"], expected);
+    }
+
+    // A bad pair keeps the mapped pool. Its error can change the diagnostic
+    // status while the applied identity continues to describe that pool.
+    f.write_map(UPDATED, 2, &["conflicting", "addition"]);
+    f.hup();
+    let retained = f.wait_next_stats(|s| s["bind_map_status"]["state"] == "degraded");
+    assert_eq!(retained["applied_bind_map"], next_map);
+}
+
+#[test]
+fn stats_pushes_distinguish_an_unmapped_sender_from_an_older_sender() {
+    let f = Fixture::start(false, IPV4, None);
+    let stats = f.wait_next_stats(|_| true);
+    assert_eq!(
+        stats.get("applied_bind_map"),
+        Some(&serde_json::Value::Null)
+    );
+    let legacy = f.file_stats(|_| true);
+    assert!(legacy.get("applied_bind_map").is_none());
+}
 
 #[test]
 fn held_reload_dns_keeps_data_flowing_and_banks_the_final_retiring_bytes() {
@@ -147,6 +209,7 @@ fn held_coherent_map_is_not_reported_on_the_old_unmapped_pool() {
     assert_eq!(before["bytes_sent_total"], 0);
     f.data(201, peer);
     let rpc = f.wait_stats(|s| s["session_bytes_sent"] == PAYLOAD);
+    assert_eq!(rpc.get("applied_bind_map"), Some(&serde_json::Value::Null));
     let file = f.file_stats(|s| s["bytes_sent_total"] == PAYLOAD);
     assert!(!f.log().contains("fixture DNS return 2"));
     for snap in [&rpc, &file] {
@@ -163,6 +226,10 @@ fn held_coherent_map_is_not_reported_on_the_old_unmapped_pool() {
     let applied = f.wait_stats(|s| s["links"][0]["weight"] == 2);
     assert_eq!(applied["links"][0]["link_id"], "new-v4");
     assert_eq!(applied["bind_map_status"]["state"], "active");
+    assert_eq!(
+        applied["applied_bind_map"],
+        applied_map(2, "127.0.0.1 2\n::1\n")
+    );
 }
 
 #[test]
