@@ -29,6 +29,11 @@ mod tests {
             assert_eq!(conn.highest_acked_seq, 10);
             conn.register_packet(11, 1_050);
             assert_eq!(conn.in_flight_packets, 1);
+            #[cfg(unix)]
+            conn.queue_resend_copy(&[0; 64], 1_055);
+            #[cfg(not(unix))]
+            conn.queue_data_packet(&[0; 64], Some(11), 1_055);
+            assert!(conn.has_queued_packets());
         }
 
         let pkt = caller_induction(0x0abc_def0);
@@ -52,6 +57,7 @@ mod tests {
             assert_eq!(conn.highest_acked_seq, NO_ACK_YET);
             assert!(conn.packet_log.is_empty());
             assert_eq!(conn.in_flight_packets, 0);
+            assert!(!conn.has_queued_packets());
         }
         assert_eq!(last, Some(0x0abc_def0));
         assert_eq!(seq_tracker.get(10, 1_060), None);
@@ -61,6 +67,7 @@ mod tests {
         // The encoder resends its induction until answered. A repeat of the
         // same ISN is the same session.
         seq_tracker.insert(12, connections[0].conn_id, 1_070);
+        connections[0].queue_data_packet(&[0; 64], Some(12), 1_070);
         assert!(!note_srt_session_start(
             0x0abc_def0,
             &mut connections,
@@ -68,5 +75,6 @@ mod tests {
             &mut seq_tracker,
         ));
         assert_eq!(seq_tracker.get(12, 1_080), Some(connections[0].conn_id));
+        assert!(connections[0].has_queued_packets());
     }
 }
