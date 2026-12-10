@@ -55,7 +55,18 @@ pub fn select_connection_idx(
     // hysteresis — no blind reprobe, no single-sample flap). Recomputed for
     // every link on every call so the flag can never go stale; collapses to
     // clearing flag and latch when the guard is off.
+    for conn in conns.iter_mut() {
+        conn.probation.held = false;
+    }
     apply_stall_gate(conns, current_time_ms, config);
+    let has_delivering_path = conns
+        .iter()
+        .any(|conn| conn.can_carry_proven_data(current_time_ms));
+    if has_delivering_path {
+        for conn in conns.iter_mut() {
+            conn.probation.held = !conn.has_delivered_data();
+        }
+    }
 
     match config.mode {
         SchedulingMode::Classic => {
@@ -109,16 +120,40 @@ pub fn select_connection_idx(
 /// not carry a config.
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
+    // SRT ACKs every registered link has received: how many each link missed
+    // since it last heard anything (see `missed_the_ack_stream`). During an
+    // encoder pause nothing is acknowledged, and nothing counts.
+    let bond_acks: u64 = conns
+        .iter()
+        .filter(|c| c.connected)
+        .map(|c| c.srt_acks_rx_total())
+        .sum();
+    for c in conns.iter_mut() {
+        let own = if c.connected {
+            c.srt_acks_rx_total()
+        } else {
+            0
+        };
+        c.note_bond_acks(bond_acks.saturating_sub(own), current_time_ms);
+    }
     let mut any_healthy = false;
+    let mut any_pulled = false;
+    let mut any_recovering = false;
     for c in conns.iter_mut() {
         if c.refresh_stall_state(current_time_ms, config) {
             any_healthy = true;
+        } else if c.is_pulled_carrier(current_time_ms) {
+            any_pulled = true;
+        } else if c.is_recovering_latch() && !c.is_timed_out(current_time_ms) && c.is_schedulable()
+        {
+            any_recovering = true;
         }
     }
-    if config.stall_deselect {
-        for c in conns.iter_mut() {
-            c.apply_stall_gate_decision(any_healthy);
+    for c in conns.iter_mut() {
+        if config.stall_deselect {
+            c.apply_stall_gate_decision(any_healthy, any_pulled, any_recovering);
         }
+        c.note_payload_gate(current_time_ms);
     }
 }
 
@@ -127,6 +162,133 @@ mod tests {
     use super::*;
     use crate::test_helpers::create_test_connections;
     use crate::utils::now_ms;
+
+    #[test]
+    fn a_fresh_link_stays_out_of_rotation_while_a_sibling_delivers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let mut connections = rt.block_on(create_test_connections(2));
+            connections[0].probation.reset_socket();
+            connections[0].window = 60_000;
+            let config = ConfigSnapshot {
+                mode,
+                ..ConfigSnapshot::default()
+            };
+            let now = now_ms();
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(1)
+            );
+            assert!(connections[0].probation.held);
+            assert!(connections[0].probation.probe_due(now));
+            assert!(!connections[0].probation.probe_due(now + 19));
+            assert!(connections[0].probation.probe_due(now + 20));
+
+            connections[1].connected = false;
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(0)
+            );
+            assert!(!connections[0].probation.held);
+
+            connections[1].connected = true;
+            connections[0].note_uplink_delivery(now);
+            assert!(!connections[0].has_delivered_data());
+            connections[0].probation.note_attempt();
+            connections[0].note_uplink_delivery(now);
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_link_carries_when_the_delivering_link_is_pulled_for_proof() {
+        // The only link that has delivered owes proof for its last sends, so
+        // the stall guard takes it out because the fresh link looks healthy.
+        // The fresh link must then carry: holding it for a carrier that is
+        // itself held would leave no link at all.
+        use crate::config_snapshot::PROOF_PULL_MIN_UNPROVEN_SENDS;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let mut connections = rt.block_on(create_test_connections(2));
+            connections[0].probation.reset_socket();
+            connections[0].window = 60_000;
+            let config = ConfigSnapshot {
+                mode,
+                ..ConfigSnapshot::default()
+            };
+            let now = now_ms();
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(1),
+                "{mode:?}: the delivering link carries while it proves delivery"
+            );
+            assert!(connections[0].probation.held);
+
+            connections[1].last_ack_or_rtt_sample_ms = now - 300;
+            connections[1].first_unproven_send_ms = now - 300;
+            connections[1].unproven_sends = PROOF_PULL_MIN_UNPROVEN_SENDS;
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(1), now, &config),
+                Some(0),
+                "{mode:?}: the fresh link carries once the delivering link is pulled"
+            );
+            assert!(connections[1].is_stall_gated());
+            assert!(!connections[1].stall_latched());
+            assert!(!connections[0].probation.held);
+
+            // Its next delivery proof lifts the pull, and the fresh link is
+            // held again.
+            connections[1].unproven_sends = 0;
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(0), now, &config),
+                Some(1),
+                "{mode:?}: the delivering link carries again once it proved delivery"
+            );
+            assert!(connections[0].probation.held);
+        }
+    }
+
+    #[test]
+    fn a_timed_out_link_keeps_the_stall_guards_probes_but_gets_no_probation_probes() {
+        use crate::config_snapshot::STALL_PROBE_ONE_IN_N;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut connections = rt.block_on(create_test_connections(2));
+        let now = now_ms();
+        let pkt = [0u8; 16];
+        for conn in connections.iter_mut() {
+            conn.last_received = Some(now - 60_000);
+            assert!(conn.is_timed_out(now));
+        }
+
+        connections[0].stall_gated = true;
+        let probes = (0..STALL_PROBE_ONE_IN_N)
+            .filter(|&n| {
+                connections[0]
+                    .maybe_queue_probe_packet(&pkt, n, now)
+                    .is_some()
+            })
+            .count();
+        assert_eq!(probes, 1, "one stall probe per cadence, timed out or not");
+
+        connections[1].probation.reset_socket();
+        connections[1].probation.held = true;
+        assert!(
+            connections[1]
+                .maybe_queue_probe_packet(&pkt, 0, now)
+                .is_none()
+        );
+        connections[1].last_received = Some(now);
+        assert!(
+            connections[1]
+                .maybe_queue_probe_packet(&pkt, 0, now)
+                .is_some()
+        );
+    }
 
     #[test]
     fn test_select_connection_idx_classic() {

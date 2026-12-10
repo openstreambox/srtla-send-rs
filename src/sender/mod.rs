@@ -41,6 +41,10 @@ use housekeeping::handle_housekeeping;
 #[allow(unused_imports)]
 pub use links::{LinkSource, SenderPaths, read_bind_map};
 use no_link_log::NoLinkLog;
+// Re-exported so the dead-link simulation can route payload through the send
+// loop's own forwarding path.
+#[cfg(test)]
+pub(crate) use packet_handler::ForwardingPath;
 // Re-exported so the ported DATA-padding test drives the same production flush
 // path the send loop uses, not a mirrored copy.
 #[cfg(test)]
@@ -52,7 +56,7 @@ pub(crate) use packet_handler::handle_uplink_packet;
 // production path rather than a mirrored copy.
 #[cfg(test)]
 pub(crate) use packet_handler::{
-    apply_link_feedback, attribute_nak, choose_link, note_srt_session_start,
+    PacketPriority, apply_link_feedback, attribute_nak, choose_link, note_srt_session_start,
     process_connection_events,
 };
 use packet_handler::{
@@ -79,6 +83,9 @@ use uplink::{ConnectionId, ReaderHandle, create_uplink_channel, sync_readers};
 // Re-exported so the handshake-sniffing tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use uplink_recv::process_uplink_packet;
+// The silent-cut tests drive the receive path on their own clock.
+#[cfg(test)]
+pub(crate) use uplink_recv::process_uplink_packet_at;
 
 use crate::config::DynamicConfig;
 pub use crate::net::ReceiverResolver;
