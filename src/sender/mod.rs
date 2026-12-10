@@ -425,7 +425,6 @@ pub async fn run_sender_with_config(
             &mut reader_handles,
             &packet_tx,
             &mut rehome,
-            None,
         )
         .await
         {
@@ -728,12 +727,6 @@ pub async fn run_sender_with_config(
                     _ = housekeeping_timer.tick() => {
                         let classic = config.mode().is_classic();
                         let tick_now_ms = srtla_core::utils::now_ms();
-                        #[cfg(unix)]
-                        let protected_recovery = pending_handoff.as_ref().and_then(|waiting| {
-                            waiting.plan.recovery_uplink_to_preserve(&reg, tick_now_ms)
-                        });
-                        #[cfg(not(unix))]
-                        let protected_recovery = None;
                         if let Err(err) = handle_housekeeping(
                             &mut connections,
                             &mut conn_io,
@@ -746,7 +739,6 @@ pub async fn run_sender_with_config(
                             &mut reader_handles,
                             &packet_tx,
                             &mut rehome,
-                            protected_recovery,
                         ).await {
                             warn!("housekeeping failed: {err}");
                         }

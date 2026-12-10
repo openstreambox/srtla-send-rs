@@ -470,6 +470,7 @@ pub(crate) fn note_srt_session_start(
     isn: u32,
     connections: &mut [SrtlaConnection],
     last_session_isn: &mut Option<u32>,
+    seq_tracker: &mut SequenceTracker,
 ) -> bool {
     // A resent induction carries no data, so repeating the reset is harmless.
     for conn in connections.iter_mut() {
@@ -478,6 +479,8 @@ pub(crate) fn note_srt_session_start(
     if *last_session_isn == Some(isn) {
         return false;
     }
+    // ACK and sequence numbers belong to the same SRT session as cached DATA.
+    *seq_tracker = SequenceTracker::new();
     *last_session_isn = Some(isn);
     info!(
         "encoder started a new SRT session (isn {isn}), resetting ACK state on {} links",
@@ -578,6 +581,7 @@ pub async fn handle_srt_datagram(
             return;
         }
         ClientVerdict::Accept { repinned: true } => {
+            *last_session_isn = None;
             info!(
                 previous = ?previous,
                 new = %src,
@@ -587,7 +591,7 @@ pub async fn handle_srt_datagram(
         ClientVerdict::Accept { repinned: false } => {}
     }
     if let Some(isn) = session_isn {
-        note_srt_session_start(isn, connections, last_session_isn);
+        note_srt_session_start(isn, connections, last_session_isn, seq_tracker);
     }
     let seq = srtla_protocol::SrtData::sequence_number(pkt);
     if !registration_complete {
@@ -859,6 +863,14 @@ pub(crate) async fn resend_unacknowledged(
     let mut resent = 0;
     let mut pkt = [0u8; srtla_protocol::MTU];
     for &(_, seq) in &due[skip..] {
+        // A flush earlier in the burst can put the last staying path into
+        // recovery. The normal scheduler would then release the removal fence.
+        if !connections
+            .iter()
+            .any(|conn| conn.can_carry_payload(now_ms))
+        {
+            break;
+        }
         let Some(kept) = seq_tracker.payload(seq) else {
             continue;
         };
@@ -1330,6 +1342,35 @@ mod tests {
             !srtla_protocol::SrtData::is_retransmit(seq_tracker.payload(40).unwrap()),
             "the kept copy itself stays as the encoder sent it"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_resend_flush_does_not_send_copies_on_the_leaving_uplink() {
+        let now = srtla_core::utils::now_ms();
+        let seqs: Vec<_> = (40..104).collect();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&seqs, now - 100).await;
+        conn_io.insert(connections[0].conn_id, unsendable_conn_io());
+        let leaving = [connections[1].conn_id];
+        let resent = resend_unacknowledged(
+            &leaving,
+            &mut connections,
+            &mut conn_io,
+            None,
+            &mut seq_tracker,
+            &ConfigSnapshot::default(),
+            now,
+        )
+        .await;
+
+        assert!(!connections[0].connected, "the carrier's batch must fail");
+        assert_eq!(connections[1].telemetry(now).data_packets_queued_total, 0);
+        assert_eq!(
+            resent as u64,
+            connections[0].telemetry(now).data_packets_queued_total
+        );
+        assert!((1..seqs.len()).contains(&resent));
     }
 
     /// By the time a dead link is removed the receiver has usually reported

@@ -489,8 +489,8 @@ impl SrtlaRegistrationManager {
             // one-shot gate `handle_reg3` consumed, so the REG3 this
             // broadcast provokes would wipe a live, forwarding link's
             // state. The link is already registered; it needs no grant.
-            // (The shell still transmits to it — the receiver re-admits
-            // the address either way — only our bookkeeping abstains.)
+            // The shell still transmits to it so the receiver can
+            // re-admit the address. The local registration state stays put.
             if self.is_connected_snapshot(conn.conn_id) {
                 debug!(
                     "REG2 → uplink {:x} not re-armed (already connected)",

@@ -163,7 +163,6 @@ async fn the_first_successful_rebind_registers_on_its_new_socket() {
             &mut bond.reader_handles,
             &tx,
             &mut RehomeGate::new(false),
-            None,
         )
         .await
         .unwrap();
