@@ -235,6 +235,8 @@ impl Bond {
                 "127.0.0.1:0",
             ])
             .env("RUST_LOG", "info")
+            // The fixture reads the structured metrics address from stdout.
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
