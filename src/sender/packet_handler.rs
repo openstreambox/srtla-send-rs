@@ -472,14 +472,13 @@ pub(crate) fn note_srt_session_start(
     last_session_isn: &mut Option<u32>,
     seq_tracker: &mut SequenceTracker,
 ) -> bool {
-    // A resent induction carries no data, so repeating the reset is harmless.
-    for conn in connections.iter_mut() {
-        conn.reset_srt_session();
-    }
     if *last_session_isn == Some(isn) {
         return false;
     }
-    // ACK and sequence numbers belong to the same SRT session as cached DATA.
+    for conn in connections.iter_mut() {
+        conn.reset_srt_session();
+    }
+    // ACK and sequence numbers belong to the same SRT session as queued and cached DATA.
     *seq_tracker = SequenceTracker::new();
     *last_session_isn = Some(isn);
     info!(

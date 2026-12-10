@@ -327,7 +327,7 @@ impl SrtlaConnection {
         false
     }
 
-    /// Forget the cumulative ACK state of the previous SRT session.
+    /// Forget the cumulative ACK state and queued packets of the previous SRT session.
     ///
     /// The shell calls this when the encoder opens a new SRT session while the
     /// bond stays up. `highest_acked_seq` goes because the new session's random
@@ -338,7 +338,8 @@ impl SrtlaConnection {
     /// to arrive for each. `probe_log` and `pending_naks` go because their keys
     /// are sequences of the ended session, so a new-session ACK could match
     /// one by accident and record a false RTT sample or a false loss. The
-    /// congestion window, RTT and phase stay, because they describe the link,
+    /// batch queue goes so pending copies cannot flush into the new session.
+    /// The congestion window, RTT and phase stay, because they describe the link,
     /// not the session.
     pub fn reset_srt_session(&mut self) {
         // A new SRT session numbers its packets from a new start, which can
@@ -350,6 +351,7 @@ impl SrtlaConnection {
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
+        self.batch_sender.reset();
         self.in_flight_packets = 0;
     }
 
