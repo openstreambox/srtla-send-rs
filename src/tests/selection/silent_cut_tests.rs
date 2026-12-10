@@ -227,10 +227,12 @@ mod tests {
         deliver_at(&mut conns[0], &newer, healed + 1).await;
         assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
         assert_eq!(conns[0].last_ack_or_rtt_sample_ms, proof_before_heal);
+        assert_eq!(conns[0].echoed_keepalive_sent_ms, 0);
 
         deliver_at(&mut conns[0], &wake, healed + 3).await;
         assert_eq!(conns[0].rtt.prev_rtt_ms, 3.0);
         assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed + 3);
+        assert_eq!(conns[0].echoed_keepalive_sent_ms, healed);
         tick(&mut conns, healed + 3);
         deliver_at(&mut conns[0], &wake, healed + 500).await;
         assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed + 3);

@@ -349,9 +349,11 @@ pub struct SrtlaConnection {
     /// stale. `0` = no proof yet. Read only by the `stall_deselect` selection
     /// guard; never a liveness/timeout signal.
     pub last_ack_or_rtt_sample_ms: u64,
-    /// Send time of the newest keepalive echoed on this link. The proof stamp
-    /// above records arrival; this one dates the outbound trip.
+    /// Send time of the newest keepalive that qualified as delivery proof.
+    /// A mapped handoff uses it to check when the outbound trip started.
     pub echoed_keepalive_sent_ms: u64,
+    /// Newest plausible echo observed, including ones rejected as proof.
+    pub(crate) observed_keepalive_sent_ms: u64,
     /// Payload packets handed to this link since its last delivery proof
     /// ([`Self::last_ack_or_rtt_sample_ms`]). Reset only where that proof is
     /// stamped (and on a reset), never by NAKs or cumulative SRT ACKs: those
@@ -628,6 +630,7 @@ impl SrtlaConnection {
             last_keepalive_sent: None,
             last_ack_or_rtt_sample_ms: 0,
             echoed_keepalive_sent_ms: 0,
+            observed_keepalive_sent_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
@@ -1086,7 +1089,7 @@ impl SrtlaConnection {
                 })
             {
                 if self.stall_previous_wake_ms == 0
-                    && self.stall_recovery_rx_ms > self.echoed_keepalive_sent_ms
+                    && self.stall_recovery_rx_ms > self.observed_keepalive_sent_ms
                 {
                     self.stall_previous_wake_ms = self.stall_recovery_rx_ms;
                 }
@@ -1188,9 +1191,9 @@ impl SrtlaConnection {
     /// link un-gate itself without the scheduler probing blindly.
     pub fn handle_keepalive_echo(&mut self, data: &[u8], now_ms: u64) {
         let sent_ms = rtt::delivery_echo_sent_ms(data, now_ms);
-        let previously_echoed_ms = self.echoed_keepalive_sent_ms;
+        let previously_echoed_ms = self.observed_keepalive_sent_ms;
         if let Some(sent_ms) = sent_ms {
-            self.echoed_keepalive_sent_ms = previously_echoed_ms.max(sent_ms);
+            self.observed_keepalive_sent_ms = previously_echoed_ms.max(sent_ms);
         }
         let latched = self.stall_latched();
         let timely = !latched
@@ -1225,7 +1228,8 @@ impl SrtlaConnection {
         {
             self.record_rtt_probe();
         }
-        if sent_ms.is_some() && timely {
+        if timely && let Some(sent_ms) = sent_ms {
+            self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
             self.note_delivery_proof(now_ms);
         }
     }
@@ -1544,6 +1548,7 @@ impl SrtlaConnection {
         // of the stall it just latched on.
         self.last_ack_or_rtt_sample_ms = 0;
         self.echoed_keepalive_sent_ms = 0;
+        self.observed_keepalive_sent_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.stall_gated = false;

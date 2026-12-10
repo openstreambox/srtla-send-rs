@@ -180,10 +180,9 @@ impl ReloadPlan {
     pub(super) fn keeps_only_existing_uplinks(&self) -> bool {
         !self.claimed.is_empty() && self.claimed.iter().all(Option::is_some)
     }
-
 }
 
-/// Stop scheduling on the links a queued reload removes.
+/// Stop scheduling on the links a queued legacy reload removes.
 ///
 /// A reload is applied on the housekeeping tick, up to a second after the
 /// signal. A link the new list no longer names used to keep its share of the
@@ -203,21 +202,27 @@ pub(super) fn fence_leaving(
     conn_io: &ConnIoMap,
     queued: Option<&[UplinkSpec]>,
 ) -> SmallVec<u64, 4> {
-    let staying: HashSet<u64> = queued
-        .map(|links| ReloadPlan::inspect(connections, conn_io, links).claimed)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect();
+    let plan = queued.map(|links| ReloadPlan::inspect(connections, conn_io, links));
+    fence_leaving_for_plan(connections, conn_io, plan.as_ref())
+}
+
+/// Fence a mapped removal once its handoff has been admitted.
+#[cfg(unix)]
+pub(super) fn fence_leaving_for_plan(
+    connections: &mut [SrtlaConnection],
+    conn_io: &ConnIoMap,
+    plan: Option<&ReloadPlan>,
+) -> SmallVec<u64, 4> {
+    let stays = |conn_id| plan.is_some_and(|plan| plan.keeps(conn_id));
     for conn in connections.iter_mut() {
-        if staying.contains(&conn.conn_id) {
+        if stays(conn.conn_id) {
             conn.set_leaving(false);
         }
     }
-    let fence = queued.is_some() && any_link_carries(connections, conn_io, Some(&staying));
+    let fence = plan.is_some() && any_link_carries(connections, conn_io, plan);
     let mut marked = SmallVec::new();
     for conn in connections.iter_mut() {
-        if !staying.contains(&conn.conn_id) && conn.set_leaving(fence) && fence {
+        if !stays(conn.conn_id) && conn.set_leaving(fence) && fence {
             marked.push(conn.conn_id);
         }
     }
@@ -242,17 +247,17 @@ pub(super) fn settle_fence(
     true
 }
 
-/// Whether a link that is not leaving (and, with `among`, one of those ids)
+/// Whether a link that is not leaving (and, with a plan, one it keeps)
 /// is registered and can carry the stream right now.
 #[cfg(unix)]
 fn any_link_carries(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
-    among: Option<&HashSet<u64>>,
+    plan: Option<&ReloadPlan>,
 ) -> bool {
     let now = now_ms();
     connections.iter().any(|conn| {
-        among.is_none_or(|ids| ids.contains(&conn.conn_id))
+        plan.is_none_or(|plan| plan.keeps(conn.conn_id))
             && conn.can_carry_payload(now)
             && super::uplink::has_live_registration(conn, conn_io, now)
     })

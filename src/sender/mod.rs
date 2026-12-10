@@ -466,13 +466,10 @@ pub async fn run_sender_with_config(
         }};
     }
 
-    // The queued list is applied on the next housekeeping tick. Stop
-    // scheduling on the links it removes now, not up to a second later.
     #[cfg(unix)]
-    macro_rules! hold_leaving_links {
-        () => {
-            let held =
-                connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
+    macro_rules! resend_leaving_packets {
+        ($held:expr) => {
+            let held = $held;
             if !held.is_empty() {
                 // What those links have not had acknowledged is most likely
                 // lost with their path. Send it again now instead of waiting
@@ -525,13 +522,21 @@ pub async fn run_sender_with_config(
     #[cfg(unix)]
     macro_rules! commit_mapped_reload {
         ($plan:expr, $staged:expr, $update:expr) => {{
+            let plan = $plan;
             let staged = $staged;
             let added: SmallVec<_, 4> = staged
                 .iter()
                 .flatten()
                 .map(|(conn, _)| conn.conn_id)
                 .collect();
-            commit_reload!($plan, staged, Some($update));
+            // Until the handoff is admitted, the departing path stays eligible.
+            // Repair its unreported DATA before dropping its arrival history.
+            resend_leaving_packets!(connections::fence_leaving_for_plan(
+                &mut connections,
+                &conn_io,
+                Some(&plan)
+            ));
+            commit_reload!(plan, staged, Some($update));
             reload_join = reload_join::ReloadJoin::start(
                 &added,
                 (&connections, &conn_io),
@@ -887,7 +892,9 @@ pub async fn run_sender_with_config(
                             "uplink IP changes queued for next processing cycle: {}",
                             describe_weights(&ips, &weights)
                         );
-                        hold_leaving_links!();
+                        resend_leaving_packets!(connections::fence_leaving(
+                            &mut connections, &conn_io, pending_changes.as_deref()
+                        ));
                     }
                     reload::IpReload::Refuse(reason) => {
                         warn!(
@@ -925,7 +932,7 @@ pub async fn run_sender_with_config(
                     if new_links.is_empty() {
                         pending_changes = None;
                         pending_map = None;
-                        hold_leaving_links!();
+                        connections::fence_leaving(&mut connections, &conn_io, None);
                         // An adopted refusal fences queued and in-flight work,
                         // but must never replan the already running mapped rows.
                         if update.is_candidate() {
@@ -935,10 +942,16 @@ pub async fn run_sender_with_config(
                             link_source.commit(update);
                         }
                     } else {
+                        if update.is_candidate() {
+                            connections::fence_leaving(&mut connections, &conn_io, None);
+                        } else {
+                            resend_leaving_packets!(connections::fence_leaving(
+                                &mut connections, &conn_io, Some(&new_links)
+                            ));
+                        }
                         pending_changes = Some(new_links);
                         pending_map = Some(update);
                         info!("uplink changes queued for next processing cycle");
-                        hold_leaving_links!();
                     }
                 }
             }
