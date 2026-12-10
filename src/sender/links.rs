@@ -149,6 +149,11 @@ impl LinkSource {
         &self.report
     }
 
+    /// Changed only by startup admission or a committed reload.
+    pub(super) fn applied_map(&self) -> Option<&MappedPool> {
+        self.last_valid.as_ref()
+    }
+
     fn mapped_retention(&self) -> Option<BindMapDisposition> {
         if self.last_valid.is_some() {
             Some(BindMapDisposition::RetainedLastValid)

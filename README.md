@@ -226,7 +226,7 @@ Each `SIGHUP` reads the pair on its own task, so two reloads can overlap. A read
 
 IPv4 and IPv4-mapped spellings of the same address on one interface cannot be installed as separate links. Startup leaves out both colliding rows, `--dry-run` fails, and a live reload refuses the entire replacement without retrying. The same IP on different interfaces is still allowed.
 
-When an applied mapped reload adds uplinks to an established group, each new socket starts joining immediately. A new socket waiting to send does not hold up working uplinks or other additions. Failed and unanswered joins still use the normal registration retry.
+When an applied reload adds uplinks to an established group, with or without a mapping, each new socket starts joining immediately. A new socket waiting to send does not hold up working uplinks or other additions. Failed and unanswered joins still use the normal registration retry.
 
 A mapped reload that drops a working uplink first waits, for a few seconds, for a new uplink to join or a kept one to confirm delivery. If neither does, the reload is refused and the previous setup keeps sending; send `SIGHUP` again once the new link answers.
 

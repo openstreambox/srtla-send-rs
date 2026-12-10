@@ -161,6 +161,13 @@ Topics currently implemented:
 | `stats` | Full `StatsSnapshot` (same shape as `get_stats`) | Once per second, aligned with housekeeping |
 | `priority.window` | `{ at_ms, window_ms, deadline_ms }` | Once per keyframe window from the priority sidecar |
 
+`applied_bind_map` in the control snapshot names the committed list at the
+time the displayed links were sampled. It contains `generation` and
+`ips_file_sha256` from the sidecar, or is null when no complete map is in
+force. The startup read and committed reloads establish this identity. A
+queued reload or a refused replacement leaves the applied identity alone.
+Older snapshots omit the field. The stats-file format is unchanged.
+
 Subscriptions live for the life of the connection. Dropping the socket cancels every subscription it owns.
 
 Each connection holds at most one subscription per topic. Subscribing again to a topic the connection already follows returns the same `subscription_id`. The process holds at most 64 subscriptions across all connections, and a subscribe past that limit fails with `-32000`. A connection can only unsubscribe its own ids. For any other id, `unsubscribe` returns `{ "removed": false }`.
