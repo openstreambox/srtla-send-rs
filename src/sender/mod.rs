@@ -830,7 +830,9 @@ pub async fn run_sender_with_config(
                         }
                         reload_dns.supersede();
                         // A newer plain list fences joins that have yet to send.
-                        reload_join = None;
+                        if reload_join.take().is_some() {
+                            debug!("newer IP list read cancels the pending reload join");
+                        }
                         pending_changes = Some(specs_from_ips(&ips, &weights));
                         info!(
                             "uplink IP changes queued for next processing cycle: {}",
