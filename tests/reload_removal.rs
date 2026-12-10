@@ -15,8 +15,8 @@
 #![cfg(all(unix, target_os = "linux"))]
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -196,6 +196,7 @@ struct Bond {
     log: mpsc::Receiver<String>,
     encoder: UdpSocket,
     srt: SocketAddr,
+    metrics: SocketAddr,
     ips: PathBuf,
     stats: PathBuf,
     next_seq: u32,
@@ -230,6 +231,8 @@ impl Bond {
                 stats.to_str().unwrap(),
                 "--stats-file-interval",
                 &STATS_INTERVAL_MS.to_string(),
+                "--metrics-bind",
+                "127.0.0.1:0",
             ])
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
@@ -254,21 +257,28 @@ impl Bond {
             log,
             encoder,
             srt: "127.0.0.1:0".parse().unwrap(),
+            metrics: "127.0.0.1:0".parse().unwrap(),
             ips,
             stats,
             next_seq: 1_000,
             _dir: dir,
         };
 
-        let line = bond.wait_for_log("listening for SRT on ", READY_TIMEOUT);
-        let addr = line.split("listening for SRT on ").nth(1).unwrap();
-        // The sender binds a wildcard address; only its port is of use here.
-        let listener: SocketAddr = addr
-            .split_whitespace()
-            .next()
-            .and_then(|a| a.parse().ok())
-            .unwrap_or_else(|| panic!("listener address in {line:?}"));
-        bond.srt.set_port(listener.port());
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while bond.srt.port() == 0 || bond.metrics.port() == 0 {
+            let line = bond
+                .log
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("sender startup logs");
+            if let Some((_, addr)) = line.split_once("listening for SRT on ") {
+                // The sender binds a wildcard address; only its port is of use here.
+                let listener: SocketAddr = addr.split_whitespace().next().unwrap().parse().unwrap();
+                bond.srt.set_port(listener.port());
+            } else if line.contains("prometheus /metrics endpoint listening") {
+                let addr = line.split_once("local=Some(").unwrap().1;
+                bond.metrics = addr.split_once(')').unwrap().0.parse().unwrap();
+            }
+        }
 
         let registered = wait_for(READY_TIMEOUT, || {
             let links = read_links(&bond.stats)?;
@@ -285,6 +295,22 @@ impl Bond {
             "both uplinks must carry before the test"
         );
         bond
+    }
+
+    fn reload_resend_packets(&self) -> u64 {
+        let mut stream = TcpStream::connect_timeout(&self.metrics, STEP_TIMEOUT).unwrap();
+        stream.set_read_timeout(Some(STEP_TIMEOUT)).unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+            .lines()
+            .find_map(|line| line.strip_prefix("srtla_send_reload_resend_packets_total "))
+            .expect("reload resend counter in scrape")
+            .parse()
+            .unwrap()
     }
 
     /// Send `count` data packets into the sender and return their sequences.
@@ -466,6 +492,7 @@ fn what_a_dead_link_lost_is_sent_again_before_the_reload_is_applied() {
 fn the_dead_links_losses_are_sent_again(mode: &str) {
     let receiver = Receiver::start();
     let mut bond = Bond::start(&receiver, mode);
+    assert_eq!(bond.reload_resend_packets(), 0);
     bond.wait_for_a_tick();
 
     // Given: the second uplink's path dies with the stream running, and takes
@@ -526,7 +553,9 @@ fn the_dead_links_losses_are_sent_again(mode: &str) {
     // the reload was signalled, which the path took after the loss report.
     bond.wait_for_log("connection changes applied successfully", STEP_TIMEOUT);
     thread::sleep(Duration::from_millis(100));
+    let packets = bond.reload_resend_packets();
     let seen = receiver.arrivals();
+    assert_eq!(packets, seen.retransmits_on_staying.len() as u64);
     let taken: HashSet<u32> = seen
         .swallowed
         .iter()

@@ -177,7 +177,11 @@ impl ReloadPlan {
     }
 
     #[cfg(unix)]
-    pub(super) fn drops_live_uplink(&self, connections: &[SrtlaConnection], io: &ConnIoMap) -> bool {
+    pub(super) fn drops_live_uplink(
+        &self,
+        connections: &[SrtlaConnection],
+        io: &ConnIoMap,
+    ) -> bool {
         let now = now_ms();
         connections.iter().any(|conn| {
             !self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)

@@ -488,6 +488,12 @@ pub async fn run_sender_with_config(
                     srtla_core::utils::now_ms(),
                 )
                 .await;
+                shared_stats.record_reload_resends(resent);
+                debug!(
+                    packets_queued = resent,
+                    uplinks_removed = held.len(),
+                    "queued reload resends"
+                );
                 info!(
                     "queued reload removes {} uplink(s): no payload on them from now, {resent} \
                      unacknowledged packet(s) sent again on the others",
