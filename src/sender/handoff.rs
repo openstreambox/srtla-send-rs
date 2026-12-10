@@ -32,6 +32,7 @@ pub(super) struct Handoff {
     pub order: u64,
     pub epoch: u64,
     request: Request,
+    group_loss_epoch: u64,
     asked_ms: u64,
     deadline: Instant,
     waiting_for_group_recovery: bool,
@@ -163,6 +164,7 @@ impl Handoff {
             order,
             epoch,
             request,
+            group_loss_epoch: reg.group_loss_epoch(),
             asked_ms,
             deadline,
             waiting_for_group_recovery,
@@ -176,8 +178,11 @@ impl Handoff {
         epoch: u64,
         reg: &SrtlaRegistrationManager,
     ) -> bool {
-        self.same_receiver(live, epoch)
-            && (self.waiting_for_group_recovery || self.request == reg.current_group_reg2())
+        self.same_receiver(live, epoch) && (self.waiting_for_group_recovery || self.same_group(reg))
+    }
+
+    fn same_group(&self, reg: &SrtlaRegistrationManager) -> bool {
+        self.group_loss_epoch == reg.group_loss_epoch() && self.request == reg.current_group_reg2()
     }
 
     fn same_receiver(&self, live: (&[SrtlaConnection], &ConnIoMap), epoch: u64) -> bool {
@@ -212,7 +217,7 @@ impl Handoff {
                 HandoffAction::Wait
             };
         }
-        if self.request != reg.current_group_reg2() {
+        if !self.same_group(reg) {
             return HandoffAction::Wait;
         }
         let delivered = live.0.iter().any(|c| {
@@ -240,15 +245,13 @@ impl Handoff {
         authority: (u64, u64, &mut SrtlaRegistrationManager),
     ) -> Result<()> {
         let (order, epoch, reg) = authority;
-        if epoch == self.epoch && self.request == reg.current_group_reg2() {
+        if epoch == self.epoch && self.same_group(reg) {
             // The receiver answered this group's REG2, so it knows the group,
             // whether or not the socket is admitted below.
             reg.receiver_heard();
         }
         ensure!(
-            order == self.order
-                && self.same_receiver(live, epoch)
-                && self.request == reg.current_group_reg2(),
+            order == self.order && self.same_receiver(live, epoch) && self.same_group(reg),
             "handoff no longer describes the current reload or receiver"
         );
         ensure!(

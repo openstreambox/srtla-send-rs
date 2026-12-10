@@ -180,6 +180,18 @@ impl ReloadPlan {
     pub(super) fn keeps_only_existing_uplinks(&self) -> bool {
         !self.claimed.is_empty() && self.claimed.iter().all(Option::is_some)
     }
+
+    #[cfg(unix)]
+    pub(super) fn has_live_survivor(
+        &self,
+        connections: &[SrtlaConnection],
+        io: &ConnIoMap,
+    ) -> bool {
+        let now = now_ms();
+        connections.iter().any(|conn| {
+            self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)
+        })
+    }
 }
 
 /// Stop scheduling on the links a queued legacy reload removes.

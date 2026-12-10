@@ -845,28 +845,16 @@ pub(crate) async fn resend_unacknowledged(
     config_snap: &ConfigSnapshot,
     now_ms: u64,
 ) -> usize {
-    let max_age_ms = match config_snap.negotiated_latency_ms {
-        0 => RESEND_MAX_AGE_UNKNOWN_LATENCY_MS,
-        latency => u64::from(latency),
-    };
-    let mut due: Vec<(u64, u32)> = seq_tracker
-        .kept_sequences()
-        .filter_map(|seq| {
-            let (owner, sent_ms) = seq_tracker.sent_by(seq, now_ms)?;
-            let conn = connections
-                .iter()
-                .find(|conn| conn.conn_id == owner && leaving.contains(&owner))?;
-            (now_ms.saturating_sub(sent_ms) < max_age_ms && conn.has_no_arrival_report(seq as i32))
-                .then_some((sent_ms, seq))
-        })
-        .collect();
-    // Oldest first: those are the closest to their play-out deadline.
-    due.sort_unstable();
-    let skip = due.len().saturating_sub(RESEND_MAX_PACKETS);
-
+    let due = reload_repair_sequences(
+        leaving,
+        connections,
+        seq_tracker,
+        config_snap.negotiated_latency_ms,
+        now_ms,
+    );
     let mut resent = 0;
     let mut pkt = [0u8; srtla_protocol::MTU];
-    for &(_, seq) in &due[skip..] {
+    for seq in due {
         // A flush earlier in the burst can put the last staying path into
         // recovery. The normal scheduler would then release the removal fence.
         if !connections
@@ -893,6 +881,85 @@ pub(crate) async fn resend_unacknowledged(
         }
     }
     resent
+}
+
+#[cfg(unix)]
+fn reload_repair_sequences(
+    leaving: &[u64],
+    connections: &[SrtlaConnection],
+    seq_tracker: &SequenceTracker,
+    latency_ms: u32,
+    now_ms: u64,
+) -> impl Iterator<Item = u32> + use<> {
+    let max_age_ms = match latency_ms {
+        0 => RESEND_MAX_AGE_UNKNOWN_LATENCY_MS,
+        latency => u64::from(latency),
+    };
+    let mut due: Vec<(u64, u32)> = seq_tracker
+        .kept_sequences()
+        .filter_map(|seq| {
+            let (owner, sent_ms) = seq_tracker.sent_by(seq, now_ms)?;
+            let conn = connections
+                .iter()
+                .find(|conn| conn.conn_id == owner && leaving.contains(&owner))?;
+            (now_ms.saturating_sub(sent_ms) < max_age_ms && conn.has_no_arrival_report(seq as i32))
+                .then_some((sent_ms, seq))
+        })
+        .collect();
+    due.sort_unstable();
+    let skip = due.len().saturating_sub(RESEND_MAX_PACKETS);
+    // Send the newest bounded set oldest first, closest to its deadline.
+    due.into_iter().skip(skip).map(|(_, seq)| seq)
+}
+
+/// A confirmed replacement may be the only successor. Send eligible repairs
+/// on it before removing the old sockets so a failed send can still abort.
+#[cfg(unix)]
+pub(super) async fn repair_on_staged_successor(
+    leaving: &[u64],
+    connections: &[SrtlaConnection],
+    staged: &mut (SrtlaConnection, ConnIo),
+    seq_tracker: &mut SequenceTracker,
+    latency_ms: u32,
+    now_ms: u64,
+) -> usize {
+    let (conn, io) = staged;
+    let mut resent = 0;
+    let mut pkt = [0u8; srtla_protocol::MTU];
+    for seq in reload_repair_sequences(leaving, connections, seq_tracker, latency_ms, now_ms) {
+        let Some(payload) = seq_tracker.payload(seq) else {
+            continue;
+        };
+        let len = payload.len();
+        pkt[..len].copy_from_slice(payload);
+        srtla_protocol::SrtData::set_retransmit(&mut pkt[..len]);
+        let flush = conn.queue_resend_copy(&pkt[..len], now_ms);
+        resent += 1;
+        if flush {
+            flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
+            if !conn.connected {
+                return resent;
+            }
+        }
+    }
+    flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
+    resent
+}
+
+/// Drain queued repairs while the departing sockets can still be retained if
+/// the survivor's send fails. Leave the departing links' batches untouched.
+#[cfg(unix)]
+pub(super) async fn flush_mapped_reload_repairs(
+    connections: &mut [SrtlaConnection],
+    conn_io: &mut ConnIoMap,
+    seq_tracker: &mut SequenceTracker,
+    now_ms: u64,
+) {
+    for conn in connections.iter_mut().filter(|conn| !conn.is_leaving()) {
+        if let Some(io) = conn_io.get_mut(&conn.conn_id) {
+            flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
+        }
+    }
 }
 
 /// Duplicate-packet probing on links held out of the rotation (librist-style

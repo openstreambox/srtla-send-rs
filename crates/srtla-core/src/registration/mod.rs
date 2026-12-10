@@ -107,6 +107,7 @@ pub struct SrtlaRegistrationManager {
     /// This round of checks already ended the group. The other uplinks'
     /// answers to the same round change nothing.
     group_check_lost: bool,
+    group_loss_epoch: u64,
     group_recovery: Option<GroupRecovery>,
     out_of_phase: OutOfPhaseCounters,
 }
@@ -138,6 +139,7 @@ impl SrtlaRegistrationManager {
             group_checks: SmallVec::new(),
             group_check_sent_at_ms: 0,
             group_check_lost: false,
+            group_loss_epoch: 0,
             group_recovery: None,
             out_of_phase: OutOfPhaseCounters::default(),
         }
@@ -531,6 +533,7 @@ impl SrtlaRegistrationManager {
                 conn_id
             );
             self.group_check_lost = true;
+            self.group_loss_epoch += 1;
             self.group_recovery = Some(GroupRecovery {
                 conn_id,
                 deadline_ms: now_ms + REG2_TIMEOUT * 1000,
@@ -748,6 +751,11 @@ impl SrtlaRegistrationManager {
     /// A group start or its broadcast still owns the registration sends.
     pub fn group_registration_in_progress(&self) -> bool {
         self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
+    }
+
+    /// Advances when a group check confirms loss, before its ID can change.
+    pub fn group_loss_epoch(&self) -> u64 {
+        self.group_loss_epoch
     }
 
     /// The uplink that initiated an unexpired recovery after a group check.

@@ -122,6 +122,7 @@ impl Fixture {
             .env("RELOAD_FIXTURE_IPV4_ONLY", root.join("v4-only"))
             .env("RELOAD_FIXTURE_MOVE", root.join("move"))
             .env("RELOAD_FIXTURE_UNPLUG", root.join("unplug"))
+            .env("RELOAD_FIXTURE_FAIL_REPAIR", root.join("fail-repair"))
             .env("RELOAD_FIXTURE_FAIL_IPV6_REG2", root.join("fail-v6-reg2"))
             .env(
                 "RELOAD_FIXTURE_PENDING_IPV6_REG2",

@@ -372,6 +372,131 @@ fn lose_group_during_remove_only_reload(
 }
 
 #[test]
+fn a_staged_successor_repairs_the_incumbents_unreported_data() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+    let original = f.send_data(910);
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        packet == original && peer == old
+    });
+
+    f.confirm(staged);
+    let mut repair = original;
+    srtla_protocol::SrtData::set_retransmit(&mut repair);
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        packet == repair && peer == staged
+    });
+    f.wait_stats(|s| s["links"][0]["link_id"] == "replacement");
+}
+
+#[test]
+fn a_failed_staged_repair_keeps_the_live_incumbent() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+    let original = f.send_data(911);
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        packet == original && peer == old
+    });
+    fs::write(f.path("fail-repair"), []).unwrap();
+
+    f.confirm(staged);
+    f.wait_log("survivor failed while sending repairs");
+    let refused = f.wait_stats(|s| s["disposition"]["state"] == "retained_last_valid");
+    assert_eq!(refused["links"][0]["link_id"], "incumbent");
+    f.data(912, old);
+}
+
+#[test]
+fn a_failed_kept_link_repair_does_not_retire_the_live_incumbent() {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (old, group) = f.register_group();
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+    f.confirm(standby);
+    f.keepalive_peer(old);
+    f.wait_stats(|s| s["active_links"] == 2);
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+    f.wait_log("waiting for a replacement to deliver");
+    let (proof, _) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        Keepalive::is_keepalive(packet) && peer == standby
+    });
+
+    for seq in 920..932 {
+        f.send_data(seq);
+    }
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        peer == old
+            && srtla_protocol::SrtData::sequence_number(packet)
+                .is_some_and(|seq| (920..932).contains(&seq))
+    });
+    fs::write(f.path("fail-repair"), []).unwrap();
+    f.send_to_peer(&proof, standby);
+    f.wait_log("survivor failed while sending repairs");
+    let refused = f.wait_stats(|s| s["disposition"]["state"] == "retained_last_valid");
+    assert_eq!(refused["total_links"], 2);
+    assert_eq!(refused["links"][0]["link_id"], "incumbent");
+}
+
+#[test]
+fn a_mapped_removal_repairs_recent_data_before_the_handoff_proof() {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (old, group) = f.register_group();
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+    // Put the unreported sequence on the incumbent before standby joins.
+    let original = f.send_data(913);
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        packet == original && peer == old
+    });
+    f.confirm(standby);
+    f.keepalive_peer(old);
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+
+    let mut repair = original;
+    srtla_protocol::SrtData::set_retransmit(&mut repair);
+    f.recv_from(Duration::from_millis(500), |packet, peer| {
+        packet == repair && peer == standby
+    });
+    assert_eq!(f.stats()["total_links"], 2);
+}
+
+#[test]
+fn staged_confirmation_from_a_lost_group_keeps_the_recovery_socket() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (old, group) = f.register_group();
+    f.go_silent();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+    let staged = f.replacement_reg2(&group, NEW_IP);
+
+    fs::write(f.path("freeze-clock"), []).unwrap();
+    f.recv_from(Duration::from_secs(4), |packet, peer| {
+        packet == group && peer == old
+    });
+    f.padded_reply(old, SRTLA_TYPE_REG_NGP);
+    let recovery = f.reg1();
+    assert_eq!(recovery.1, old);
+
+    f.confirm(staged);
+    f.wait_log("mapped handoff refused");
+    let new_group = f.reply_reg2(recovery);
+    f.recv_from(Duration::from_secs(2), |packet, peer| {
+        packet == new_group && peer == old
+    });
+    f.confirm(old);
+    fs::remove_file(f.path("freeze-clock")).unwrap();
+    let recovered = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(recovered["links"][0]["link_id"], "incumbent");
+    f.data(901, old);
+}
+
+#[test]
 fn remove_only_reload_waits_for_group_recovery_and_fresh_delivery() {
     let (f, reg1, standby) = lose_group_during_remove_only_reload(true);
     let old = reg1.1;

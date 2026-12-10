@@ -46,6 +46,18 @@ int sendmmsg(int fd, struct mmsghdr *messages, unsigned int count, int flags)
     int (*next)(int, struct mmsghdr *, unsigned int, int) = dlsym(RTLD_NEXT, "sendmmsg");
     if (unplugged(fd))
         return -1;
+    const char *reject = getenv("RELOAD_FIXTURE_FAIL_REPAIR");
+    if (reject && access(reject, F_OK) == 0) {
+        for (unsigned int i = 0; i < count; ++i) {
+            const struct msghdr *msg = &messages[i].msg_hdr;
+            const unsigned char *data = msg->msg_iovlen ? msg->msg_iov[0].iov_base : NULL;
+            if (data && msg->msg_iov[0].iov_len >= 16 && !(data[0] & 0x80) &&
+                (data[4] & 0x04) && unlink(reject) == 0) {
+                errno = ENETUNREACH;
+                return -1;
+            }
+        }
+    }
     return next(fd, messages, count, flags);
 }
 
