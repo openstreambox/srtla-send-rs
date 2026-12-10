@@ -186,10 +186,13 @@ impl ReloadPlan {
         &self,
         connections: &[SrtlaConnection],
         io: &ConnIoMap,
+        proof_after: Option<u64>,
     ) -> bool {
         let now = now_ms();
         connections.iter().any(|conn| {
-            self.keeps(conn.conn_id) && super::uplink::has_live_registration(conn, io, now)
+            self.keeps(conn.conn_id)
+                && proof_after.is_none_or(|asked| conn.echoed_keepalive_sent_ms > asked)
+                && super::uplink::has_live_registration(conn, io, now)
         })
     }
 }

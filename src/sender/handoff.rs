@@ -20,7 +20,7 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 use super::connections::{ReloadPlan, StagedUplinks};
 use super::links::MapUpdate;
-use super::uplink::{ConnIoMap, has_live_registration};
+use super::uplink::ConnIoMap;
 
 type Request = [u8; SRTLA_TYPE_REG2_LEN];
 type JoinAttempt = Pin<Box<dyn Future<Output = Result<Witness>> + Send>>;
@@ -33,7 +33,7 @@ pub(super) struct Handoff {
     pub epoch: u64,
     request: Request,
     group_loss_epoch: u64,
-    asked_ms: u64,
+    pub(super) asked_ms: u64,
     deadline: Instant,
     waiting_for_group_recovery: bool,
     attempt: JoinAttempt,
@@ -220,11 +220,9 @@ impl Handoff {
         if !self.same_group(reg) {
             return HandoffAction::Wait;
         }
-        let delivered = live.0.iter().any(|c| {
-            c.echoed_keepalive_sent_ms > self.asked_ms
-                && self.plan.keeps(c.conn_id)
-                && has_live_registration(c, live.1, now)
-        });
+        let delivered = self
+            .plan
+            .has_live_survivor(live.0, live.1, Some(self.asked_ms));
         // Never apply early over a join in flight: its reply would be discarded.
         let nothing_to_protect =
             self.staged.iter().all(Option::is_none) && !self.plan.needs_handoff(live.0, live.1);

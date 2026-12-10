@@ -414,13 +414,35 @@ fn a_failed_staged_repair_keeps_the_live_incumbent() {
 
 #[test]
 fn a_failed_kept_link_repair_does_not_retire_the_live_incumbent() {
-    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    assert_kept_link_repair_failure_preserves_incumbent(false);
+    assert_kept_link_repair_failure_preserves_incumbent(true);
+}
+
+fn assert_kept_link_repair_failure_preserves_incumbent(with_unproven: bool) {
+    let rows = if with_unproven {
+        (
+            "127.0.0.1 6\n127.0.0.3 5\n127.0.0.4 1\n",
+            "127.0.0.3 5\n127.0.0.4 1\n",
+            &["incumbent", "standby", "silent"][..],
+        )
+    } else {
+        (
+            "127.0.0.1\n127.0.0.3\n",
+            "127.0.0.3\n",
+            &["incumbent", "standby"][..],
+        )
+    };
+    let f = Fixture::spawn(true, rows.0, rows.2);
     let (old, group) = f.register_group();
     let standby = f.replacement_reg2(&group, STANDBY_IP);
     f.confirm(standby);
+    if with_unproven {
+        let silent = f.replacement_reg2(&group, Ipv4Addr::new(127, 0, 0, 4));
+        f.confirm(silent);
+    }
     f.keepalive_peer(old);
-    f.wait_stats(|s| s["active_links"] == 2);
-    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.wait_stats(|s| s["active_links"] == rows.2.len());
+    f.write_map(rows.1, 2, &rows.2[1..]);
     f.hup();
     f.wait_log("waiting for a replacement to deliver");
     let (proof, _) = f.recv_from(Duration::from_secs(2), |packet, peer| {
@@ -439,8 +461,61 @@ fn a_failed_kept_link_repair_does_not_retire_the_live_incumbent() {
     f.send_to_peer(&proof, standby);
     f.wait_log("survivor failed while sending repairs");
     let refused = f.wait_stats(|s| s["disposition"]["state"] == "retained_last_valid");
-    assert_eq!(refused["total_links"], 2);
+    assert_eq!(refused["total_links"], rows.2.len());
     assert_eq!(refused["links"][0]["link_id"], "incumbent");
+}
+
+#[test]
+fn both_mapped_repair_passes_share_the_reload_budget() {
+    use srtla_protocol::*;
+
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
+    let (old, group) = f.register_group();
+    let standby = f.replacement_reg2(&group, STANDBY_IP);
+    f.keepalive_peer(old);
+    // Keep originals eligible across both passes by negotiating an 8 s receive
+    // budget. The fixture withholds their arrival reports on both links.
+    let mut handshake = vec![0; SRT_CONTROL_HEADER_LEN + SRT_HANDSHAKE_CIF_LEN];
+    handshake[..2].copy_from_slice(&SRT_TYPE_HANDSHAKE.to_be_bytes());
+    let body = &mut handshake[SRT_CONTROL_HEADER_LEN..];
+    body[..4].copy_from_slice(&SRT_HS_VERSION_5.to_be_bytes());
+    body[4..8].copy_from_slice(&SRT_HS_EXT_FLAG_HSREQ.to_be_bytes());
+    body[20..24].copy_from_slice(&(SRT_HS_REQTYPE_CONCLUSION as u32).to_be_bytes());
+    handshake.extend_from_slice(&SRT_HS_EXT_CMD_HSRSP.to_be_bytes());
+    handshake.extend_from_slice(&(SRT_HS_EXT_HSREQ_WORDS as u16).to_be_bytes());
+    handshake.extend_from_slice(&0x0001_0500u32.to_be_bytes());
+    handshake.extend_from_slice(&(SRT_HS_OPT_TSBPDSND | SRT_HS_OPT_TSBPDRCV).to_be_bytes());
+    handshake.extend_from_slice(&(8_000u32 << 16 | 120).to_be_bytes());
+    f.send_to_peer(&handshake, old);
+    f.wait_log("SRT delivery budget is now 8000ms");
+
+    for batch in (1000..1700).step_by(20) {
+        for seq in batch..batch + 20 {
+            f.send_data(seq);
+        }
+        for seq in batch..batch + 20 {
+            f.recv_from(Duration::from_millis(500), |packet, peer| {
+                peer == old && SrtData::sequence_number(packet) == Some(seq)
+            });
+        }
+    }
+    f.confirm(standby);
+    f.wait_stats(|s| s["active_links"] == 2);
+    f.write_map("127.0.0.3\n", 2, &["standby"]);
+    f.hup();
+    f.wait_log("waiting for a replacement to deliver");
+    let (proof, _) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        peer == standby && Keepalive::is_keepalive(packet)
+    });
+    f.send_to_peer(&proof, standby);
+    f.wait_stats(|s| s["total_links"] == 1);
+    let resends: Vec<usize> = f
+        .log()
+        .lines()
+        .filter_map(|line| line.split_once(" unacknowledged packet(s) sent again"))
+        .map(|(before, _)| before.split_whitespace().last().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(resends, [700, 324]);
 }
 
 #[test]

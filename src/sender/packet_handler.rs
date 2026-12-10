@@ -803,7 +803,7 @@ pub async fn forward_via_connection(
 /// Most packets one reload may send again; more than that is left to the
 /// receiver's own loss reports.
 #[cfg(unix)]
-const RESEND_MAX_PACKETS: usize = 1024;
+pub(super) const RESEND_MAX_PACKETS: usize = 1024;
 
 /// How old a packet may be and still be sent again when the receiver's latency
 /// is not known (no handshake seen). Short on purpose: without the real
@@ -837,7 +837,7 @@ const RESEND_MAX_AGE_UNKNOWN_LATENCY_MS: u64 = 500;
 /// longer holds. Returns how many packets were queued.
 #[cfg(unix)]
 pub(crate) async fn resend_unacknowledged(
-    leaving: &[u64],
+    scope: (&[u64], usize),
     connections: &mut [SrtlaConnection],
     conn_io: &mut ConnIoMap,
     last_selected_idx: Option<usize>,
@@ -846,7 +846,7 @@ pub(crate) async fn resend_unacknowledged(
     now_ms: u64,
 ) -> usize {
     let due = reload_repair_sequences(
-        leaving,
+        scope,
         connections,
         seq_tracker,
         config_snap.negotiated_latency_ms,
@@ -885,7 +885,7 @@ pub(crate) async fn resend_unacknowledged(
 
 #[cfg(unix)]
 fn reload_repair_sequences(
-    leaving: &[u64],
+    (leaving, limit): (&[u64], usize),
     connections: &[SrtlaConnection],
     seq_tracker: &SequenceTracker,
     latency_ms: u32,
@@ -907,7 +907,7 @@ fn reload_repair_sequences(
         })
         .collect();
     due.sort_unstable();
-    let skip = due.len().saturating_sub(RESEND_MAX_PACKETS);
+    let skip = due.len().saturating_sub(limit);
     // Send the newest bounded set oldest first, closest to its deadline.
     due.into_iter().skip(skip).map(|(_, seq)| seq)
 }
@@ -916,7 +916,7 @@ fn reload_repair_sequences(
 /// on it before removing the old sockets so a failed send can still abort.
 #[cfg(unix)]
 pub(super) async fn repair_on_staged_successor(
-    leaving: &[u64],
+    scope: (&[u64], usize),
     connections: &[SrtlaConnection],
     staged: &mut (SrtlaConnection, ConnIo),
     seq_tracker: &mut SequenceTracker,
@@ -926,7 +926,7 @@ pub(super) async fn repair_on_staged_successor(
     let (conn, io) = staged;
     let mut resent = 0;
     let mut pkt = [0u8; srtla_protocol::MTU];
-    for seq in reload_repair_sequences(leaving, connections, seq_tracker, latency_ms, now_ms) {
+    for seq in reload_repair_sequences(scope, connections, seq_tracker, latency_ms, now_ms) {
         let Some(payload) = seq_tracker.payload(seq) else {
             continue;
         };
@@ -1349,7 +1349,7 @@ mod tests {
         };
         let leaving = [connections[1].conn_id];
         let resent = resend_unacknowledged(
-            &leaving,
+            (&leaving, RESEND_MAX_PACKETS),
             connections,
             conn_io,
             None,
@@ -1425,7 +1425,7 @@ mod tests {
         conn_io.insert(connections[0].conn_id, unsendable_conn_io());
         let leaving = [connections[1].conn_id];
         let resent = resend_unacknowledged(
-            &leaving,
+            (&leaving, RESEND_MAX_PACKETS),
             &mut connections,
             &mut conn_io,
             None,
@@ -1608,7 +1608,7 @@ mod tests {
 
         // The link is not among the ones being removed.
         let resent = resend_unacknowledged(
-            &[],
+            (&[], RESEND_MAX_PACKETS),
             &mut connections,
             &mut conn_io,
             None,
