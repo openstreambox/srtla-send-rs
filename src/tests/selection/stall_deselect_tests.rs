@@ -1335,13 +1335,14 @@ mod tests {
             SILENCE_PULL_FLOOR_MS
         );
         // Satellite-class link: 2x RTT, so a silence shorter than the path's
-        // own round trip never pulls.
+        // own round trip never pulls. The window follows the path RTT (the
+        // smoothed RTT or the recent floor if lower), so the floor is fed too.
         c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(300.0);
+        c.rtt.update_estimate(300, now_ms());
         assert_eq!(c.silence_pull_window_ms(STALL_ACK_STALE_MS), 600);
         // Beyond the staleness window the latch owns the decision.
-        c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(2000.0);
+        c.rtt.reset();
+        c.rtt.update_estimate(2000, now_ms());
         assert_eq!(
             c.silence_pull_window_ms(STALL_ACK_STALE_MS),
             STALL_ACK_STALE_MS
@@ -1461,7 +1462,9 @@ mod tests {
     #[test]
     fn unproven_payload_waits_out_a_late_keepalive_echo() {
         // A link whose only steady proof is the 1 s keepalive echo: one echo
-        // 100 ms late must not hold it out, one missing echo plus margin must.
+        // 100 ms late must not latch it, one missing echo plus margin must.
+        // Owing proof for a full count of payload, it is proof-pulled before
+        // that, and the pull is transient.
         use srtla_core::config_snapshot::{
             STALL_MIN_UNPROVEN_SENDS, STALL_UNPROVEN_STALE_FLOOR_MS,
         };
@@ -1476,13 +1479,19 @@ mod tests {
         conns[0].last_ack_or_rtt_sample_ms = now - 1_100;
         let _ = select_connection_idx(&mut conns, None, now, &enhanced());
         assert!(
-            !conns[0].stall_gated,
+            !conns[0].stall_latched(),
             "an echo 100 ms late is jitter, not a dead path"
+        );
+        assert_eq!(
+            conns[0].payload_gate().0,
+            srtla_core::connection::PayloadGate::Pulled("unproven sends"),
+            "but the unanswered payload pulls it until proof arrives"
         );
 
         conns[0].last_ack_or_rtt_sample_ms = now - STALL_UNPROVEN_STALE_FLOOR_MS;
         let _ = select_connection_idx(&mut conns, None, now, &enhanced());
         assert!(conns[0].stall_gated);
+        assert!(conns[0].stall_latched());
     }
 
     #[test]
@@ -1619,11 +1628,12 @@ mod tests {
 
         conns[0].last_ack_or_rtt_sample_ms = now - 1_000;
         let _ = select_connection_idx(&mut conns, None, now, &short);
-        assert!(!conns[0].stall_gated);
+        assert!(!conns[0].stall_latched());
 
         conns[0].last_ack_or_rtt_sample_ms = now - STALL_UNPROVEN_STALE_FLOOR_MS;
         let _ = select_connection_idx(&mut conns, None, now, &short);
         assert!(conns[0].stall_gated);
+        assert!(conns[0].stall_latched());
     }
 
     #[test]

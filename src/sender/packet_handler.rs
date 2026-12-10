@@ -126,6 +126,7 @@ pub(crate) fn apply_link_feedback(
     // arrived on, so these entries are arrival reports and delivery proof for
     // the arrival link, whatever the sender's packet logs still hold.
     connections[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), current_time_ms);
+    connections[idx].note_original_arrivals(&incoming.srtla_ack_numbers, current_time_ms);
 
     for srtla_ack in incoming.srtla_ack_numbers.iter() {
         // Match the arrival link's packet log FIRST. The receiver sends an
@@ -309,6 +310,15 @@ pub(crate) async fn handle_uplink_packet_at(
                 {
                     warn!(
                         "{}: failed to send immediate REG1: {e}",
+                        connections[idx].label
+                    );
+                }
+                if let Some(ka) = incoming.keepalive_send.take()
+                    && let Some(io) = conn_io.get(&connections[idx].conn_id)
+                    && let Err(e) = io.send_control_padded(&ka).await
+                {
+                    debug!(
+                        "{}: failed to send the wake keepalive: {e}",
                         connections[idx].label
                     );
                 }
@@ -606,6 +616,63 @@ pub async fn handle_srt_datagram(
         }
     } else if let Some(event) = no_link_log.on_dropped(packet_time_ms) {
         log_event(event, src);
+    }
+}
+
+/// The forwarding path of the send loop for one local SRT client, for tests
+/// that must route through the shell itself rather than a mirrored copy.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ForwardingPath {
+    client_pin: ClientPin,
+    no_link_log: NoLinkLog,
+    last_session_isn: Option<u32>,
+    critical_window: srtla_core::priority::CriticalWindow,
+}
+
+#[cfg(test)]
+impl ForwardingPath {
+    /// Forward `pkt` as the send loop does once registration is complete.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward(
+        &mut self,
+        pkt: &[u8],
+        src: SocketAddr,
+        connections: &mut [SrtlaConnection],
+        conn_io: &mut ConnIoMap,
+        last_selected_idx: &mut Option<usize>,
+        seq_tracker: &mut SequenceTracker,
+        config_snap: &ConfigSnapshot,
+        packet_time_ms: u64,
+    ) {
+        handle_srt_datagram(
+            pkt,
+            src,
+            connections,
+            conn_io,
+            last_selected_idx,
+            seq_tracker,
+            &mut self.client_pin,
+            &mut self.no_link_log,
+            &mut self.last_session_isn,
+            true,
+            config_snap,
+            &self.critical_window,
+            packet_time_ms,
+        )
+        .await;
+    }
+
+    /// Flush one link's batch as the send loop's periodic flush does, at the
+    /// caller's clock.
+    pub(crate) async fn flush(
+        &mut self,
+        conn: &mut SrtlaConnection,
+        io: &mut ConnIo,
+        seq_tracker: &mut SequenceTracker,
+        now: u64,
+    ) {
+        flush_connection(conn, io, seq_tracker, "periodic batch flush", now).await;
     }
 }
 
