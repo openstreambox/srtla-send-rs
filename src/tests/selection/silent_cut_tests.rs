@@ -443,7 +443,7 @@ mod tests {
             &mut ClientDedup::new(),
             None,
             &listener,
-            &SequenceTracker::new(),
+            &mut SequenceTracker::new(),
             &enhanced(),
             &config,
         )
