@@ -827,6 +827,24 @@ mod tests {
         assert!(age < 5_000, "age since creation, got {age} ms");
     }
 
+    #[test]
+    fn path_dwell_uses_measured_fast_floor_when_smoothing_overshoots() {
+        let mut conn = SrtlaConnection::new_registering(
+            1,
+            "returning".to_owned(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            1,
+        );
+        assert_eq!(conn.path_stale_ms(3_000), 3_000, "no RTT samples yet");
+        assert_eq!(conn.rtt.record_round_trip(10, 130), Some(120));
+        for sent in [200, 450, 700] {
+            assert_eq!(conn.rtt.record_round_trip(sent, sent + 2), Some(2));
+        }
+        assert_eq!(conn.get_smooth_rtt_ms(), 0.0);
+        assert_eq!(conn.path_stale_ms(3_000), 1_000);
+        assert_eq!(conn.path_stale_ms(800), 800);
+    }
+
     #[tokio::test]
     async fn a_pull_grown_latch_rejoins_on_the_path_rtt_not_the_batch_inflated_one() {
         // At 30 packets/s the receiver's ten-packet ACK batches inflate the

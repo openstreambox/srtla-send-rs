@@ -225,7 +225,12 @@ impl SrtlaConnection {
     #[inline]
     pub fn path_stale_ms(&self, ceiling_ms: u64) -> u64 {
         use crate::config_snapshot::{STALL_STALE_FLOOR_MS, STALL_STALE_RTT_MULT};
-        let rtt = self.rejoin_rtt_ms();
+        let mut rtt = self.rejoin_rtt_ms();
+        if rtt <= 0.0 && self.rtt.kalman_rtt.is_initialized() {
+            // A sharp drop can push the smoother below zero even when recent
+            // round trips are valid. Use their measured floor for this dwell.
+            rtt = self.rtt.rtt_min_fast_ms;
+        }
         if rtt <= 0.0 {
             return ceiling_ms;
         }
