@@ -4,7 +4,7 @@ members = ["crates/network-sim", "crates/srtla-core", "crates/srtla-protocol"]
 [package]
 resolver = "3"
 name = "srtla_send"
-version = "4.3.0+git20261203.c8d5df9.osb1"
+version = "4.3.0+git20261203.c8d5df9.osb2"
 edition = "2024"
 description = "SRT transport proxy with link aggregation for connection bonding (sender-side)"
 license = "MIT"
