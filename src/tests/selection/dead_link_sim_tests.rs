@@ -451,7 +451,15 @@ mod tests {
                 cfg,
                 now,
             ));
-            let idx = self.last_idx.expect("a link is always selectable");
+            let owner = self
+                .tracker
+                .get(seq, now)
+                .expect("a link is always selectable");
+            let idx = self
+                .conns
+                .iter()
+                .position(|conn| conn.conn_id == owner)
+                .unwrap();
             self.payload_sent[idx] += 1;
             self.read_wire(now);
             idx
@@ -464,9 +472,15 @@ mod tests {
             if self.shell.is_some() {
                 return self.send_payload_through_the_shell(now, cfg, seq, rtx);
             }
-            let idx = choose_link(&mut self.conns, self.last_idx, now, cfg, rtx)
+            let priority = if rtx {
+                crate::sender::PacketPriority::Retransmit
+            } else {
+                crate::sender::PacketPriority::Normal
+            };
+            let path = choose_link(&mut self.conns, self.last_idx, now, cfg, priority)
                 .expect("a link is always selectable");
-            self.last_idx = Some(idx);
+            self.last_idx = Some(path.preferred_index);
+            let idx = path.index;
             let pkt = Self::data_packet(seq, rtx);
             self.tracker.insert(seq, self.conns[idx].conn_id, now);
             self.payload_sent[idx] += 1;
