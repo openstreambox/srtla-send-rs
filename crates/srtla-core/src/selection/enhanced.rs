@@ -381,7 +381,7 @@ pub(super) fn select_for_packet(
         // the existing ramp still limiting how quickly it takes traffic.
         let rebuilding_share = allow_stall_rejoin
             && c.stall_rejoin_ramp_from_stall_gate
-            && !c.stall_latched()
+            && c.can_carry_proven_data(current_time_ms)
             && current_time_ms.saturating_sub(c.stall_rejoin_ramp_start_ms)
                 < c.stall_rejoin_ramp_ms;
         let quality_gated = any_unconstrained && c.weak && !rebuilding_share;
@@ -522,6 +522,34 @@ mod tests {
         // Kalman needs a couple of samples to sit on the value.
         for _ in 0..12 {
             c.rtt.kalman_rtt.update(rtt_ms);
+        }
+    }
+
+    #[test]
+    fn a_rejoiner_pulled_again_keeps_its_share_penalty_under_fail_open() {
+        let now = crate::utils::now_ms();
+        let mut conns = two_conns();
+        // The stall guard can leave both pulls schedulable when no healthy
+        // path remains. Rebuilding share should not change that fallback.
+        conns[0].weak = true;
+        conns[0].window = 24_000;
+        conns[0].stall_rejoin_ramp_start_ms = now - 500;
+        conns[0].stall_rejoin_ramp_ms = 2_000;
+        conns[0].stall_rejoin_ramp_from_stall_gate = true;
+        conns[1].window = 8_000;
+        conns[1].in_flight_packets = 2;
+        for proof_pull in [false, true] {
+            for conn in &mut conns {
+                conn.silence_pulled = !proof_pull;
+                conn.proof_pulled = proof_pull;
+            }
+
+            let baseline = select_connection(&mut conns, Some(1), now, false);
+            assert_eq!(baseline, Some(1));
+            assert_eq!(
+                select_for_packet(&mut conns, Some(1), now, false, true),
+                baseline
+            );
         }
     }
 
