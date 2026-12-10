@@ -45,6 +45,29 @@ pub fn select_connection_idx(
     current_time_ms: u64,
     config: &ConfigSnapshot,
 ) -> Option<usize> {
+    select_for_packet(conns, last_idx, current_time_ms, config, false)
+}
+
+/// Select a path for ordinary original DATA, allowing a proven stall rejoiner
+/// to rebuild its measured share during its existing score ramp.
+#[inline]
+pub fn select_original_connection_idx(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    config: &ConfigSnapshot,
+) -> Option<usize> {
+    select_for_packet(conns, last_idx, current_time_ms, config, true)
+}
+
+#[inline(always)]
+fn select_for_packet(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    config: &ConfigSnapshot,
+    allow_stall_rejoin: bool,
+) -> Option<usize> {
     // A link a queued reload removes is held out of selection only while a
     // link that stays can carry. Checked per packet, not on the tick: if the
     // staying link stalls or times out before the reload lands, the held link
@@ -90,11 +113,12 @@ pub fn select_connection_idx(
         }
         SchedulingMode::Enhanced => {
             // Enhanced mode: quality-aware selection with score hysteresis.
-            enhanced::select_connection(
+            enhanced::select_for_packet(
                 conns,
                 last_idx,
                 current_time_ms,
                 config.effective_quality_enabled(),
+                allow_stall_rejoin,
             )
         }
     }

@@ -4,7 +4,7 @@ use anyhow::Result;
 use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
-use srtla_core::selection::select_connection_idx;
+use srtla_core::selection::{select_connection_idx, select_original_connection_idx};
 use srtla_core::seq::srt_ack_last_acked;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -612,15 +612,20 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let sel_idx = choose_link(
-        connections,
-        *last_selected_idx,
-        packet_time_ms,
-        config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
-    );
+    let must_land = seq.is_some()
+        && (critical_window.is_critical_now(packet_time_ms)
+            || srtla_protocol::SrtData::is_retransmit(pkt));
+    let sel_idx = if seq.is_some() && !must_land {
+        select_original_connection_idx(connections, *last_selected_idx, packet_time_ms, config_snap)
+    } else {
+        choose_link(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            must_land,
+        )
+    };
 
     if let Some(sel_idx) = sel_idx {
         if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {

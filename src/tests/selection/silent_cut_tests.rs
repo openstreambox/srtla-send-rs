@@ -209,6 +209,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proven_rejoiner_can_carry_an_original_before_its_share_recovers() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        tick(&mut conns, t + 1_200);
+        assert!(conns[0].stall_latched());
+
+        conns[0].weak = true;
+        conns[0].window = 24_000;
+        conns[1].window = 8_000;
+        let healed = t + 5_000;
+        for offset in (0..=1_000).step_by(250) {
+            let sent = healed + offset;
+            let echo = sent + 20;
+            let ka = conns[0].keepalive_packet(sent);
+            conns[0].handle_keepalive_echo(&ka, echo);
+            conns[0].last_received = Some(echo);
+            tick(&mut conns, echo);
+        }
+        assert_eq!(conns[0].payload_gate(), (PayloadGate::Open, healed + 1_020));
+        conns[0].in_flight_packets = 0;
+        conns[1].in_flight_packets = 2;
+
+        let mut path = crate::sender::ForwardingPath::default();
+        let mut io = crate::test_helpers::create_test_conn_io_map(&conns);
+        let mut last = Some(1);
+        let mut tracker = SequenceTracker::new();
+        let client = "127.0.0.1:12345".parse().unwrap();
+        let at = healed + 1_441;
+        conns[1].last_received = Some(at);
+        conns[1].note_srtla_ack_arrival(10, at);
+        let mut repair = [0u8; 16];
+        repair[4] = 4;
+        let returning_packets = conns[0].data_packets_queued_total();
+        path.forward(
+            &repair,
+            client,
+            &mut conns,
+            &mut io,
+            &mut last,
+            &mut tracker,
+            &enhanced(),
+            at,
+        )
+        .await;
+        assert_eq!(conns[0].data_packets_queued_total(), returning_packets);
+
+        let mut original = [0u8; 16];
+        original[3] = 1;
+        path.forward(
+            &original,
+            client,
+            &mut conns,
+            &mut io,
+            &mut last,
+            &mut tracker,
+            &enhanced(),
+            at,
+        )
+        .await;
+        assert_eq!(conns[0].delivery_counts().originals_sent, 13);
+    }
+
+    #[tokio::test]
     async fn the_delivery_report_counts_originals_this_links_acks_settle() {
         let t = now_ms();
         let mut conns = create_test_connections(2).await;
