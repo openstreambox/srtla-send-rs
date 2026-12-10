@@ -314,7 +314,7 @@ pub async fn run_sender_with_config(
     }
     // Until the first housekeeping sample, `get_stats` must already report the
     // committed startup mode rather than the default `absent`.
-    shared_stats.set_bind_map(link_source.report().clone());
+    shared_stats.seed_bind_map(link_source.report().clone(), link_source.applied_map());
 
     let mut reg = SrtlaRegistrationManager::new();
 
@@ -739,7 +739,7 @@ pub async fn run_sender_with_config(
                             Some(&classification),
                             Some(&link_cc_snapshots),
                             Some(&link_identities(&connections, &conn_io)),
-                            Some(link_source.report()),
+                            Some((link_source.report(), link_source.applied_map())),
                             #[cfg(target_os = "linux")]
                             conn_io
                                 .iter()

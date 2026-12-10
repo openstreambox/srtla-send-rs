@@ -29,6 +29,7 @@ use srtla_core::selection::enhanced::in_flight_cap_packets;
 use srtla_core::selection::link_cc::{CcState, LinkCcSnapshot};
 use srtla_core::utils::now_ms;
 
+use crate::bind_map::{BindMapReport, MappedPool};
 use crate::config::ConfigSnapshot;
 
 /// Per-link statistics.
@@ -356,7 +357,26 @@ pub struct StatsSnapshot {
     ///
     /// Sampled with the rows it describes, not from a pending reload.
     #[serde(flatten)]
-    pub bind_map: crate::bind_map::BindMapReport,
+    pub bind_map: BindMapReport,
+
+    /// The committed map when these link rows were sampled. Null means the
+    /// sender has no fully applied map. This field is control-socket only.
+    pub applied_bind_map: Option<AppliedBindMap>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AppliedBindMap {
+    pub generation: u64,
+    pub ips_file_sha256: String,
+}
+
+impl From<&MappedPool> for AppliedBindMap {
+    fn from(map: &MappedPool) -> Self {
+        Self {
+            generation: map.generation,
+            ips_file_sha256: map.ips_file_sha256.clone(),
+        }
+    }
 }
 
 impl Default for StatsSnapshot {
@@ -374,7 +394,8 @@ impl Default for StatsSnapshot {
             weak_link_selected_delay_ms: 0,
             negotiated_latency_ms: 0,
             links: Vec::new(),
-            bind_map: crate::bind_map::BindMapReport::default(),
+            bind_map: BindMapReport::default(),
+            applied_bind_map: None,
         }
     }
 }
@@ -481,9 +502,14 @@ impl SharedStats {
     /// Record the sender's current ADR-003 operating mode.
     ///
     /// The running sender publishes the mode with its link rows instead.
-    pub fn set_bind_map(&self, report: crate::bind_map::BindMapReport) {
+    pub fn set_bind_map(&self, report: BindMapReport) {
+        self.seed_bind_map(report, None);
+    }
+
+    pub(crate) fn seed_bind_map(&self, report: BindMapReport, applied: Option<&MappedPool>) {
         if let Ok(mut guard) = self.inner.write() {
             guard.snapshot.bind_map = report;
+            guard.snapshot.applied_bind_map = applied.map(AppliedBindMap::from);
         }
     }
 
@@ -529,7 +555,7 @@ impl SharedStats {
         classification: Option<&ClassificationResult>,
         link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
         identities: Option<&HashMap<u64, LinkIdentity>>,
-        bind_map: Option<&crate::bind_map::BindMapReport>,
+        bind_map: Option<(&BindMapReport, Option<&MappedPool>)>,
         #[cfg(target_os = "linux")] mut observations: HashMap<
             u64,
             crate::net::egress::ObservationSample,
@@ -677,7 +703,12 @@ impl SharedStats {
         }
 
         if let Ok(mut guard) = self.inner.write() {
-            snapshot.bind_map = bind_map.unwrap_or(&guard.snapshot.bind_map).clone();
+            if let Some((report, applied)) = bind_map {
+                snapshot.bind_map = report.clone();
+                snapshot.applied_bind_map = applied.map(AppliedBindMap::from);
+            } else {
+                snapshot.bind_map = guard.snapshot.bind_map.clone();
+            }
             *guard = SampledStats {
                 snapshot,
                 #[cfg(target_os = "linux")]
