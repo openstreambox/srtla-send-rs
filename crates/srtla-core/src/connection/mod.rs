@@ -24,6 +24,7 @@ pub use stall_gate::{
 };
 use tracing::debug;
 
+use crate::config_snapshot::{LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS};
 use crate::seq::NO_ACK_YET;
 
 pub const STARTUP_GRACE_MS: u64 = 5_000;
@@ -389,6 +390,9 @@ pub struct SrtlaConnection {
     /// black hole and flaps. Rejoin instead requires sustained delivery proof
     /// (see [`Self::update_stall_latch`]).
     pub(crate) stall_latched_since_ms: u64,
+    /// First inbound packet after the silence that preceded this latch.
+    /// A delayed echo sent before then can describe traffic queued in the cut.
+    pub(crate) stall_recovery_rx_ms: u64,
     /// Start of the current uninterrupted run of fresh delivery proof on a
     /// latched link; `0` = no run in progress. The latch clears once this run
     /// spans the rejoin dwell.
@@ -626,6 +630,7 @@ impl SrtlaConnection {
             stall_gated: false,
             leaving: false,
             stall_latched_since_ms: 0,
+            stall_recovery_rx_ms: 0,
             stall_recovery_since_ms: 0,
             stall_gate_events: 0,
             stall_probe_counter: 0,
@@ -1065,6 +1070,15 @@ impl SrtlaConnection {
     /// re-sending REG2.
     pub fn note_packet_received(&mut self, now_ms: u64) {
         if self.connected || self.reconnection.in_startup_grace(now_ms) {
+            if self.stall_latched()
+                && self.stall_recovery_rx_ms == 0
+                && self.last_received.is_some_and(|last| {
+                    last < self.stall_latched_since_ms
+                        && now_ms.saturating_sub(last) >= SILENCE_PULL_FLOOR_MS
+                })
+            {
+                self.stall_recovery_rx_ms = now_ms;
+            }
             self.last_received = Some(now_ms);
         }
     }
@@ -1150,15 +1164,37 @@ impl SrtlaConnection {
 
     /// Fold an echoed keepalive into RTT and stall-gate state.
     ///
-    /// The echo is an RTT sample only when the tracker armed a measurement,
-    /// but it is delivery proof for `stall_deselect` every time. Arming waits
-    /// for 3 s without any RTT sample, which a stall-latched link fed only by
+    /// The echo is an RTT sample only when the tracker armed a measurement.
+    /// A timely echo can give the latch proof even without an armed sample.
+    /// Arming waits for 3 s without any RTT sample, which a stall-latched link fed only by
     /// sparse probe ACKs rarely reaches; tying proof to it would leave the
     /// latch's rejoin dwell, which needs fresh proof throughout, unable to
     /// complete. Pairs with the SRTLA ACK sites (the per-sequence match in
     /// `ack_nak.rs` and `note_srtla_ack_proof`); together they let a recovered
     /// link un-gate itself without the scheduler probing blindly.
     pub fn handle_keepalive_echo(&mut self, data: &[u8], now_ms: u64) {
+        let sent_ms = rtt::delivery_echo_sent_ms(data, now_ms);
+        let previously_echoed_ms = self.echoed_keepalive_sent_ms;
+        if let Some(sent_ms) = sent_ms {
+            self.echoed_keepalive_sent_ms = previously_echoed_ms.max(sent_ms);
+        }
+        let latched = self.stall_latched();
+        if latched {
+            let Some(sent_ms) = sent_ms else {
+                return;
+            };
+            // After a silence, the first packet also triggers a wake
+            // keepalive. Let a prompt echo itself wake the link, but leave
+            // the pending RTT measurement armed if this is a queued reply
+            // from before traffic returned. Probes sent after the wake can
+            // still measure a genuinely slower path.
+            if sent_ms <= previously_echoed_ms
+                || (sent_ms < self.stall_recovery_rx_ms
+                    && now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS)
+            {
+                return;
+            }
+        }
         if self
             .rtt
             .handle_keepalive_response(data, &self.label, now_ms)
@@ -1166,11 +1202,11 @@ impl SrtlaConnection {
         {
             self.record_rtt_probe();
         }
-        if rtt::keepalive_echo_proves_delivery(data, now_ms) {
+        if let Some(sent_ms) = sent_ms
+            && (!latched
+                || delivery_proof_is_timely((now_ms - sent_ms) as f64, self.delay_budget_ms))
+        {
             self.note_delivery_proof(now_ms);
-            if let Some(sent_ms) = Keepalive::timestamp(data) {
-                self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
-            }
         }
     }
 
@@ -1492,6 +1528,7 @@ impl SrtlaConnection {
         self.first_unproven_send_ms = 0;
         self.stall_gated = false;
         self.stall_latched_since_ms = 0;
+        self.stall_recovery_rx_ms = 0;
         self.stall_recovery_since_ms = 0;
         self.stall_probe_counter = 0;
         // The rejoin backoff is a judgement about a path that a reset link no
