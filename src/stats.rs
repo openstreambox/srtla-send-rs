@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::Serialize;
@@ -552,6 +553,7 @@ impl SessionBytes {
 pub struct SharedStats {
     inner: Arc<RwLock<SampledStats>>,
     session_bytes: Arc<Mutex<SessionBytes>>,
+    reload_resends: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Default)]
@@ -590,6 +592,16 @@ pub(crate) fn observation_fields(
 impl SharedStats {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn record_reload_resends(&self, packets: usize) {
+        self.reload_resends
+            .fetch_add(packets as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reload_resends(&self) -> u64 {
+        self.reload_resends.load(Ordering::Relaxed)
     }
 
     /// Record the sender's current ADR-003 operating mode.

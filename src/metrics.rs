@@ -38,6 +38,19 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     let snap = stats.get();
     let mut out = String::with_capacity(2048);
 
+    writeln!(
+        out,
+        "# HELP srtla_send_reload_resend_packets_total SRT DATA copies queued on uplink removal"
+    )
+    .ok();
+    writeln!(out, "# TYPE srtla_send_reload_resend_packets_total counter").ok();
+    writeln!(
+        out,
+        "srtla_send_reload_resend_packets_total {}",
+        stats.reload_resends()
+    )
+    .ok();
+
     // Link-level gauges. One series per link, labeled by local IP.
     writeln!(
         out,

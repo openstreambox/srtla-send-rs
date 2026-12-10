@@ -384,6 +384,8 @@ curl -s 127.0.0.1:9099/metrics
 
 Exposed series include `srtla_send_link_up`, `srtla_send_link_rtt_ms`, `srtla_send_link_window`, `srtla_send_link_in_flight`, `srtla_send_link_nak_total`, `srtla_send_link_bitrate_bytes_per_second`, `srtla_send_link_quality_multiplier`, `srtla_send_link_data_packets_queued_total` and `srtla_send_link_srtla_ack_entries_total` (see "Arrival reports per link" in `docs/CONTROL_PROTOCOL.md`), plus aggregate `srtla_send_active_links`, `srtla_send_total_window`, `srtla_send_critical_windows_total`, and the current `srtla_send_mode` as a numeric gauge.
 
+`srtla_send_reload_resend_packets_total` counts SRT DATA copies queued when a reload removes an uplink, over the lifetime of the sender process. `--verbose` logs the count for each queued removal under `queued reload resends`.
+
 ### Connection Selection Algorithm Details
 
 **Classic Mode**: Matches the original srtla_send logic without any enhancements.
