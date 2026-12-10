@@ -218,7 +218,7 @@ pub(super) fn fence_leaving(
     queued: Option<&[UplinkSpec]>,
 ) -> SmallVec<u64, 4> {
     let plan = queued.map(|links| ReloadPlan::inspect(connections, conn_io, links));
-    fence_leaving_for_plan(connections, conn_io, plan.as_ref())
+    fence_leaving_for_plan(connections, conn_io, plan.as_ref(), None)
 }
 
 /// Fence a mapped removal once its handoff has been admitted.
@@ -227,17 +227,21 @@ pub(super) fn fence_leaving_for_plan(
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     plan: Option<&ReloadPlan>,
+    proof_after: Option<u64>,
 ) -> SmallVec<u64, 4> {
     let stays = |conn_id| plan.is_some_and(|plan| plan.keeps(conn_id));
+    let may_repair = |conn: &SrtlaConnection| {
+        stays(conn.conn_id) && proof_after.is_none_or(|asked| conn.echoed_keepalive_sent_ms > asked)
+    };
     for conn in connections.iter_mut() {
-        if stays(conn.conn_id) {
+        if may_repair(conn) {
             conn.set_leaving(false);
         }
     }
-    let fence = plan.is_some() && any_link_carries(connections, conn_io, plan);
+    let fence = plan.is_some() && any_link_carries(connections, conn_io, plan, proof_after);
     let mut marked = SmallVec::new();
     for conn in connections.iter_mut() {
-        if !stays(conn.conn_id) && conn.set_leaving(fence) && fence {
+        if !may_repair(conn) && conn.set_leaving(fence) && fence && !stays(conn.conn_id) {
             marked.push(conn.conn_id);
         }
     }
@@ -254,7 +258,7 @@ pub(super) fn settle_fence(
     reload_in_flight: bool,
 ) -> bool {
     if !connections.iter().any(SrtlaConnection::is_leaving)
-        || (reload_in_flight && any_link_carries(connections, conn_io, None))
+        || (reload_in_flight && any_link_carries(connections, conn_io, None, None))
     {
         return false;
     }
@@ -269,10 +273,12 @@ fn any_link_carries(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
     plan: Option<&ReloadPlan>,
+    proof_after: Option<u64>,
 ) -> bool {
     let now = now_ms();
     connections.iter().any(|conn| {
         plan.is_none_or(|plan| plan.keeps(conn.conn_id))
+            && proof_after.is_none_or(|asked| conn.echoed_keepalive_sent_ms > asked)
             && conn.can_carry_payload(now)
             && super::uplink::has_live_registration(conn, conn_io, now)
     })

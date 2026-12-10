@@ -528,9 +528,14 @@ pub async fn run_sender_with_config(
     // resends. An uncommitted map must leave regular forwarding untouched.
     #[cfg(unix)]
     macro_rules! repair_mapped_removal {
-        ($plan:expr, $budget:expr) => {{
+        ($plan:expr, $budget:expr, $proof_after:expr) => {{
             let remaining = $budget;
-            let held = connections::fence_leaving_for_plan(&mut connections, &conn_io, Some($plan));
+            let held = connections::fence_leaving_for_plan(
+                &mut connections,
+                &conn_io,
+                Some($plan),
+                $proof_after,
+            );
             if !held.is_empty() {
                 let resent = resend_leaving_packets!(held, *remaining, "mapped reload repairs");
                 *remaining -= resent;
@@ -543,8 +548,8 @@ pub async fn run_sender_with_config(
                     )
                     .await;
                 }
-                connections::fence_leaving(&mut connections, &conn_io, None);
             }
+            connections::fence_leaving(&mut connections, &conn_io, None);
         }};
     }
 
@@ -562,7 +567,7 @@ pub async fn run_sender_with_config(
                 .map(|(conn, _)| conn.conn_id)
                 .collect();
             let protect_incumbent = plan.needs_handoff(&connections, &conn_io);
-            repair_mapped_removal!(&plan, &mut update.repair_budget);
+            repair_mapped_removal!(&plan, &mut update.repair_budget, $proof_after);
             let live_survivor = plan.has_live_survivor(&connections, &conn_io, $proof_after);
             if !live_survivor
                 && update.repair_budget != 0
@@ -1010,7 +1015,7 @@ pub async fn run_sender_with_config(
                             // Send still-useful copies before the survivor's
                             // new proof arrives and their playback budget expires.
                             let plan = connections::ReloadPlan::inspect(&connections, &conn_io, &new_links);
-                            repair_mapped_removal!(&plan, &mut update.repair_budget);
+                            repair_mapped_removal!(&plan, &mut update.repair_budget, None);
                         } else {
                             resend_leaving_packets!(connections::fence_leaving(
                                 &mut connections, &conn_io, Some(&new_links)
