@@ -339,7 +339,9 @@ fn a_reg3_to_a_refused_handoff_still_ends_the_group_check_round() {
 
 // Pause just after the check leaves so housekeeping cannot rebuild the
 // recovering sockets before the receiver replies to REG1.
-fn lose_group_during_remove_only_reload() -> (Fixture, (Vec<u8>, SocketAddr), SocketAddr) {
+fn lose_group_during_remove_only_reload(
+    reload_before_loss: bool,
+) -> (Fixture, (Vec<u8>, SocketAddr), SocketAddr) {
     let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.3\n", &["incumbent", "standby"]);
     let (old, group) = f.register_group();
     assert_eq!(old.ip(), Ipv4Addr::LOCALHOST);
@@ -348,9 +350,14 @@ fn lose_group_during_remove_only_reload() -> (Fixture, (Vec<u8>, SocketAddr), So
     f.wait_stats(|s| s["active_links"] == 2);
     f.go_silent();
 
-    f.write_map("127.0.0.3\n", 2, &["standby"]);
-    f.hup();
-    f.wait_log("waiting for a replacement to deliver");
+    let queue_reload = || {
+        f.write_map("127.0.0.3\n", 2, &["standby"]);
+        f.hup();
+    };
+    if reload_before_loss {
+        queue_reload();
+        f.wait_log("waiting for a replacement to deliver");
+    }
 
     fs::write(f.path("freeze-clock"), []).unwrap();
     f.recv_from(Duration::from_secs(4), |packet, peer| {
@@ -359,12 +366,16 @@ fn lose_group_during_remove_only_reload() -> (Fixture, (Vec<u8>, SocketAddr), So
     f.padded_reply(old, SRTLA_TYPE_REG_NGP);
     let reg1 = f.reg1();
     assert_eq!(reg1.1, old);
+    if !reload_before_loss {
+        queue_reload();
+        f.wait_log("uplink changes queued for next processing cycle");
+    }
     (f, reg1, standby)
 }
 
 #[test]
 fn remove_only_reload_waits_for_group_recovery_and_fresh_delivery() {
-    let (f, reg1, standby) = lose_group_during_remove_only_reload();
+    let (f, reg1, standby) = lose_group_during_remove_only_reload(true);
     let old = reg1.1;
     let new_group = f.reply_reg2(reg1);
     // REG2 has changed the group, but the incumbent must still finish its join.
@@ -390,7 +401,7 @@ fn remove_only_reload_waits_for_group_recovery_and_fresh_delivery() {
 
 #[test]
 fn remove_only_reload_applies_when_group_recovery_expires() {
-    let (f, _, _) = lose_group_during_remove_only_reload();
+    let (f, _, _) = lose_group_during_remove_only_reload(true);
     let started = Instant::now();
     fs::remove_file(f.path("freeze-clock")).unwrap();
     let applied = f.wait_stats(|s| s["total_links"] == 1);
@@ -403,7 +414,12 @@ fn remove_only_reload_applies_when_group_recovery_expires() {
 
 #[test]
 fn remove_only_reload_preserves_recovery_socket_across_housekeeping() {
-    let (f, reg1, _) = lose_group_during_remove_only_reload();
+    assert_recovery_socket_survives_housekeeping(true);
+    assert_recovery_socket_survives_housekeeping(false);
+}
+
+fn assert_recovery_socket_survives_housekeeping(reload_before_loss: bool) {
+    let (f, reg1, _) = lose_group_during_remove_only_reload(reload_before_loss);
     let old = reg1.1;
     fs::remove_file(f.path("freeze-clock")).unwrap();
 
