@@ -300,12 +300,47 @@ mod tests {
         assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
         assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed);
 
-        // The only packet arriving after another long gap answers the wake
-        // that began this episode. It can still measure the new path.
+        // An ACK and a queued reply arrive before the answer to the wake.
+        // Neither supersedes the wake as a measurement.
+        let queued_later = conns[0].keepalive_packet(woke_again + 200);
         let slow_reply = woke_again + 1_601;
+        deliver_at(&mut conns[0], &srt_ack(), slow_reply - 1).await;
+        deliver_at(&mut conns[0], &queued_later, slow_reply).await;
         deliver_at(&mut conns[0], &wake, slow_reply).await;
         assert_eq!(conns[0].rtt.prev_rtt_ms, 1_601.0);
         assert_eq!(conns[0].last_ack_or_rtt_sample_ms, slow_reply);
+    }
+
+    #[tokio::test]
+    async fn missed_acks_refresh_the_wake_after_a_shorter_second_gap() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        tick(&mut conns, t + 1_200);
+        assert!(conns[0].stall_latched());
+
+        let healed = t + 9_000;
+        hear_ack_stream(&mut conns[0], healed);
+        let first = conns[0].keepalive_packet(healed);
+        deliver_at(&mut conns[0], &first, healed).await;
+        tick(&mut conns, healed);
+        tick(&mut conns, healed + 400);
+
+        let woke_again = healed + 1_200;
+        assert!(conns[0].missed_the_ack_stream(woke_again));
+        let queued = conns[0].keepalive_packet(woke_again - 1_000);
+        let wake = deliver_at(&mut conns[0], &queued, woke_again)
+            .await
+            .keepalive_send
+            .unwrap();
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed);
+        tick(&mut conns, woke_again);
+        assert!(!conns[0].is_recovering_latch());
+
+        deliver_at(&mut conns[0], &wake, woke_again + 3).await;
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 3.0);
+        tick(&mut conns, woke_again + 3);
+        assert!(conns[0].is_recovering_latch());
     }
 
     #[tokio::test]

@@ -393,7 +393,7 @@ pub struct SrtlaConnection {
     pub(crate) stall_latched_since_ms: u64,
     /// First inbound packet after the most recent recovery gap in this latch.
     pub(crate) stall_recovery_rx_ms: u64,
-    /// Previous wake time, in case the packet ending a new gap answers that wake.
+    /// Outstanding wake from before the latest recovery gap.
     pub(crate) stall_previous_wake_ms: u64,
     /// Start of the current uninterrupted run of fresh delivery proof on a
     /// latched link; `0` = no run in progress. The latch clears once this run
@@ -1077,14 +1077,21 @@ impl SrtlaConnection {
             if self.stall_latched()
                 && self.last_received.is_some_and(|last| {
                     let gap_ms = now_ms.saturating_sub(last);
-                    // The initial silence starts before the latch. A later
-                    // gap must outlast the normal keepalive cadence.
-                    (last < self.stall_latched_since_ms && gap_ms >= SILENCE_PULL_FLOOR_MS)
-                        || gap_ms >= STALL_REJOIN_PROOF_FLOOR_MS
+                    // Missed ACKs distinguish a short second cut from the
+                    // normal interval between keepalives on a quiet link.
+                    gap_ms >= STALL_REJOIN_PROOF_FLOOR_MS
+                        || (gap_ms >= SILENCE_PULL_FLOOR_MS
+                            && (last < self.stall_latched_since_ms
+                                || self.missed_the_ack_stream(now_ms)))
                 })
             {
-                self.stall_previous_wake_ms = self.stall_recovery_rx_ms;
+                if self.stall_previous_wake_ms == 0
+                    && self.stall_recovery_rx_ms > self.echoed_keepalive_sent_ms
+                {
+                    self.stall_previous_wake_ms = self.stall_recovery_rx_ms;
+                }
                 self.stall_recovery_rx_ms = now_ms;
+                self.stall_recovery_since_ms = 0;
             }
             self.last_received = Some(now_ms);
         }
@@ -1196,17 +1203,19 @@ impl SrtlaConnection {
             };
             // After a silence, the first packet also triggers a wake
             // keepalive. A prompt pre-wake echo can count if it fits the
-            // receive budget. Let a slow answer to the previous wake
-            // measure the path if it is itself the packet ending a new gap.
-            let answered_previous_wake = self.stall_previous_wake_ms != 0
-                && sent_ms == self.stall_previous_wake_ms
-                && now_ms == self.stall_recovery_rx_ms;
-            if sent_ms <= previously_echoed_ms
-                || (sent_ms < self.stall_recovery_rx_ms
-                    && !answered_previous_wake
-                    && (!timely || now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS))
+            // receive budget. An outstanding wake remains eligible even
+            // if another packet arrived first at the end of a new gap.
+            let answered_previous_wake =
+                self.stall_previous_wake_ms != 0 && sent_ms == self.stall_previous_wake_ms;
+            if !answered_previous_wake
+                && (sent_ms <= previously_echoed_ms
+                    || (sent_ms < self.stall_recovery_rx_ms
+                        && (!timely || now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS)))
             {
                 return;
+            }
+            if answered_previous_wake || (timely && sent_ms > self.stall_previous_wake_ms) {
+                self.stall_previous_wake_ms = 0;
             }
         }
         if self
