@@ -364,6 +364,7 @@ impl SrtlaConnection {
                 );
                 self.stall_latched_since_ms = now_ms;
                 self.stall_recovery_rx_ms = 0;
+                self.stall_previous_wake_ms = 0;
                 self.stall_gate_events += 1;
             }
             self.stall_recovery_since_ms = 0;
