@@ -389,6 +389,7 @@ impl SrtlaConnection {
         // carries no news about the uplink.
         let proof_fresh = self.last_ack_or_rtt_sample_ms != 0
             && self.last_ack_or_rtt_sample_ms >= self.stall_latched_since_ms
+            && self.last_ack_or_rtt_sample_ms >= self.stall_recovery_rx_ms
             && now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms) < proof_window_ms
             && delivery_proof_is_timely(self.rejoin_rtt_ms(), self.delay_budget_ms);
         if !proof_fresh {
