@@ -247,6 +247,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_over_budget_pre_wake_echo_leaves_the_rtt_sample_armed() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        let at = t + 1_200;
+        make_healthy_busy(&mut conns[1], at);
+        let config = ConfigSnapshot {
+            negotiated_latency_ms: 80,
+            ..enhanced()
+        };
+        let _ = srtla_core::selection::select_connection_idx(&mut conns, None, at, &config);
+        assert!(conns[0].stall_latched());
+
+        let healed = t + 9_000;
+        let queued = conns[0].keepalive_packet(healed - 240);
+        let old_proof = conns[0].last_ack_or_rtt_sample_ms;
+        let wake = deliver_at(&mut conns[0], &queued, healed)
+            .await
+            .keepalive_send
+            .unwrap();
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, old_proof);
+
+        deliver_at(&mut conns[0], &wake, healed + 3).await;
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 3.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed + 3);
+    }
+
+    #[tokio::test]
+    async fn a_second_silence_rejects_queued_echoes_and_accepts_a_slow_wake_echo() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        tick(&mut conns, t + 1_200);
+        assert!(conns[0].stall_latched());
+
+        let healed = t + 9_000;
+        let zero_ms = conns[0].keepalive_packet(healed);
+        deliver_at(&mut conns[0], &zero_ms, healed).await;
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed);
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
+
+        let out_of_order = Keepalive::encode(healed - 1);
+        deliver_at(&mut conns[0], &out_of_order, healed + 1).await;
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed);
+
+        let woke_again = healed + 4_000;
+        let queued = conns[0].keepalive_packet(woke_again - 1_000);
+        let wake = deliver_at(&mut conns[0], &queued, woke_again)
+            .await
+            .keepalive_send
+            .unwrap();
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed);
+
+        // The only packet arriving after another long gap answers the wake
+        // that began this episode. It can still measure the new path.
+        let slow_reply = woke_again + 1_601;
+        deliver_at(&mut conns[0], &wake, slow_reply).await;
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 1_601.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, slow_reply);
+    }
+
+    #[tokio::test]
     async fn a_proven_rejoiner_can_carry_an_original_before_its_share_recovers() {
         let t = now_ms();
         let mut conns = silent_pair(400, t).await;

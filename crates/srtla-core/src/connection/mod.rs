@@ -24,7 +24,9 @@ pub use stall_gate::{
 };
 use tracing::debug;
 
-use crate::config_snapshot::{LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS};
+use crate::config_snapshot::{
+    LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS, STALL_REJOIN_PROOF_FLOOR_MS,
+};
 use crate::seq::NO_ACK_YET;
 
 pub const STARTUP_GRACE_MS: u64 = 5_000;
@@ -389,9 +391,10 @@ pub struct SrtlaConnection {
     /// black hole and flaps. Rejoin instead requires sustained delivery proof
     /// (see [`Self::update_stall_latch`]).
     pub(crate) stall_latched_since_ms: u64,
-    /// First inbound packet after the silence that preceded this latch.
-    /// A delayed echo sent before then can describe traffic queued in the cut.
+    /// First inbound packet after the most recent recovery gap in this latch.
     pub(crate) stall_recovery_rx_ms: u64,
+    /// Previous wake time, in case the packet ending a new gap answers that wake.
+    pub(crate) stall_previous_wake_ms: u64,
     /// Start of the current uninterrupted run of fresh delivery proof on a
     /// latched link; `0` = no run in progress. The latch clears once this run
     /// spans the rejoin dwell.
@@ -630,6 +633,7 @@ impl SrtlaConnection {
             leaving: false,
             stall_latched_since_ms: 0,
             stall_recovery_rx_ms: 0,
+            stall_previous_wake_ms: 0,
             stall_recovery_since_ms: 0,
             stall_gate_events: 0,
             stall_probe_counter: 0,
@@ -1071,12 +1075,15 @@ impl SrtlaConnection {
     pub fn note_packet_received(&mut self, now_ms: u64) {
         if self.connected || !self.reconnection.is_established() {
             if self.stall_latched()
-                && self.stall_recovery_rx_ms == 0
                 && self.last_received.is_some_and(|last| {
-                    last < self.stall_latched_since_ms
-                        && now_ms.saturating_sub(last) >= SILENCE_PULL_FLOOR_MS
+                    let gap_ms = now_ms.saturating_sub(last);
+                    // The initial silence starts before the latch. A later
+                    // gap must outlast the normal keepalive cadence.
+                    (last < self.stall_latched_since_ms && gap_ms >= SILENCE_PULL_FLOOR_MS)
+                        || gap_ms >= STALL_REJOIN_PROOF_FLOOR_MS
                 })
             {
+                self.stall_previous_wake_ms = self.stall_recovery_rx_ms;
                 self.stall_recovery_rx_ms = now_ms;
             }
             self.last_received = Some(now_ms);
@@ -1179,18 +1186,25 @@ impl SrtlaConnection {
             self.echoed_keepalive_sent_ms = previously_echoed_ms.max(sent_ms);
         }
         let latched = self.stall_latched();
+        let timely = !latched
+            || sent_ms.is_some_and(|sent| {
+                delivery_proof_is_timely((now_ms - sent) as f64, self.delay_budget_ms)
+            });
         if latched {
             let Some(sent_ms) = sent_ms else {
                 return;
             };
             // After a silence, the first packet also triggers a wake
-            // keepalive. Let a prompt echo itself wake the link, but leave
-            // the pending RTT measurement armed if this is a queued reply
-            // from before traffic returned. Probes sent after the wake can
-            // still measure a genuinely slower path.
+            // keepalive. A prompt pre-wake echo can count if it fits the
+            // receive budget. Let a slow answer to the previous wake
+            // measure the path if it is itself the packet ending a new gap.
+            let answered_previous_wake = self.stall_previous_wake_ms != 0
+                && sent_ms == self.stall_previous_wake_ms
+                && now_ms == self.stall_recovery_rx_ms;
             if sent_ms <= previously_echoed_ms
                 || (sent_ms < self.stall_recovery_rx_ms
-                    && now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS)
+                    && !answered_previous_wake
+                    && (!timely || now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS))
             {
                 return;
             }
@@ -1202,10 +1216,7 @@ impl SrtlaConnection {
         {
             self.record_rtt_probe();
         }
-        if let Some(sent_ms) = sent_ms
-            && (!latched
-                || delivery_proof_is_timely((now_ms - sent_ms) as f64, self.delay_budget_ms))
-        {
+        if sent_ms.is_some() && timely {
             self.note_delivery_proof(now_ms);
         }
     }
@@ -1529,6 +1540,7 @@ impl SrtlaConnection {
         self.stall_gated = false;
         self.stall_latched_since_ms = 0;
         self.stall_recovery_rx_ms = 0;
+        self.stall_previous_wake_ms = 0;
         self.stall_recovery_since_ms = 0;
         self.stall_probe_counter = 0;
         // The rejoin backoff is a judgement about a path that a reset link no
