@@ -137,8 +137,6 @@ fn padded_relay_refusal_retains_the_old_link_without_waiting_for_timeout() {
     );
 }
 
-const STANDBY_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
-
 #[test]
 fn only_a_reply_to_a_keepalive_sent_after_the_reload_drops_a_link() {
     for answers_after in [false, true] {
