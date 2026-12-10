@@ -300,6 +300,17 @@ pub fn select_connection(
     current_time_ms: u64,
     enable_quality: bool,
 ) -> Option<usize> {
+    select_for_packet(conns, last_idx, current_time_ms, enable_quality, false)
+}
+
+#[inline(always)]
+pub(super) fn select_for_packet(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    enable_quality: bool,
+    allow_stall_rejoin: bool,
+) -> Option<usize> {
     // First pass: discover in a single sweep whether at least one un-gated
     // connection can carry the packet (`any_unconstrained`) and whether at
     // least one link passes the sustained quality gates (`any_quality_ok`).
@@ -365,7 +376,15 @@ pub fn select_connection(
         // Whatever weak links are left here are weak for share reasons only
         // — the late ones were held out above. Crush the score but keep them
         // rankable.
-        let quality_gated = any_unconstrained && c.weak;
+        // Share fell while the stall gate withheld originals. Let a link
+        // that proved recovery rebuild that sample on ordinary DATA, with
+        // the existing ramp still limiting how quickly it takes traffic.
+        let rebuilding_share = allow_stall_rejoin
+            && c.stall_rejoin_ramp_from_stall_gate
+            && !c.stall_latched()
+            && current_time_ms.saturating_sub(c.stall_rejoin_ramp_start_ms)
+                < c.stall_rejoin_ramp_ms;
+        let quality_gated = any_unconstrained && c.weak && !rebuilding_share;
         let gate_mult = if quality_gated {
             GATED_LINK_PENALTY
         } else {
