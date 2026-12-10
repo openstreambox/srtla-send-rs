@@ -58,7 +58,7 @@ use packet_handler::resend_unacknowledged;
 // production path rather than a mirrored copy.
 #[cfg(test)]
 pub(crate) use packet_handler::{
-    apply_link_feedback, attribute_nak, choose_link, note_srt_session_start,
+    PacketPriority, apply_link_feedback, attribute_nak, choose_link, note_srt_session_start,
     process_connection_events,
 };
 use packet_handler::{

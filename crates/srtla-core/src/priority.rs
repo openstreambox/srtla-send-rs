@@ -129,10 +129,9 @@ impl CriticalWindow {
 /// the default 1.0. Picking a winner there would be decided by the strict `>`
 /// below, i.e. the lowest index: every retransmit and every keyframe-window
 /// packet would go to link 0 whatever its window, in-flight count or operator
-/// weight. Returning `None` hands those packets to the normal scheduler, which
-/// is what the C srtla_send and Moblin do — a retransmit is scheduled like any
-/// other packet. The same holds in enhanced mode when every link is equally
-/// good: there is no best path to prefer, so the scheduler decides.
+/// weight. Returning `None` leaves the scheduler's choice in place before
+/// applying any retransmit delivery-proof preference. The same holds in
+/// enhanced mode when every link is equally good.
 ///
 /// Links the scheduler has gated — stall-gated black holes, and links held out
 /// for being late — are skipped, and that exclusion matters more here than
@@ -209,6 +208,37 @@ pub fn select_best_path_override_idx(
         return None;
     }
     select_best_quality_idx(conns, now_ms)
+}
+
+/// A delivering link at 35 packets/s returns the receiver's ten-packet ACK
+/// about every 286 ms. Allow roughly 60 ms for jitter and batching, while
+/// redirecting repairs well before a one-way cut trips the payload stall gate.
+const RETRANSMIT_PROOF_MAX_AGE_MS: u64 = 350;
+
+/// Keep the scheduler's choice if it has recent per-link delivery proof.
+/// Otherwise prefer the freshest eligible link, even when all proof is old.
+/// Cumulative SRT ACKs copied onto every link do not refresh this timestamp.
+/// A transient in-flight cap still limits normal selection. Once a repair
+/// would go to a stale path, that cap must not rule out a path that delivers.
+pub fn prefer_recent_retransmit_path(
+    conns: &[crate::connection::SrtlaConnection],
+    selected: usize,
+    now_ms: u64,
+) -> usize {
+    let selected_proof = conns[selected].last_ack_or_rtt_sample_ms;
+    if selected_proof != 0 && now_ms.saturating_sub(selected_proof) <= RETRANSMIT_PROOF_MAX_AGE_MS {
+        return selected;
+    }
+
+    conns
+        .iter()
+        .enumerate()
+        .filter(|(_, conn)| {
+            conn.last_ack_or_rtt_sample_ms > selected_proof
+                && conn.is_eligible_for_priority_override(now_ms)
+        })
+        .max_by_key(|(_, conn)| conn.last_ack_or_rtt_sample_ms)
+        .map_or(selected, |(idx, _)| idx)
 }
 
 #[cfg(test)]
