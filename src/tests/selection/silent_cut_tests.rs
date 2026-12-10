@@ -209,6 +209,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_echoes_after_silence_leave_the_rtt_sample_for_the_wake_echo() {
+        let t = now_ms();
+        let mut conns = silent_pair(400, t).await;
+        tick(&mut conns, t + 1_200);
+        assert!(conns[0].stall_latched());
+        conns[0].in_flight_packets = 0;
+
+        let healed = t + 9_000;
+        let old = conns[0].keepalive_packet(healed - 2_031);
+        let newer = conns[0].keepalive_packet(healed - 1_030);
+        let proof_before_heal = conns[0].last_ack_or_rtt_sample_ms;
+        let wake = deliver_at(&mut conns[0], &old, healed)
+            .await
+            .keepalive_send
+            .expect("the old echo wakes a new keepalive");
+        deliver_at(&mut conns[0], &newer, healed + 1).await;
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 20.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, proof_before_heal);
+
+        deliver_at(&mut conns[0], &wake, healed + 3).await;
+        assert_eq!(conns[0].rtt.prev_rtt_ms, 3.0);
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed + 3);
+        tick(&mut conns, healed + 3);
+        deliver_at(&mut conns[0], &wake, healed + 500).await;
+        assert_eq!(conns[0].last_ack_or_rtt_sample_ms, healed + 3);
+        tick(&mut conns, healed + 1_003);
+        assert!(
+            conns[0].stall_latched(),
+            "one timely echo cannot release the latch"
+        );
+
+        let fresh = conns[0].keepalive_packet(healed + 1_003);
+        deliver_at(&mut conns[0], &fresh, healed + 1_006).await;
+        tick(&mut conns, healed + 1_006);
+        assert!(!conns[0].stall_latched());
+    }
+
+    #[tokio::test]
     async fn a_proven_rejoiner_can_carry_an_original_before_its_share_recovers() {
         let t = now_ms();
         let mut conns = silent_pair(400, t).await;

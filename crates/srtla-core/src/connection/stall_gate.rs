@@ -143,11 +143,11 @@ pub fn stall_rejoin_backoff_next(
 /// non-positive RTT means the link has no baseline yet. Neither is grounds to
 /// withhold proof, so both pass.
 #[inline]
-pub fn delivery_proof_is_timely(smooth_rtt_ms: f64, budget_ms: u32) -> bool {
-    if budget_ms == 0 || smooth_rtt_ms <= 0.0 {
+pub fn delivery_proof_is_timely(round_trip_ms: f64, budget_ms: u32) -> bool {
+    if budget_ms == 0 || round_trip_ms <= 0.0 {
         return true;
     }
-    (smooth_rtt_ms / 2.0) <= budget_ms as f64
+    (round_trip_ms / 2.0) <= budget_ms as f64
 }
 
 impl SrtlaConnection {
@@ -363,6 +363,7 @@ impl SrtlaConnection {
                     self.stall_rejoin_backoff
                 );
                 self.stall_latched_since_ms = now_ms;
+                self.stall_recovery_rx_ms = 0;
                 self.stall_gate_events += 1;
             }
             self.stall_recovery_since_ms = 0;

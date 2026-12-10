@@ -51,6 +51,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         stall_gated: false,
         leaving: false,
         stall_latched_since_ms: 0,
+        stall_recovery_rx_ms: 0,
         stall_recovery_since_ms: 0,
         stall_gate_events: 0,
         stall_probe_counter: 0,
