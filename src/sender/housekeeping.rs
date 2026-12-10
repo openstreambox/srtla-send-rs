@@ -38,6 +38,7 @@ pub async fn handle_housekeeping(
     // If we're waiting on a REG2 response past the timeout, proactively retry REG1
     let current_ms = now_ms;
     let _ = reg.clear_pending_if_timed_out(current_ms);
+    let recovering_uplink = reg.group_recovery_uplink(current_ms);
 
     if reg.is_probing() {
         let was_probing = true;
@@ -56,6 +57,9 @@ pub async fn handle_housekeeping(
         }
     }
 
+    let has_delivering_path = connections
+        .iter()
+        .any(|conn| conn.can_carry_proven_data(current_ms));
     // housekeeping: drive registration, send keepalives
     for conn in connections.iter_mut() {
         // Re-resolve the egress interface by NAME and re-read the route
@@ -86,6 +90,13 @@ pub async fn handle_housekeeping(
 
         // Simple reconnect-on-timeout, then allow reg driver to proceed
         if conn.is_timed_out(current_ms) {
+            // Group recovery sent REG1 on this socket. Keep it through the
+            // reply deadline, including before a queued reload is applied.
+            if recovering_uplink == Some(conn.conn_id)
+                || conn.defer_no_data_timeout(current_ms, has_delivering_path)
+            {
+                continue;
+            }
             if conn.try_begin_reconnect(current_ms) {
                 let label = conn.label.clone();
                 if conn.telemetry(current_ms).connection_established_ms == 0 {
@@ -136,6 +147,21 @@ pub async fn handle_housekeeping(
         if reader_dead && let Some(io) = conn_io.get(&conn.conn_id) {
             warn!("{}: uplink reader task ended; restarting", conn.label);
             restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+        }
+    }
+
+    // No registered uplink has heard the receiver for a while: ask it, beside
+    // the keepalives above, whether it still knows the group.
+    if let Some(check) = reg.group_check(connections, current_ms) {
+        for &conn_id in &check.links {
+            let sent = match conn_io.get(&conn_id) {
+                Some(io) => io.send_control_padded(&check.request).await.is_ok(),
+                None => false,
+            };
+            if !sent {
+                debug!("group check REG2 not sent on uplink {conn_id:x}");
+                reg.group_check_not_sent(conn_id);
+            }
         }
     }
 
@@ -285,6 +311,8 @@ mod tests {
         create_test_conn_io_map, create_test_connection, create_test_connections,
     };
 
+    #[cfg(target_os = "linux")]
+    mod group_check;
     #[cfg(target_os = "linux")]
     mod rebind;
 
@@ -521,6 +549,54 @@ mod tests {
 
     fn remote(last: u8) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)), 5000)
+    }
+
+    #[tokio::test]
+    async fn probation_retry_resumes_when_the_only_proven_link_stalls() {
+        use srtla_core::config_snapshot::ConfigSnapshot;
+        use srtla_core::selection::select_connection_idx;
+
+        let mut fixture = RehomeFixture::new(SocketAddr::from(([127, 0, 0, 1], 5000))).await;
+        let mut gate = RehomeGate::new(false);
+        let config = ConfigSnapshot::default();
+        let now = 50_000;
+        fixture.keep_all_uplinks_live(now);
+
+        let backup = &mut fixture.connections[1];
+        backup.mark_for_recovery();
+        backup.connected = true;
+        backup.queue_probe_packet(&[0; 16], 1, now - 5_000);
+        assert!(!backup.defer_no_data_timeout(now - 4_000, true));
+        backup.mark_for_recovery();
+        backup.connected = true;
+        backup.last_received = Some(now - config.conn_timeout_ms);
+        backup.queue_probe_packet(&[0; 16], 2, now - 1_000);
+        assert!(backup.is_timed_out(now));
+
+        fixture.tick(&mut gate, now).await.unwrap();
+        assert_eq!(
+            fixture.connections[1]
+                .reconnection
+                .last_reconnect_attempt_ms,
+            0
+        );
+
+        let carrier = &mut fixture.connections[0];
+        carrier.in_flight_packets = config.stall_min_in_flight;
+        carrier.note_uplink_delivery(now - config.stall_ack_stale_ms);
+        carrier.last_received = Some(now + 1_000);
+        select_connection_idx(&mut fixture.connections, None, now + 1_000, &config);
+        assert!(fixture.connections[0].stall_latched());
+        assert!(!fixture.connections[0].is_stall_gated());
+
+        fixture.tick(&mut gate, now + 1_000).await.unwrap();
+        assert_eq!(
+            fixture.connections[1]
+                .reconnection
+                .last_reconnect_attempt_ms,
+            now + 1_000,
+            "the stalled link must not hold the backup in retry backoff"
+        );
     }
 
     /// The most important half of the policy: a bond with a live uplink is never

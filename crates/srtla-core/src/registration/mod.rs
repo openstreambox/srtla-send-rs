@@ -14,6 +14,26 @@ pub enum RegistrationEvent {
     Reg2,
     Reg3,
     RegErr,
+    /// REG3 answered a group check: the receiver still knows the group.
+    /// Nothing changes for the uplink.
+    GroupKept,
+    /// REG_NGP answered a group check: the receiver no longer knows the
+    /// group. Every uplink has to register again.
+    GroupLost,
+}
+
+/// How long every registered uplink must have heard nothing from the receiver
+/// before the sender asks it whether it still knows the group.
+pub const GROUP_CHECK_SILENCE_MS: u64 = 2_000;
+
+/// One check per housekeeping tick. The gap is the one-second tick less the
+/// slack a late tick gets, as for the keepalive.
+const GROUP_CHECK_MIN_GAP_MS: u64 = 500;
+
+/// A group check for the shell to transmit: `request` on each of `links`.
+pub struct GroupCheck {
+    pub request: [u8; SRTLA_TYPE_REG2_LEN],
+    pub links: SmallVec<u64, 4>,
 }
 
 /// Registration control frames carry no authentication, and the uplink sockets
@@ -42,6 +62,14 @@ pub struct RegDriverSends {
     pub reg1: Option<(u64, [u8; SRTLA_TYPE_REG1_LEN])>,
     /// REG2 to broadcast to every uplink.
     pub broadcast_reg2: Option<[u8; SRTLA_TYPE_REG2_LEN]>,
+}
+
+/// The exchange started by a checked group loss. A retry of REG1 must
+/// not extend the wait for that exchange indefinitely.
+struct GroupRecovery {
+    conn_id: u64,
+    deadline_ms: u64,
+    awaiting_reg2: bool,
 }
 
 pub struct SrtlaRegistrationManager {
@@ -73,6 +101,14 @@ pub struct SrtlaRegistrationManager {
     /// Used only to keep a REG2 broadcast from re-arming the one-shot gate on
     /// an already-established, forwarding uplink.
     connected_snapshot: SmallVec<u64, 4>,
+    /// Uplinks whose group check has no answer yet. See [`Self::group_check`].
+    group_checks: SmallVec<u64, 4>,
+    group_check_sent_at_ms: u64,
+    /// This round of checks already ended the group. The other uplinks'
+    /// answers to the same round change nothing.
+    group_check_lost: bool,
+    group_loss_epoch: u64,
+    group_recovery: Option<GroupRecovery>,
     out_of_phase: OutOfPhaseCounters,
 }
 
@@ -100,6 +136,11 @@ impl SrtlaRegistrationManager {
             probe_results: new_probe_results(),
             awaiting_reg3: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
+            group_checks: SmallVec::new(),
+            group_check_sent_at_ms: 0,
+            group_check_lost: false,
+            group_loss_epoch: 0,
+            group_recovery: None,
             out_of_phase: OutOfPhaseCounters::default(),
         }
     }
@@ -142,6 +183,9 @@ impl SrtlaRegistrationManager {
         self.reg1_next_send_at_ms = 0;
         self.awaiting_reg3.clear();
         self.connected_snapshot.clear();
+        self.group_checks.clear();
+        self.group_check_lost = false;
+        self.group_recovery = None;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -216,6 +260,91 @@ impl SrtlaRegistrationManager {
         RegPacket::reg2(&self.srtla_id)
     }
 
+    /// Decide whether to ask the receiver if it still knows the group.
+    ///
+    /// A receiver that restarted, or dropped the group, answers nothing the
+    /// sender acts on: keepalives and data to a group it does not know are
+    /// discarded, so the uplinks only notice at the connection timeout. Once
+    /// every registered uplink has been silent for
+    /// [`GROUP_CHECK_SILENCE_MS`], a REG2 for the current group on each of
+    /// them settles it within a round trip: REG3 says the group is known,
+    /// REG_NGP that it is gone. The checks end when an uplink hears the
+    /// receiver again or times out, so one silence costs at most one REG2 per
+    /// uplink per second between those two limits.
+    ///
+    /// The request arms no REG3 grant. A REG3 answer therefore cannot re-run
+    /// the registration effects on an uplink that is registered and may be
+    /// carrying data.
+    pub fn group_check(&mut self, connections: &[SrtlaConnection], now: u64) -> Option<GroupCheck> {
+        if now.saturating_sub(self.group_check_sent_at_ms) < GROUP_CHECK_MIN_GAP_MS {
+            return None;
+        }
+        // An answer counts for the round that asked.
+        self.group_checks.clear();
+        self.group_check_lost = false;
+        if self.group_registration_in_progress() || self.is_probing() {
+            return None;
+        }
+        let mut links = SmallVec::new();
+        for conn in connections {
+            if !conn.connected || conn.is_timed_out(now) {
+                continue;
+            }
+            if conn
+                .last_received
+                .is_some_and(|at| now.saturating_sub(at) < GROUP_CHECK_SILENCE_MS)
+            {
+                return None;
+            }
+            links.push(conn.conn_id);
+        }
+        if links.is_empty() {
+            return None;
+        }
+        // Loud once per silence, then quiet: the check repeats every second.
+        if now.saturating_sub(self.group_check_sent_at_ms) > GROUP_CHECK_SILENCE_MS {
+            info!(
+                "no uplink has heard the receiver for {}ms; checking the group on {} uplinks",
+                GROUP_CHECK_SILENCE_MS,
+                links.len()
+            );
+        } else {
+            debug!("checking the group on {} uplinks", links.len());
+        }
+        self.group_check_sent_at_ms = now;
+        self.group_checks.clone_from(&links);
+        Some(GroupCheck {
+            request: self.current_group_reg2(),
+            links,
+        })
+    }
+
+    /// The receiver sent what only a known group gets (anything but
+    /// registration traffic, or a REG3 that completes a registration), so it
+    /// knows the group and the round that asked is over. A
+    /// REG_NGP after this answers nothing of ours and cannot end the group.
+    /// Once the round has found the group gone, the other uplinks' REG_NGP
+    /// still belong to it and keep their place.
+    pub fn receiver_heard(&mut self) {
+        if !self.group_check_lost {
+            self.group_checks.clear();
+        }
+    }
+
+    /// The group check's REG2 did not leave on this uplink, so a REG_NGP on
+    /// it answers nothing that was asked.
+    pub fn group_check_not_sent(&mut self, conn_id: u64) {
+        self.group_checks.retain(|id| *id != conn_id);
+    }
+
+    fn take_group_check(&mut self, conn_id: u64) -> bool {
+        let Some(pos) = self.group_checks.iter().position(|&id| id == conn_id) else {
+            return false;
+        };
+        self.group_checks.swap_remove(pos);
+        true
+    }
+
     /// Finish a newly staged socket's join. The I/O owner has verified the
     /// exact socket, endpoint, deadline and successful send before calling.
     pub fn complete_staged_join(
@@ -249,8 +378,11 @@ impl SrtlaRegistrationManager {
         match ControlPacket::packet_type(buf) {
             Some(SRTLA_TYPE_REG_NGP) => {
                 debug!("REG_NGP from uplink {:x}", conn_id);
-                self.handle_reg_ngp(conn_id, now_ms);
-                Some(RegistrationEvent::RegNgp)
+                if self.handle_reg_ngp(conn_id, now_ms) {
+                    Some(RegistrationEvent::GroupLost)
+                } else {
+                    Some(RegistrationEvent::RegNgp)
+                }
             }
             Some(SRTLA_TYPE_REG2) => {
                 debug!("REG2 from uplink {:x} (len={})", conn_id, buf.len());
@@ -266,7 +398,19 @@ impl SrtlaRegistrationManager {
             // spoofable junk that reaches an uplink's source port.
             Some(SRTLA_TYPE_REG3) => {
                 debug!("REG3 from uplink {:x}", conn_id);
-                self.handle_reg3(conn_id).then_some(RegistrationEvent::Reg3)
+                // A registration in flight on this uplink owns the REG3.
+                if !self.awaiting_reg3.contains(&conn_id) && self.take_group_check(conn_id) {
+                    debug!("uplink {:x}: the receiver still knows the group", conn_id);
+                    // One answer settles the round for every uplink.
+                    self.receiver_heard();
+                    return Some(RegistrationEvent::GroupKept);
+                }
+                if !self.handle_reg3(conn_id) {
+                    return None;
+                }
+                // A registration accepted in this group is an answer too.
+                self.receiver_heard();
+                Some(RegistrationEvent::Reg3)
             }
             Some(SRTLA_TYPE_REG_ERR) => {
                 debug!("REG_ERR from uplink {:x}", conn_id);
@@ -312,41 +456,95 @@ impl SrtlaRegistrationManager {
             }
         }
 
-        // If flagged by REG2 reception, broadcast REG2 once to all uplinks
-        if self.broadcast_reg2_pending {
-            let pkt = self.current_group_reg2();
-            info!(
-                "broadcast REG2 to {} uplinks ({} bytes)",
-                connections.len(),
-                pkt.len()
-            );
-            for conn in connections {
-                // Arming an already-established uplink would re-open the
-                // one-shot gate `handle_reg3` consumed, so the REG3 this
-                // broadcast provokes would wipe a live, forwarding link's
-                // state. The link is already registered; it needs no grant.
-                // (The shell still transmits to it — the receiver re-admits
-                // the address either way — only our bookkeeping abstains.)
-                if self.is_connected_snapshot(conn.conn_id) {
-                    debug!(
-                        "REG2 → uplink {:x} not re-armed (already connected)",
-                        conn.conn_id
-                    );
-                    continue;
-                }
-                self.arm_reg3_grant(conn.conn_id);
-            }
-            sends.broadcast_reg2 = Some(pkt);
-            self.broadcast_reg2_pending = false;
-        }
+        // The shell sends this when the receiver's REG2 arrives. A broadcast
+        // still pending here was not taken then, and goes out with this tick.
+        sends.broadcast_reg2 = self.take_reg2_broadcast(connections);
 
         sends
     }
 
-    fn handle_reg_ngp(&mut self, conn_id: u64, now_ms: u64) {
+    /// Whether an accepted REG2 from the receiver is waiting to be broadcast.
+    pub fn reg2_broadcast_pending(&self) -> bool {
+        self.broadcast_reg2_pending
+    }
+
+    /// Take the REG2 broadcast an accepted REG2 from the receiver asked for.
+    /// Pure. The caller transmits the returned packet on every uplink in
+    /// `connections`; each of those that is not already connected gets its
+    /// REG3 grant here. The connected set is the one
+    /// [`Self::update_active_connections`] last saw.
+    pub fn take_reg2_broadcast(
+        &mut self,
+        connections: &[SrtlaConnection],
+    ) -> Option<[u8; SRTLA_TYPE_REG2_LEN]> {
+        if !self.broadcast_reg2_pending {
+            return None;
+        }
+        let pkt = self.current_group_reg2();
+        info!(
+            "broadcast REG2 to {} uplinks ({} bytes)",
+            connections.len(),
+            pkt.len()
+        );
+        for conn in connections {
+            // Arming an already-established uplink would re-open the
+            // one-shot gate `handle_reg3` consumed, so the REG3 this
+            // broadcast provokes would wipe a live, forwarding link's
+            // state. The link is already registered; it needs no grant.
+            // The shell still transmits to it so the receiver can
+            // re-admit the address. The local registration state stays put.
+            if self.is_connected_snapshot(conn.conn_id) {
+                debug!(
+                    "REG2 → uplink {:x} not re-armed (already connected)",
+                    conn.conn_id
+                );
+                continue;
+            }
+            self.arm_reg3_grant(conn.conn_id);
+        }
+        self.broadcast_reg2_pending = false;
+        Some(pkt)
+    }
+
+    /// Returns `true` when this REG_NGP answers a group check and ends the
+    /// group: the receiver was asked about this group on this uplink and
+    /// does not know it. A REG_NGP no check asked for cannot do that. While
+    /// uplinks are registered it is ignored as before, since anything that
+    /// reaches an uplink's source port can forge one.
+    fn handle_reg_ngp(&mut self, conn_id: u64, now_ms: u64) -> bool {
         if self.probing_state == ProbingState::WaitingForProbes {
             self.handle_probe_response(conn_id, now_ms);
-            return;
+            return false;
+        }
+
+        if self.take_group_check(conn_id) {
+            if self.group_check_lost || self.pending_reg2_conn.is_some() {
+                // Every checked uplink gets the same answer. The first one
+                // started the new registration; the rest must not restart it.
+                debug!(
+                    "REG_NGP from uplink {:x} repeats the group check's answer",
+                    conn_id
+                );
+                return false;
+            }
+            info!(
+                "the receiver no longer knows the group (REG_NGP on uplink {:x}); registering \
+                 again",
+                conn_id
+            );
+            self.group_check_lost = true;
+            self.group_loss_epoch += 1;
+            self.group_recovery = Some(GroupRecovery {
+                conn_id,
+                deadline_ms: now_ms + REG2_TIMEOUT * 1000,
+                awaiting_reg2: true,
+            });
+            // Every uplink was registered in the group that is gone.
+            self.active_connections = 0;
+            self.connected_snapshot.clear();
+            self.reg1_target_conn = Some(conn_id);
+            self.reg1_next_send_at_ms = now_ms;
+            return true;
         }
 
         if self.active_connections == 0 && self.pending_reg2_conn.is_none() {
@@ -359,6 +557,7 @@ impl SrtlaRegistrationManager {
                 conn_id
             );
         }
+        false
     }
 
     fn handle_reg2(&mut self, conn_id: u64, buf: &[u8], now_ms: u64) {
@@ -388,6 +587,14 @@ impl SrtlaRegistrationManager {
             );
             self.pending_reg2_conn = None;
             self.pending_timeout_at_ms = now_ms + REG3_TIMEOUT * 1000;
+            if let Some(recovery) = &mut self.group_recovery
+                && recovery.conn_id == conn_id
+                && recovery.awaiting_reg2
+                && now_ms < recovery.deadline_ms
+            {
+                recovery.deadline_ms = self.pending_timeout_at_ms;
+                recovery.awaiting_reg2 = false;
+            }
             self.broadcast_reg2_pending = true;
             // stop sending REG1 until next REG_NGP
             self.reg1_target_conn = None;
@@ -418,6 +625,13 @@ impl SrtlaRegistrationManager {
             return false;
         }
         self.revoke_reg3_grant(conn_id);
+        if self
+            .group_recovery
+            .as_ref()
+            .is_some_and(|recovery| !recovery.awaiting_reg2)
+        {
+            self.group_recovery = None;
+        }
         self.has_connected = true;
         true
     }
@@ -539,6 +753,21 @@ impl SrtlaRegistrationManager {
         self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
     }
 
+    /// Advances when a group check confirms loss, before its ID can change.
+    pub fn group_loss_epoch(&self) -> u64 {
+        self.group_loss_epoch
+    }
+
+    /// The uplink that initiated an unexpired recovery after a group check.
+    /// The first accepted REG2 advances to the normal REG3 deadline, and the
+    /// first accepted REG3 ends the wait.
+    pub fn group_recovery_uplink(&self, now: u64) -> Option<u64> {
+        self.group_recovery
+            .as_ref()
+            .filter(|recovery| now < recovery.deadline_ms)
+            .map(|recovery| recovery.conn_id)
+    }
+
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
         if let Some(conn_id) = self.pending_reg2_conn
             && self.pending_timeout_at_ms != 0
@@ -586,6 +815,14 @@ impl SrtlaRegistrationManager {
         }
         self.awaiting_reg3.retain(|id| !removed.contains(id));
         self.connected_snapshot.retain(|id| !removed.contains(id));
+        self.group_checks.retain(|id| !removed.contains(id));
+        if self
+            .group_recovery
+            .as_ref()
+            .is_some_and(|recovery| removed.contains(&recovery.conn_id))
+        {
+            self.group_recovery = None;
+        }
         self.probe_results.retain(|r| !removed.contains(&r.conn_id));
     }
 }
@@ -610,6 +847,10 @@ impl SrtlaRegistrationManager {
 
     pub fn broadcast_reg2_pending(&self) -> bool {
         self.broadcast_reg2_pending
+    }
+
+    pub fn has_group_check(&self, conn_id: u64) -> bool {
+        self.group_checks.contains(&conn_id)
     }
 
     pub fn reg1_target_conn(&self) -> Option<u64> {

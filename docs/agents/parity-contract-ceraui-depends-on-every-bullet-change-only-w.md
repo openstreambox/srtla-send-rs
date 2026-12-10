@@ -181,6 +181,16 @@
   age. Consumers key deltas by `link_id` and compare only equal epochs. They are
   receiver arrival reports, not goodput. The `--stats-file` document does not carry
   them. `src/tests/connection/link_arrival_tests.rs`, `tests/netns_arrival_reports.rs`.
+- **`get_stats` and `stats` carry a per-incarnation delivery report** (`delivery_report: 1`,
+  top-level `sender_session_id`, `snapshot_mono_ms`, `snapshot_clock`; per link
+  `incarnation`, `originals_sent_total`, `originals_acked_total`,
+  `originals_settled_total`, `last_original_ack_age_ms`, `payload_gate`,
+  `payload_gate_reason`, `payload_gate_age_ms`, `proof_pulls`; `src/stats.rs`,
+  "Delivery report per link" in `docs/CONTROL_PROTOCOL.md`). A consumer differences two
+  snapshots only within one session and one incarnation; `snapshot_mono_ms` is the
+  host's `CLOCK_MONOTONIC` when `snapshot_clock` is `monotonic`. `stall_gated` keeps its
+  meaning (the latch). The `--stats-file` document does not carry them.
+  `src/tests/selection/silent_cut_tests.rs`, `crates/srtla-core/src/connection/delivery.rs`.
 - **Empty start is not fatal.** A missing, empty, or all-invalid `BIND_IPS_FILE` at
   startup binds the local listener, starts with an empty uplink pool, and waits for a
   `SIGHUP`. It must never crash-loop the device. `tests/signal_parity.rs`.
@@ -209,6 +219,9 @@
   `1000..=60000` ms and also settable at runtime via `set_conn_timeout`. The 15 s value
   that matches the receiver's `CONN_TIMEOUT` is **not baked into the binary**; the CeraUI
   package sets it on the command line. Do not change the constant here.
+  The group check (README, "Lost group") does not touch it: a single silent uplink still
+  waits for this timeout, and only a receiver that answers REG_NGP to a check on an
+  uplink ends the group earlier.
 - **Re-home and stall deselect are upstream defaults, ON.** `--no-rehome` and
   `--no-stall-deselect` are the opt-outs. Neither is a CERALIVE experimental flag; they
   are upstream behavior and are documented by upstream's README sections below.

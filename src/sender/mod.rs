@@ -41,6 +41,10 @@ use housekeeping::handle_housekeeping;
 #[allow(unused_imports)]
 pub use links::{LinkSource, SenderPaths, read_bind_map};
 use no_link_log::NoLinkLog;
+// Re-exported so the dead-link simulation can route payload through the send
+// loop's own forwarding path.
+#[cfg(test)]
+pub(crate) use packet_handler::ForwardingPath;
 // Re-exported so the ported DATA-padding test drives the same production flush
 // path the send loop uses, not a mirrored copy.
 #[cfg(test)]
@@ -48,6 +52,8 @@ pub(crate) use packet_handler::flush_all_batches;
 // Re-exported so the ACK/NAK forward dedup tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use packet_handler::handle_uplink_packet;
+#[cfg(unix)]
+use packet_handler::resend_unacknowledged;
 // Re-exported for the NAK-attribution conformance tests so they drive the real
 // production path rather than a mirrored copy.
 #[cfg(test)]
@@ -79,6 +85,9 @@ use uplink::{ConnectionId, ReaderHandle, create_uplink_channel, sync_readers};
 // Re-exported so the handshake-sniffing tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use uplink_recv::process_uplink_packet;
+// The silent-cut tests drive the receive path on their own clock.
+#[cfg(test)]
+pub(crate) use uplink_recv::process_uplink_packet_at;
 
 use crate::config::DynamicConfig;
 pub use crate::net::ReceiverResolver;
@@ -438,6 +447,8 @@ pub async fn run_sender_with_config(
                 $plan,
                 $staged,
             );
+            // Whatever the applied list kept is not leaving any more.
+            connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
             if let Some(update) = $update {
                 link_source.commit(update);
             }
@@ -451,6 +462,46 @@ pub async fn run_sender_with_config(
                         let _ = io.send_control_padded(&pkt).await;
                     }
                 }
+            }
+        }};
+    }
+
+    #[cfg(unix)]
+    macro_rules! resend_leaving_packets {
+        ($held:expr, $limit:expr, $message:literal) => {{
+            let held = $held;
+            let limit = $limit;
+            if !held.is_empty() && limit != 0 {
+                // What those links have not had acknowledged is most likely
+                // lost with their path. Send it again now instead of waiting
+                // for the receiver to ask.
+                let resent = resend_unacknowledged(
+                    (held.as_slice(), limit),
+                    &mut connections,
+                    &mut conn_io,
+                    last_selected_idx,
+                    &mut seq_tracker,
+                    &config.snapshot(),
+                    srtla_core::utils::now_ms(),
+                )
+                .await;
+                shared_stats.record_reload_resends(resent);
+                debug!(
+                    packets_queued = resent,
+                    uplinks_removed = held.len(),
+                    "queued reload resends"
+                );
+                info!(
+                    concat!(
+                        $message,
+                        " {} uplink(s), {} unacknowledged packet(s) sent again on the others"
+                    ),
+                    held.len(),
+                    resent
+                );
+                resent
+            } else {
+                0
             }
         }};
     }
@@ -473,22 +524,124 @@ pub async fn run_sender_with_config(
         };
     }
 
+    // Restrict repair copies to staying sockets while this owner handles the
+    // resends. An uncommitted map must leave regular forwarding untouched.
+    #[cfg(unix)]
+    macro_rules! repair_mapped_removal {
+        ($plan:expr, $budget:expr, $proof_after:expr) => {{
+            let remaining = $budget;
+            let held = connections::fence_leaving_for_plan(
+                &mut connections,
+                &conn_io,
+                Some($plan),
+                $proof_after,
+            );
+            if !held.is_empty() {
+                let resent = resend_leaving_packets!(held, *remaining, "mapped reload repairs");
+                *remaining -= resent;
+                if resent != 0 {
+                    packet_handler::flush_mapped_reload_repairs(
+                        &mut connections,
+                        &mut conn_io,
+                        &mut seq_tracker,
+                        srtla_core::utils::now_ms(),
+                    )
+                    .await;
+                }
+            }
+            connections::fence_leaving(&mut connections, &conn_io, None);
+        }};
+    }
+
     // Joins every added socket that is not registered yet, including the
     // replacements that did not win a handoff.
     #[cfg(unix)]
     macro_rules! commit_mapped_reload {
-        ($plan:expr, $staged:expr, $update:expr) => {{
-            let added: SmallVec<_, 4> = $staged
+        ($plan:expr, $staged:expr, $update:expr, $proof_after:expr) => {{
+            let plan = $plan;
+            let mut staged = $staged;
+            let mut update = $update;
+            let added: SmallVec<_, 4> = staged
                 .iter()
                 .flatten()
                 .map(|(conn, _)| conn.conn_id)
                 .collect();
-            commit_reload!($plan, $staged, Some($update));
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
+            let protect_incumbent = plan.needs_handoff(&connections, &conn_io);
+            repair_mapped_removal!(&plan, &mut update.repair_budget, $proof_after);
+            let live_survivor = plan.has_live_survivor(&connections, &conn_io, $proof_after);
+            if !live_survivor
+                && update.repair_budget != 0
+                && let Some(successor) =
+                    staged.iter_mut().flatten().find(|(conn, _)| conn.connected)
+            {
+                let leaving: SmallVec<u64, 4> = connections
+                    .iter()
+                    .filter(|conn| !plan.keeps(conn.conn_id))
+                    .map(|conn| conn.conn_id)
+                    .collect();
+                let resent = packet_handler::repair_on_staged_successor(
+                    (&leaving, update.repair_budget),
+                    &connections,
+                    successor,
+                    &mut seq_tracker,
+                    config.snapshot().negotiated_latency_ms,
+                    srtla_core::utils::now_ms(),
+                )
+                .await;
+                shared_stats.record_reload_resends(resent);
+            }
+            if protect_incumbent
+                && !live_survivor
+                && !staged.iter().flatten().any(|(conn, _)| conn.connected)
+            {
+                warn!("mapped reload refused: survivor failed while sending repairs");
+                link_source.admission_failed();
+            } else {
+                commit_reload!(plan, staged, Some(update));
+                reload_join = reload_join::ReloadJoin::start(
+                    &added,
+                    (&connections, &conn_io),
+                    (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                );
+            }
+        }};
+    }
+
+    #[cfg(unix)]
+    macro_rules! admit_mapped_reload {
+        ($plan:expr, $staged:expr, $update:expr) => {{
+            let plan = $plan;
+            let staged = $staged;
+            let update = $update;
+            let now = srtla_core::utils::now_ms();
+            if !plan.keeps_only_existing_uplinks()
+                && reg
+                    .group_recovery_uplink(now)
+                    .is_some_and(|id| !plan.keeps(id))
+            {
+                warn!("mapped reload refused: it would retire the group recovery socket");
+                link_source.admission_failed();
+            } else if plan.needs_handoff(&connections, &conn_io)
+                || plan.recovery_uplink_to_preserve(&reg, now).is_some()
+            {
+                match handoff::Handoff::new(
+                    (plan, staged, update),
+                    (&connections, &conn_io),
+                    (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                ) {
+                    Ok(waiting) => {
+                        info!("mapped reload waiting for a replacement to deliver");
+                        pending_handoff = Some(waiting);
+                    }
+                    Err(error) => {
+                        warn!("mapped reload refused; retaining live sockets: {error:#}");
+                        link_source.admission_failed();
+                        connections::fence_leaving(&mut connections, &conn_io, None);
+                    }
+                }
+            } else {
+                commit_mapped_reload!(plan, staged, update, None);
+            }
         }};
     }
 
@@ -513,28 +666,11 @@ pub async fn run_sender_with_config(
             match update {
                 Some(update) if update.is_candidate() => {
                     match staged.collect::<Result<connections::StagedUplinks>>() {
-                        Ok(staged) if plan.needs_handoff(&connections, &conn_io) => {
-                            match handoff::Handoff::new(
-                                (plan, staged, update),
-                                (&connections, &conn_io),
-                                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                            ) {
-                                Ok(waiting) => {
-                                    info!("mapped reload waiting for a replacement to deliver");
-                                    pending_handoff = Some(waiting);
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "mapped reload refused; retaining live sockets: {error:#}"
-                                    );
-                                    link_source.admission_failed();
-                                }
-                            }
-                        }
-                        Ok(staged) => commit_mapped_reload!(plan, staged, update),
+                        Ok(staged) => admit_mapped_reload!(plan, staged, update),
                         Err(error) => {
                             warn!("mapped reload refused; retaining live sockets: {error:#}");
                             link_source.admission_failed();
+                            connections::fence_leaving(&mut connections, &conn_io, None);
                         }
                     }
                 }
@@ -552,16 +688,23 @@ pub async fn run_sender_with_config(
         ($($sighup_branch:tt)*) => {
             loop {
                 #[cfg(unix)]
-                if pending_handoff.as_ref().is_some_and(|waiting| {
-                    waiting.ready_without_join(
+                if let Some(mut waiting) = pending_handoff.take() {
+                    let action = waiting.action(
                         (&connections, &conn_io),
                         (link_source.adopted_order(), rehome.rehome_count(), &reg),
-                    )
-                }) && let Some(waiting) = pending_handoff.take()
-                {
-                    check_reload_shutdown!();
-                    info!("mapped handoff safe without a new join");
-                    commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                    );
+                    match action {
+                        handoff::HandoffAction::Wait => pending_handoff = Some(waiting),
+                        handoff::HandoffAction::Commit => {
+                            check_reload_shutdown!();
+                            info!("mapped handoff safe without a new join");
+                            commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update, Some(waiting.asked_ms));
+                        }
+                        handoff::HandoffAction::Reevaluate => {
+                            check_reload_shutdown!();
+                            admit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        }
+                    }
                 }
                 let needs_batch_timer = connections.iter().any(|c| c.needs_flush_timer());
                 if needs_batch_timer && !batch_flush_armed {
@@ -609,7 +752,7 @@ pub async fn run_sender_with_config(
                                     &mut client_dedup,
                                     client_pin.addr(),
                                     &local_listener,
-                                    &seq_tracker,
+                                    &mut seq_tracker,
                                     &config_snap,
                                     &config,
                                 )
@@ -632,7 +775,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                                 now_ms,
@@ -646,7 +789,7 @@ pub async fn run_sender_with_config(
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
-                                &seq_tracker,
+                                &mut seq_tracker,
                                 &config_snap,
                                 &config,
                             ).await;
@@ -675,7 +818,7 @@ pub async fn run_sender_with_config(
                         }
                         #[cfg(unix)]
                         if pending_handoff.as_ref().is_some_and(|waiting| {
-                            !waiting.same_bond((&connections, &conn_io), rehome.rehome_count(), &reg)
+                            !waiting.still_current((&connections, &conn_io), rehome.rehome_count(), &reg)
                         }) {
                             pending_handoff = None;
                             warn!("mapped handoff refused: receiver changed before confirmation");
@@ -737,6 +880,17 @@ pub async fn run_sender_with_config(
                                 apply_prepared_reload!(plan, None);
                             }
                         }
+                        // A link is held out of selection only while the
+                        // reload that removes it is on its way, and only
+                        // while another link can carry.
+                        #[cfg(unix)]
+                        if connections::settle_fence(
+                            &mut connections,
+                            &conn_io,
+                            reload_dns.in_flight() || pending_handoff.is_some(),
+                        ) {
+                            info!("links held for a reload are schedulable again");
+                        }
 
                         status_elapsed_ms = status_elapsed_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
                         if status_elapsed_ms >= STATUS_LOG_INTERVAL_MS {
@@ -755,7 +909,7 @@ pub async fn run_sender_with_config(
                             &mut client_dedup,
                             client_pin.addr(),
                             &local_listener,
-                            &seq_tracker,
+                            &mut seq_tracker,
                             &config_snap,
                             &config,
                         )
@@ -806,6 +960,9 @@ pub async fn run_sender_with_config(
                             "uplink IP changes queued for next processing cycle: {}",
                             describe_weights(&ips, &weights)
                         );
+                        resend_leaving_packets!(connections::fence_leaving(
+                            &mut connections, &conn_io, pending_changes.as_deref()
+                        ), packet_handler::RESEND_MAX_PACKETS, "queued reload removes");
                     }
                     reload::IpReload::Refuse(reason) => {
                         warn!(
@@ -825,7 +982,7 @@ pub async fn run_sender_with_config(
                 &mut client_dedup,
                 client_pin.addr(),
                 &local_listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config_snap,
                 &config,
             )
@@ -834,7 +991,7 @@ pub async fn run_sender_with_config(
         Some((order, read)) = bind_map_rx.recv() => {
             match link_source.prepare_reload(order, read) {
                 None => info!("bind-map reload finished after a newer one; ignoring it"),
-                Some((new_links, update)) => {
+                Some((new_links, mut update)) => {
                     // Even a failed newer pair read is adopted under ADR-003.
                     reload_dns.supersede();
                     if pending_handoff.take().is_some() {
@@ -843,6 +1000,7 @@ pub async fn run_sender_with_config(
                     if new_links.is_empty() {
                         pending_changes = None;
                         pending_map = None;
+                        connections::fence_leaving(&mut connections, &conn_io, None);
                         // An adopted refusal fences queued and in-flight work,
                         // but must never replan the already running mapped rows.
                         if update.is_candidate() {
@@ -852,6 +1010,17 @@ pub async fn run_sender_with_config(
                             link_source.commit(update);
                         }
                     } else {
+                        if update.is_candidate() {
+                            connections::fence_leaving(&mut connections, &conn_io, None);
+                            // Send still-useful copies before the survivor's
+                            // new proof arrives and their playback budget expires.
+                            let plan = connections::ReloadPlan::inspect(&connections, &conn_io, &new_links);
+                            repair_mapped_removal!(&plan, &mut update.repair_budget, None);
+                        } else {
+                            resend_leaving_packets!(connections::fence_leaving(
+                                &mut connections, &conn_io, Some(&new_links)
+                            ), packet_handler::RESEND_MAX_PACKETS, "queued reload removes");
+                        }
                         pending_changes = Some(new_links);
                         pending_map = Some(update);
                         info!("uplink changes queued for next processing cycle");
@@ -889,11 +1058,12 @@ pub async fn run_sender_with_config(
                 match result {
                     Ok(()) => {
                         info!("mapped handoff confirmed on the current receiver group");
-                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update);
+                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update, Some(waiting.asked_ms));
                     }
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");
                         link_source.admission_failed();
+                        connections::fence_leaving(&mut connections, &conn_io, None);
                     }
                 }
             }

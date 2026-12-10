@@ -111,7 +111,7 @@ The receiver acknowledges each data packet in an SRTLA ACK sent back on the link
 
 | field | meaning |
 | --- | --- |
-| `data_packets_queued_total` | SRT DATA datagrams queued on the link: first sends, retransmits and duplicate probes. Forwarded SRT control traffic is not counted. Queued is not sent: a batch that fails to send still counted. |
+| `data_packets_queued_total` | SRT DATA datagrams queued on the link: first sends, retransmits, duplicate probes and the copies sent for a link a reload removes. Forwarded SRT control traffic is not counted. Queued is not sent: a batch that fails to send still counted. |
 | `srtla_ack_entries_total` | Sequence entries in SRTLA ACKs that arrived on the link's current socket while the sender had the link registered. Every entry counts, including a repeated ACK or a packet that arrived twice. |
 | `last_srtla_ack_age_ms` | Milliseconds since the sender handled a non-empty SRTLA ACK for the link in the current epoch, measured on the sender's monotonic clock when the snapshot is taken (not a socket timestamp). Absent before the first one, never `null`. Keepalive replies do not reset it. |
 | `srtla_ack_epoch` | Changes when the link's connection is created or its socket replaced. Local to the process: a restarted sender starts numbering again. |
@@ -126,6 +126,27 @@ These are observations of arrival reports, not goodput:
 - A link that carries only occasional duplicate probes (for example one held out by the stall gate) gets a report only every few hundred to thousand stream packets, so its age grows even while the path works. A keepalive echo is separate feedback about such a link; this age is not.
 
 The same two totals are exported as Prometheus counters, `srtla_send_link_data_packets_queued_total` and `srtla_send_link_srtla_ack_entries_total`, under the existing `ip` label. They carry no epoch, so a scrape across a link's recreation may show a counter reset, or miss it if the new total has already caught up.
+
+#### Delivery report per link
+
+`delivery_report: 1` at the top level of `get_stats` (and the `stats` push) says the fields below are present. They let a consumer difference two snapshots as a receipt that a link carries the stream: over a window, a link's share of originals is the change in its `originals_sent_total` over the sum across links, and its delivery is the change in `originals_acked_total` over the change in `originals_settled_total`.
+
+| field | where | meaning |
+| --- | --- | --- |
+| `sender_session_id` | top level | This sender process: 128 random bits in hex, drawn at start. A restarted sender has a new one, so its counters are never compared with the old process's. |
+| `snapshot_mono_ms` | top level | The host's `CLOCK_MONOTONIC` (ms) when the snapshot was sampled. Difference two snapshots on it; a reader on the same host gets the sample's age, transport included, as its own `CLOCK_MONOTONIC` minus this. The snapshot is rebuilt once a second. |
+| `snapshot_clock` | top level | `monotonic` when `snapshot_mono_ms` is the host's `CLOCK_MONOTONIC` (every unix build), `process` when it is only the sender's own clock (differences valid, ages not). Compute an age only on `monotonic`. |
+| `incarnation` | per link | A new value when the link's connection is created, its socket replaced, it registers again after recovery, or a new SRT session starts (the encoder reconnected). Never repeats within a session. The counters below restart with it. |
+| `originals_sent_total` | per link | SRT DATA first sends routed to this link as their unique copy. Retransmits and duplicate probes are not counted. |
+| `originals_acked_total` | per link | Of those, the ones an SRTLA ACK that arrived on this link named, each counted once. |
+| `originals_settled_total` | per link | Of those, the ones whose fate is known: acknowledged, or passed over (an original sent ten or more places later on this link was acknowledged first), or given up after 8192 unsettled. The receiver's open batch and packets in flight are not settled, so a quiet link does not read as lossy. |
+| `last_original_ack_age_ms` | per link | Milliseconds from the last SRTLA ACK naming one of this link's originals to the snapshot. Absent before the first in this incarnation. |
+| `payload_gate` | per link | The stall guard's hold on unique payload as routed: `open`, `pulled` (transient) or `latched`. A held link with no healthy sibling carries the stream and reads `open`. Quality and sole-carrier exclusions are not included, nor is the hold on a fresh link that has not delivered yet: such a link reads `open`. `stall_gated` keeps meaning the latch alone. |
+| `payload_gate_reason` | per link | `silence` or `unproven sends` for a pull (a quiet link's pull reads `silence`); the arm that engaged a latch (`in-flight backlog`, `unproven sends`, `silence pull`, `proof pull`). Absent when open. |
+| `payload_gate_age_ms` | per link | How long the link has been in its current `payload_gate` state; for a link never held, how long since its connection was created. Always present. |
+| `proof_pulls` | per link | Cumulative proof-pull engagements (see the stall guard in the README). |
+
+Compare counters only between two snapshots with the same `sender_session_id` and the same `incarnation`. A link withdrawn by a reload is absent from the next snapshot; added again, it comes back with a new incarnation. A lost SRTLA ACK loses its whole batch of ten, so over small windows the delivery figure moves in steps of ten packets.
 
 ## Subscriptions
 

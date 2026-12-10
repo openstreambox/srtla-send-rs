@@ -300,6 +300,17 @@ pub fn select_connection(
     current_time_ms: u64,
     enable_quality: bool,
 ) -> Option<usize> {
+    select_for_packet(conns, last_idx, current_time_ms, enable_quality, false)
+}
+
+#[inline(always)]
+pub(super) fn select_for_packet(
+    conns: &mut [SrtlaConnection],
+    last_idx: Option<usize>,
+    current_time_ms: u64,
+    enable_quality: bool,
+    allow_stall_rejoin: bool,
+) -> Option<usize> {
     // First pass: discover in a single sweep whether at least one un-gated
     // connection can carry the packet (`any_unconstrained`) and whether at
     // least one link passes the sustained quality gates (`any_quality_ok`).
@@ -365,7 +376,15 @@ pub fn select_connection(
         // Whatever weak links are left here are weak for share reasons only
         // — the late ones were held out above. Crush the score but keep them
         // rankable.
-        let quality_gated = any_unconstrained && c.weak;
+        // Share fell while the stall gate withheld originals. Let a link
+        // that proved recovery rebuild that sample on ordinary DATA, with
+        // the existing ramp still limiting how quickly it takes traffic.
+        let rebuilding_share = allow_stall_rejoin
+            && c.stall_rejoin_ramp_from_stall_gate
+            && c.can_carry_proven_data(current_time_ms)
+            && current_time_ms.saturating_sub(c.stall_rejoin_ramp_start_ms)
+                < c.stall_rejoin_ramp_ms;
+        let quality_gated = any_unconstrained && c.weak && !rebuilding_share;
         let gate_mult = if quality_gated {
             GATED_LINK_PENALTY
         } else {
@@ -503,6 +522,34 @@ mod tests {
         // Kalman needs a couple of samples to sit on the value.
         for _ in 0..12 {
             c.rtt.kalman_rtt.update(rtt_ms);
+        }
+    }
+
+    #[test]
+    fn a_rejoiner_pulled_again_keeps_its_share_penalty_under_fail_open() {
+        let now = crate::utils::now_ms();
+        let mut conns = two_conns();
+        // The stall guard can leave both pulls schedulable when no healthy
+        // path remains. Rebuilding share should not change that fallback.
+        conns[0].weak = true;
+        conns[0].window = 24_000;
+        conns[0].stall_rejoin_ramp_start_ms = now - 500;
+        conns[0].stall_rejoin_ramp_ms = 2_000;
+        conns[0].stall_rejoin_ramp_from_stall_gate = true;
+        conns[1].window = 8_000;
+        conns[1].in_flight_packets = 2;
+        for proof_pull in [false, true] {
+            for conn in &mut conns {
+                conn.silence_pulled = !proof_pull;
+                conn.proof_pulled = proof_pull;
+            }
+
+            let baseline = select_connection(&mut conns, Some(1), now, false);
+            assert_eq!(baseline, Some(1));
+            assert_eq!(
+                select_for_packet(&mut conns, Some(1), now, false, true),
+                baseline
+            );
         }
     }
 
