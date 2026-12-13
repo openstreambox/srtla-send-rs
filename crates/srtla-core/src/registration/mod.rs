@@ -74,6 +74,10 @@ pub struct SrtlaRegistrationManager {
     /// an already-established, forwarding uplink.
     connected_snapshot: SmallVec<u64, 4>,
     out_of_phase: OutOfPhaseCounters,
+    /// The receiver has answered REG3 to the current `srtla_id`, so a REG2
+    /// with it joins an existing group. Cleared when a re-home discards the
+    /// receiver-issued half.
+    group_admitted: bool,
 }
 
 impl Default for SrtlaRegistrationManager {
@@ -101,6 +105,7 @@ impl SrtlaRegistrationManager {
             awaiting_reg3: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
             out_of_phase: OutOfPhaseCounters::default(),
+            group_admitted: false,
         }
     }
 
@@ -142,6 +147,7 @@ impl SrtlaRegistrationManager {
         self.reg1_next_send_at_ms = 0;
         self.awaiting_reg3.clear();
         self.connected_snapshot.clear();
+        self.group_admitted = false;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -419,6 +425,7 @@ impl SrtlaRegistrationManager {
         }
         self.revoke_reg3_grant(conn_id);
         self.has_connected = true;
+        self.group_admitted = true;
         true
     }
 
@@ -537,6 +544,12 @@ impl SrtlaRegistrationManager {
     /// A group start or its broadcast still owns the registration sends.
     pub fn group_registration_in_progress(&self) -> bool {
         self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
+    }
+
+    /// A REG2 with the current id would join a group the receiver has already
+    /// admitted, and no group start owns the registration sends.
+    pub fn group_joinable(&self) -> bool {
+        self.group_admitted && !self.group_registration_in_progress()
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {

@@ -409,6 +409,41 @@ impl Fixture {
         }
     }
 
+    /// Listen for the whole budget and fail on any datagram `forbidden` matches.
+    pub(super) fn expect_none_for(
+        &self,
+        budget: Duration,
+        forbidden: impl Fn(&[u8], SocketAddr) -> bool,
+    ) {
+        let deadline = Instant::now() + budget;
+        let mut buf = [0; 2048];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.receiver.set_read_timeout(Some(left)).unwrap();
+            let (n, from) = match self.receiver.recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => panic!("listening for unexpected datagrams: {error}"),
+            };
+            let packet = &buf[..n];
+            assert!(!forbidden(packet, from), "unexpected datagram from {from}");
+            if is_data(packet) {
+                self.stray_data.set(self.stray_data.get() + 1);
+            }
+            self.echo_keepalive(packet, from);
+        }
+    }
+
     fn echo_keepalive(&self, packet: &[u8], from: SocketAddr) {
         if self.peer.get().is_none_or(|peer| from == peer)
             && packet.starts_with(&SRTLA_TYPE_KEEPALIVE.to_be_bytes())

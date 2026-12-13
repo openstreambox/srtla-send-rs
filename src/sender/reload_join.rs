@@ -11,7 +11,7 @@ use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::utils::now_ms;
 use srtla_protocol::{MIN_CONTROL_PKT_LEN, REG3_TIMEOUT, SRTLA_TYPE_REG2_LEN};
 use tokio::time::{Duration, Instant, timeout_at};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::uplink::{ConnIoMap, ConnectionId, has_live_registration};
 
@@ -133,10 +133,69 @@ pub(super) async fn finish(
     let _deadline = timeout_at(join.deadline, send).await;
 }
 
+/// Added uplinks that join a registered group with no answering link.
+///
+/// [`ReloadJoin`] covers additions while some link still answers. When none
+/// does, an added uplink would otherwise wait out its startup grace before the
+/// housekeeping retry sends its first REG2, although the receiver still knows
+/// the group. Each addition is a new connection, so this yields at most one
+/// immediate REG2 per added uplink; later retries keep the ordinary pacing.
+pub(super) fn dead_group_additions(
+    added: &[ConnectionId],
+    live: (&[SrtlaConnection], &ConnIoMap),
+    reg: &SrtlaRegistrationManager,
+    now: u64,
+) -> SmallVec<ConnectionId, 4> {
+    let (connections, io) = live;
+    if added.is_empty()
+        || !reg.group_joinable()
+        || connections
+            .iter()
+            .any(|conn| has_live_registration(conn, io, now))
+    {
+        return SmallVec::new();
+    }
+    added
+        .iter()
+        .copied()
+        .filter(|&id| {
+            io.get(&id)
+                .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
+                && connections
+                    .iter()
+                    .any(|conn| conn.conn_id == id && !conn.connected)
+        })
+        .collect()
+}
+
+/// Send the one immediate REG2 for each [`dead_group_additions`] uplink.
+pub(super) async fn join_dead_group(
+    added: &[ConnectionId],
+    live: (&[SrtlaConnection], &ConnIoMap),
+    reg: &mut SrtlaRegistrationManager,
+) {
+    let (connections, io) = live;
+    for id in dead_group_additions(added, live, reg, now_ms()) {
+        let (Some(conn), Some(entry)) = (connections.iter().find(|c| c.conn_id == id), io.get(&id))
+        else {
+            continue;
+        };
+        info!(
+            "{} added to a registered group with no answering link; sending REG2 now",
+            conn.label
+        );
+        let pkt = reg.build_reg2(id);
+        if let Err(error) = entry.send_control_padded(&pkt).await {
+            warn!(conn_id = id, %error, "Failed to send REG2 to added uplink");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::task::{Context, Waker};
 
+    use srtla_core::registration::RegistrationEvent;
     use srtla_protocol::SRTLA_TYPE_REG3;
 
     use super::*;
@@ -207,5 +266,93 @@ mod tests {
                 "{invalidation:?}: only a sent REG2 may arm REG3",
             );
         }
+    }
+
+    /// An incumbent the receiver admitted, so the group is registered, and an
+    /// addition that has not registered yet.
+    async fn admitted_group_with_addition() -> (
+        [SrtlaConnection; 2],
+        ConnIoMap,
+        SrtlaRegistrationManager,
+        ConnectionId,
+    ) {
+        let incumbent = create_test_connection().await;
+        let id = incumbent.conn_id.wrapping_add(1);
+        let addition =
+            SrtlaConnection::new_registering(id, "addition".into(), incumbent.local_ip, now_ms());
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.arm_reg3_gate(incumbent.conn_id);
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(
+            reg.process_registration_packet(incumbent.conn_id, &reg3, now_ms())
+                .is_some()
+        );
+        let connections = [incumbent, addition];
+        let io = create_test_conn_io_map(&connections);
+        (connections, io, reg, id)
+    }
+
+    fn kill(conn: &mut SrtlaConnection) {
+        conn.connected = false;
+        conn.last_received = None;
+    }
+
+    #[tokio::test]
+    async fn addition_to_a_dead_registered_group_sends_reg2_at_once() {
+        let (mut connections, io, mut reg, id) = admitted_group_with_addition().await;
+        kill(&mut connections[0]);
+        assert!(ReloadJoin::start(&[id], (&connections, &io), (1, 1, &reg)).is_none());
+        assert_eq!(
+            dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).as_slice(),
+            &[id]
+        );
+        assert!(!reg.is_awaiting_reg3(id));
+        join_dead_group(&[id], (&connections, &io), &mut reg).await;
+        assert!(reg.is_awaiting_reg3(id), "the immediate REG2 arms REG3");
+        // Still in its startup grace: housekeeping adds no retry of its own yet.
+        assert!(!connections[1].is_timed_out(now_ms()));
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(matches!(
+            reg.process_registration_packet(id, &reg3, now_ms()),
+            Some(RegistrationEvent::Reg3)
+        ));
+    }
+
+    #[tokio::test]
+    async fn addition_to_a_live_group_is_left_to_the_live_join() {
+        let (connections, io, reg, id) = admitted_group_with_addition().await;
+        assert!(ReloadJoin::start(&[id], (&connections, &io), (1, 1, &reg)).is_some());
+        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn addition_before_any_registration_waits_for_the_group_start() {
+        let (mut connections, io, _, id) = admitted_group_with_addition().await;
+        kill(&mut connections[0]);
+        let fresh = SrtlaRegistrationManager::new();
+        assert!(dead_group_additions(&[id], (&connections, &io), &fresh, now_ms()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn addition_during_a_group_start_or_after_a_rehome_waits() {
+        let (mut connections, io, mut reg, id) = admitted_group_with_addition().await;
+        kill(&mut connections[0]);
+        let incumbent = connections[0].conn_id;
+        reg.build_reg1_for(incumbent, now_ms());
+        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+        reg.reset_for_rehome();
+        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_additions_with_a_socket_get_the_immediate_reg2() {
+        let (mut connections, io, reg, id) = admitted_group_with_addition().await;
+        kill(&mut connections[0]);
+        assert!(dead_group_additions(&[], (&connections, &io), &reg, now_ms()).is_empty());
+        let missing = id.wrapping_add(1);
+        assert_eq!(
+            dead_group_additions(&[id, missing], (&connections, &io), &reg, now_ms()).as_slice(),
+            &[id]
+        );
     }
 }
