@@ -1,6 +1,6 @@
 use std::fs;
-use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use srtla_protocol::SRTLA_TYPE_REG2;
 
@@ -278,4 +278,92 @@ fn pending_mapped_join_does_not_hold_incumbent_data_or_a_ready_sibling() {
     assert_eq!(active["links"][1]["link_id"], "pending");
     assert_eq!(active["links"][2]["link_id"], "ready");
     f.shutdown();
+}
+
+/// A registered group whose only link has just lost its adapter, the way a
+/// radio does when it leaves an AP.
+fn dead_registered_group() -> (Fixture, Vec<u8>) {
+    let f = Fixture::start(true, IPV4, Some("radio"));
+    let (old, group) = f.register_group();
+    f.data(1201, old);
+    f.unplug_ipv4_loopback();
+    // The failing DATA send is how the sender learns the adapter is gone.
+    f.send_data(1202);
+    f.wait_log("egress fault interface_gone");
+    f.wait_stats(|s| s["active_links"] == 0);
+    (f, group)
+}
+
+/// Re-list the radio at `ip` and return its first REG2 and how long it took.
+fn readdress(f: &Fixture, ip: Ipv4Addr, generation: u64) -> (Vec<u8>, SocketAddr, Duration) {
+    f.write_map(&format!("{ip}\n"), generation, &["radio"]);
+    let listed = Instant::now();
+    f.hup();
+    // Well inside the 5 s startup grace the housekeeping retry waits out.
+    let (first, from) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        peer.ip() == IpAddr::V4(ip) && packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    (first, from, listed.elapsed())
+}
+
+#[test]
+fn addition_to_a_dead_registered_group_joins_without_the_startup_grace() {
+    let (f, group) = dead_registered_group();
+
+    // Same link, new address: the radio came back on another subnet.
+    let (first, new, waited) = readdress(&f, Ipv4Addr::new(127, 0, 0, 2), 2);
+    assert_eq!(first, group, "first REG2 must rejoin the registered group");
+    let before_first_request = first_join_preceding_log(&f);
+    assert!(
+        !before_first_request.contains("initial registration timed out; retrying"),
+        "first REG2 on the added socket came from housekeeping retry, not the applied reload"
+    );
+    assert!(before_first_request.contains("added to a registered group with no answering link"));
+    eprintln!("wire REG2 from {new} {waited:?} after the listing SIGHUP");
+
+    f.confirm(new);
+    f.keepalive_peer(new);
+    let joined = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(joined["links"][0]["link_id"], "radio");
+    assert_eq!(joined["links"][0]["connected"], true);
+    f.data(1203, new);
+    assert_eq!(
+        f.log()
+            .split_once("connection changes applied successfully")
+            .unwrap()
+            .1
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        1,
+        "one REG2 for one addition"
+    );
+}
+
+#[test]
+fn add_remove_churn_on_a_dead_group_sends_one_reg2_per_addition() {
+    let (f, group) = dead_registered_group();
+    let (a, b) = (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3));
+    let moves = [a, b, a, b, a];
+    for (generation, ip) in (2..).zip(moves) {
+        let (first, from, waited) = readdress(&f, ip, generation);
+        assert_eq!(first, group);
+        eprintln!("generation {generation}: REG2 from {from} after {waited:?}");
+    }
+    // No further REG2 from any address while the last addition is in its grace.
+    f.expect_none_for(Duration::from_millis(1500), |packet, _| {
+        packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    let log = f.log();
+    let after_first_apply = log
+        .split_once("connection changes applied successfully")
+        .unwrap()
+        .1;
+    assert_eq!(
+        after_first_apply
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        moves.len(),
+        "one REG2 per addition"
+    );
+    assert!(!after_first_apply.contains("initial registration timed out; retrying"));
 }

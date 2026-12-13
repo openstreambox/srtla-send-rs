@@ -110,6 +110,10 @@ pub struct SrtlaRegistrationManager {
     group_loss_epoch: u64,
     group_recovery: Option<GroupRecovery>,
     out_of_phase: OutOfPhaseCounters,
+    /// The receiver has answered REG3 to the current `srtla_id`, so a REG2
+    /// with it joins an existing group. Cleared when a re-home discards the
+    /// receiver-issued half or a group check finds the group gone.
+    group_admitted: bool,
 }
 
 impl Default for SrtlaRegistrationManager {
@@ -142,6 +146,7 @@ impl SrtlaRegistrationManager {
             group_loss_epoch: 0,
             group_recovery: None,
             out_of_phase: OutOfPhaseCounters::default(),
+            group_admitted: false,
         }
     }
 
@@ -186,6 +191,7 @@ impl SrtlaRegistrationManager {
         self.group_checks.clear();
         self.group_check_lost = false;
         self.group_recovery = None;
+        self.group_admitted = false;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -534,6 +540,8 @@ impl SrtlaRegistrationManager {
             );
             self.group_check_lost = true;
             self.group_loss_epoch += 1;
+            // The receiver has dropped the group, so its id no longer joins.
+            self.group_admitted = false;
             self.group_recovery = Some(GroupRecovery {
                 conn_id,
                 deadline_ms: now_ms + REG2_TIMEOUT * 1000,
@@ -633,6 +641,7 @@ impl SrtlaRegistrationManager {
             self.group_recovery = None;
         }
         self.has_connected = true;
+        self.group_admitted = true;
         true
     }
 
@@ -766,6 +775,12 @@ impl SrtlaRegistrationManager {
             .as_ref()
             .filter(|recovery| now < recovery.deadline_ms)
             .map(|recovery| recovery.conn_id)
+    }
+
+    /// A REG2 with the current id would join a group the receiver has already
+    /// admitted, and no group start owns the registration sends.
+    pub fn group_joinable(&self) -> bool {
+        self.group_admitted && !self.group_registration_in_progress()
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
