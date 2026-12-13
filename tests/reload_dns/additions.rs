@@ -295,3 +295,41 @@ fn add_remove_churn_on_a_dead_group_sends_one_reg2_per_addition() {
     );
     assert!(!after_first_apply.contains("initial registration timed out; retrying"));
 }
+
+#[test]
+fn a_pending_dead_group_join_does_not_hold_a_ready_sibling() {
+    let (mut f, group) = dead_registered_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_map("::1\n127.0.0.2\n", 2, &["pending", "ready"]);
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    // Not wait_log(): its keepalive service drains IPv4 and could consume
+    // the ready sibling's first packet.
+    eventually("IPv6 REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made IPv6 REG2 pending")
+            .then_some(())
+    });
+    let ready = Ipv4Addr::new(127, 0, 0, 2);
+    let (first, from) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        peer.ip() == IpAddr::V4(ready) && packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    assert_eq!(
+        first, group,
+        "ready sibling must rejoin the registered group"
+    );
+    assert!(f.path("pending-v6-reg2").exists());
+    assert_eq!(
+        f.log()
+            .matches("added to a registered group with no answering link")
+            .count(),
+        2
+    );
+    eprintln!("wire ready sibling REG2 from {from} while the IPv6 write was pending");
+    f.confirm(from);
+    f.keepalive_peer(from);
+    let joined = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(joined["links"][1]["link_id"], "ready");
+    f.shutdown();
+}

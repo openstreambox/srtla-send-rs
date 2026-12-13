@@ -485,14 +485,16 @@ pub async fn run_sender_with_config(
                 .map(|(conn, _)| conn.conn_id)
                 .collect();
             commit_reload!($plan, $staged, Some($update));
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
-            if reload_join.is_none() {
-                reload_join::join_dead_group(&added, (&connections, &conn_io), &mut reg).await;
-            }
+            let authority = (link_source.adopted_order(), rehome.rehome_count(), &reg);
+            reload_join =
+                reload_join::ReloadJoin::start(&added, (&connections, &conn_io), authority)
+                    .or_else(|| {
+                        reload_join::ReloadJoin::start_dead_group(
+                            &added,
+                            (&connections, &conn_io),
+                            authority,
+                        )
+                    });
         }};
     }
 

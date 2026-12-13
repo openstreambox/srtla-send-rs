@@ -30,6 +30,9 @@ pub(super) struct ReloadJoin {
     receiver_epoch: u64,
     deadline: Instant,
     attempts: SmallVec<Attempt, 4>,
+    /// No link answered when the join started: it rests on the group's
+    /// admission instead of on a live link.
+    dead_group: bool,
 }
 
 impl ReloadJoin {
@@ -50,9 +53,53 @@ impl ReloadJoin {
             return None;
         }
 
+        Some(Self::new(
+            added,
+            io,
+            (map_order, receiver_epoch, reg),
+            false,
+        ))
+    }
+
+    /// Additions to a registered group with no answering link.
+    ///
+    /// Without this an added uplink waits out its startup grace before the
+    /// housekeeping retry sends its first REG2, although the receiver still
+    /// knows the group. Each addition is a new connection, so this yields at
+    /// most one immediate REG2 per added uplink; later retries keep the
+    /// ordinary pacing.
+    pub(super) fn start_dead_group(
+        added: &[ConnectionId],
+        live: (&[SrtlaConnection], &ConnIoMap),
+        authority: (u64, u64, &SrtlaRegistrationManager),
+    ) -> Option<Self> {
+        let (map_order, receiver_epoch, reg) = authority;
+        let (connections, io) = live;
+        let ids = dead_group_additions(added, live, reg, now_ms());
+        if ids.is_empty() {
+            return None;
+        }
+        for &id in &ids {
+            if let Some(conn) = connections.iter().find(|conn| conn.conn_id == id) {
+                info!(
+                    "{} added to a registered group with no answering link; sending REG2 now",
+                    conn.label
+                );
+            }
+        }
+        Some(Self::new(&ids, io, (map_order, receiver_epoch, reg), true))
+    }
+
+    fn new(
+        ids: &[ConnectionId],
+        io: &ConnIoMap,
+        authority: (u64, u64, &SrtlaRegistrationManager),
+        dead_group: bool,
+    ) -> Self {
+        let (map_order, receiver_epoch, reg) = authority;
         const { assert!(SRTLA_TYPE_REG2_LEN >= MIN_CONTROL_PKT_LEN) };
         let request = reg.current_group_reg2();
-        let attempts = added
+        let attempts = ids
             .iter()
             .map(|&id| {
                 let socket = io[&id].socket.clone();
@@ -63,13 +110,14 @@ impl ReloadJoin {
                 }
             })
             .collect();
-        Some(Self {
+        Self {
             request,
             map_order,
             receiver_epoch,
             deadline: Instant::now() + Duration::from_secs(REG3_TIMEOUT),
             attempts,
-        })
+            dead_group,
+        }
     }
 }
 
@@ -90,9 +138,13 @@ pub(super) async fn finish(
             || receiver_epoch != join.receiver_epoch
             || reg.group_registration_in_progress()
             || reg.current_group_reg2() != join.request
-            || !connections
-                .iter()
-                .any(|conn| has_live_registration(conn, io, now))
+            || if join.dead_group {
+                !reg.group_joinable()
+            } else {
+                !connections
+                    .iter()
+                    .any(|conn| has_live_registration(conn, io, now))
+            }
         {
             return Poll::Ready(());
         }
@@ -134,13 +186,7 @@ pub(super) async fn finish(
 }
 
 /// Added uplinks that join a registered group with no answering link.
-///
-/// [`ReloadJoin`] covers additions while some link still answers. When none
-/// does, an added uplink would otherwise wait out its startup grace before the
-/// housekeeping retry sends its first REG2, although the receiver still knows
-/// the group. Each addition is a new connection, so this yields at most one
-/// immediate REG2 per added uplink; later retries keep the ordinary pacing.
-pub(super) fn dead_group_additions(
+fn dead_group_additions(
     added: &[ConnectionId],
     live: (&[SrtlaConnection], &ConnIoMap),
     reg: &SrtlaRegistrationManager,
@@ -166,29 +212,6 @@ pub(super) fn dead_group_additions(
                     .any(|conn| conn.conn_id == id && !conn.connected)
         })
         .collect()
-}
-
-/// Send the one immediate REG2 for each [`dead_group_additions`] uplink.
-pub(super) async fn join_dead_group(
-    added: &[ConnectionId],
-    live: (&[SrtlaConnection], &ConnIoMap),
-    reg: &mut SrtlaRegistrationManager,
-) {
-    let (connections, io) = live;
-    for id in dead_group_additions(added, live, reg, now_ms()) {
-        let (Some(conn), Some(entry)) = (connections.iter().find(|c| c.conn_id == id), io.get(&id))
-        else {
-            continue;
-        };
-        info!(
-            "{} added to a registered group with no answering link; sending REG2 now",
-            conn.label
-        );
-        let pkt = reg.build_reg2(id);
-        if let Err(error) = entry.send_control_padded(&pkt).await {
-            warn!(conn_id = id, %error, "Failed to send REG2 to added uplink");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -302,12 +325,10 @@ mod tests {
         let (mut connections, io, mut reg, id) = admitted_group_with_addition().await;
         kill(&mut connections[0]);
         assert!(ReloadJoin::start(&[id], (&connections, &io), (1, 1, &reg)).is_none());
-        assert_eq!(
-            dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).as_slice(),
-            &[id]
-        );
-        assert!(!reg.is_awaiting_reg3(id));
-        join_dead_group(&[id], (&connections, &io), &mut reg).await;
+        let mut join = ReloadJoin::start_dead_group(&[id], (&connections, &io), (1, 1, &reg));
+        assert!(join.is_some());
+        assert!(!reg.is_awaiting_reg3(id), "no grant before the send");
+        finish(&mut join, (&connections, &io), (1, 1, &mut reg)).await;
         assert!(reg.is_awaiting_reg3(id), "the immediate REG2 arms REG3");
         // Still in its startup grace: housekeeping adds no retry of its own yet.
         assert!(!connections[1].is_timed_out(now_ms()));
@@ -319,10 +340,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_dead_group_send_does_not_hold_a_ready_sibling() {
+        let ([mut incumbent, addition], mut io, mut reg, pending) =
+            admitted_group_with_addition().await;
+        kill(&mut incumbent);
+        let ready = pending.wrapping_add(1);
+        let sibling =
+            SrtlaConnection::new_registering(ready, "ready".into(), incumbent.local_ip, now_ms());
+        io.insert(ready, create_test_conn_io_for(sibling.local_ip));
+        let connections = [incumbent, addition, sibling];
+        let mut join =
+            ReloadJoin::start_dead_group(&[pending, ready], (&connections, &io), (1, 1, &reg));
+        // The first write waits for readiness; the sibling's completes at once.
+        let attempts = &mut join.as_mut().unwrap().attempts;
+        attempts[0].send = Box::pin(pending_send());
+        attempts[1].send = Box::pin(async { Ok(SRTLA_TYPE_REG2_LEN) });
+        {
+            let mut task = Box::pin(finish(&mut join, (&connections, &io), (1, 1, &mut reg)));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(
+            reg.is_awaiting_reg3(ready),
+            "the ready sibling sent its REG2"
+        );
+        assert!(
+            !reg.is_awaiting_reg3(pending),
+            "a write still waiting arms nothing"
+        );
+
+        // A new group before the pending write completes ends the attempt.
+        reg.reset_for_rehome();
+        finish(&mut join, (&connections, &io), (1, 1, &mut reg)).await;
+        assert!(!reg.is_awaiting_reg3(pending));
+    }
+
+    async fn pending_send() -> io::Result<usize> {
+        pending().await
+    }
+
+    #[tokio::test]
     async fn addition_to_a_live_group_is_left_to_the_live_join() {
         let (connections, io, reg, id) = admitted_group_with_addition().await;
         assert!(ReloadJoin::start(&[id], (&connections, &io), (1, 1, &reg)).is_some());
-        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+        assert!(ReloadJoin::start_dead_group(&[id], (&connections, &io), (1, 1, &reg)).is_none());
     }
 
     #[tokio::test]
@@ -330,7 +391,7 @@ mod tests {
         let (mut connections, io, _, id) = admitted_group_with_addition().await;
         kill(&mut connections[0]);
         let fresh = SrtlaRegistrationManager::new();
-        assert!(dead_group_additions(&[id], (&connections, &io), &fresh, now_ms()).is_empty());
+        assert!(ReloadJoin::start_dead_group(&[id], (&connections, &io), (1, 1, &fresh)).is_none());
     }
 
     #[tokio::test]
@@ -339,9 +400,9 @@ mod tests {
         kill(&mut connections[0]);
         let incumbent = connections[0].conn_id;
         reg.build_reg1_for(incumbent, now_ms());
-        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+        assert!(ReloadJoin::start_dead_group(&[id], (&connections, &io), (1, 1, &reg)).is_none());
         reg.reset_for_rehome();
-        assert!(dead_group_additions(&[id], (&connections, &io), &reg, now_ms()).is_empty());
+        assert!(ReloadJoin::start_dead_group(&[id], (&connections, &io), (1, 1, &reg)).is_none());
     }
 
     #[tokio::test]
