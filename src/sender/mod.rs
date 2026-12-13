@@ -697,8 +697,11 @@ pub async fn run_sender_with_receiver(
                     .collect();
                 commit_reload_and_join!(plan, staged, Some(update));
                 if reload_join.is_none() {
-                    reload_join::join_dead_group(&added, (&connections, &conn_io), &mut reg)
-                        .await;
+                    reload_join = reload_join::ReloadJoin::start_dead_group(
+                        &added,
+                        (&connections, &conn_io),
+                        (link_source.adopted_order(), rehome.rehome_count(), &reg),
+                    );
                 }
             }
         }};
