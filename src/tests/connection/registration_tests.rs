@@ -1406,6 +1406,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_group_check_that_finds_the_group_gone_ends_its_admission() {
+        let (mut reg, connections) = registered_uplinks([2_000, 2_400]).await;
+        let ids = [connections[0].conn_id, connections[1].conn_id];
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+        // The receiver answered REG3 to the current id, so additions may join.
+        reg.arm_reg3_gate(ids[0]);
+        assert!(matches!(
+            reg.process_registration_packet(ids[0], &SRTLA_TYPE_REG3.to_be_bytes(), CHECK_AT - 1),
+            Some(RegistrationEvent::Reg3)
+        ));
+        assert!(reg.group_joinable());
+
+        reg.group_check(&connections, CHECK_AT).unwrap();
+        assert!(matches!(
+            reg.process_registration_packet(ids[1], &ngp, CHECK_AT + 20),
+            Some(RegistrationEvent::GroupLost)
+        ));
+        assert!(
+            !reg.group_joinable(),
+            "a REG2 with the dropped id must not go out before REG1"
+        );
+
+        // The new group start fails its REG2 wait: still nothing to join.
+        assert!(reg.reg1_if_ngp_immediate(ids[1], CHECK_AT + 20).is_some());
+        let expired = CHECK_AT + 20 + REG2_TIMEOUT * 1000;
+        assert_eq!(reg.clear_pending_if_timed_out(expired), Some(ids[1]));
+        assert!(!reg.group_registration_in_progress());
+        assert!(!reg.group_joinable());
+    }
+
+    #[tokio::test]
     async fn reg_ngp_without_a_group_check_does_not_end_the_group() {
         let (mut reg, mut connections) = registered_uplinks([3_000, 3_000]).await;
         let ids = [connections[0].conn_id, connections[1].conn_id];
