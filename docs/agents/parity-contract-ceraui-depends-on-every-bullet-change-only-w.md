@@ -143,6 +143,10 @@
   a valid IP list without it. A staged handoff's other replacements start the
   same way once the first one commits. Initial group registration and normal
   retries keep their existing send paths.
+- With no usable uplink left (the only adapter went away and came back at another
+  address), a committed mapped addition still starts REG2 at once while the group
+  stays admitted. A plain IP-list replacement does not: it waits for the normal
+  registration path.
 - A mapped reload that drops a registered link waits for a staged replacement to
   register or a kept link to echo a keepalive sent after the request, else it is refused
   (ADR-003 §6).

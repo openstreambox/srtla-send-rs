@@ -543,6 +543,10 @@ impl SrtlaRegistrationManager {
             self.group_loss_epoch += 1;
             // The receiver has dropped the group, so its id no longer joins.
             self.group_admitted = false;
+            // A REG2 still in flight was sent with the dropped id. Its late
+            // REG3 would admit the group again before the new REG1, so the
+            // grants go with the group.
+            self.awaiting_reg3.clear();
             self.group_recovery = Some(GroupRecovery {
                 conn_id,
                 deadline_ms: now_ms + REG2_TIMEOUT * 1000,
