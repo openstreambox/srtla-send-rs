@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "srtla_send"
-version = "4.3.0+git20261208.7b1e881.osb3"
+version = "4.3.0+git20261213.d9cf0f6.osb4"
 dependencies = [
  "anyhow",
  "assert_matches",
