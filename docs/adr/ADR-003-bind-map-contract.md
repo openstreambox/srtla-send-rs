@@ -431,6 +431,16 @@ died, and a reply to an earlier packet says nothing about that. A survivor that
 is still joining may finish within the deadline; a healthy one answers within
 about one keepalive interval. With none of these by the deadline, the reload is
 refused.
+
+The sender leaves the departing links eligible for payload while it waits.
+When an existing survivor can carry payload, the sender can copy eligible
+unreported DATA from departing links to it as retransmits while waiting and
+again before retiring those links. A newly registered replacement can carry
+these copies if there is no live survivor. If a repair send loses the last
+successor while the incumbent is still live, the sender retains the incumbent.
+An accepted group-loss response invalidates any provisional registration for
+that group before the receiver issues a new group ID.
+
 The bounded check sends ordinary REG2 with the existing group and requires a
 valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
 A reply from a different address or port needs a fresh, exact echo of one

@@ -109,6 +109,8 @@ pub struct LinkSource {
 pub(super) struct MapUpdate {
     report: BindMapReport,
     applied: Option<MappedPool>,
+    #[cfg(unix)]
+    pub(super) repair_budget: usize,
 }
 
 impl MapUpdate {
@@ -297,6 +299,8 @@ impl LinkSource {
                     MapUpdate {
                         report,
                         applied: None,
+                        #[cfg(unix)]
+                        repair_budget: super::packet_handler::RESEND_MAX_PACKETS,
                     },
                 );
             }
@@ -327,6 +331,8 @@ impl LinkSource {
                 MapUpdate {
                     report: BindMapReport::degraded(reason, disposition),
                     applied: None,
+                    #[cfg(unix)]
+                    repair_budget: super::packet_handler::RESEND_MAX_PACKETS,
                 },
             );
         }
@@ -350,6 +356,8 @@ impl LinkSource {
             MapUpdate {
                 report: BindMapReport::from(&resolution),
                 applied: resolution.applied,
+                #[cfg(unix)]
+                repair_budget: super::packet_handler::RESEND_MAX_PACKETS,
             },
         )
     }

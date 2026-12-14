@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdatomic.h>
@@ -45,6 +46,18 @@ int sendmmsg(int fd, struct mmsghdr *messages, unsigned int count, int flags)
     int (*next)(int, struct mmsghdr *, unsigned int, int) = dlsym(RTLD_NEXT, "sendmmsg");
     if (unplugged(fd))
         return -1;
+    const char *reject = getenv("RELOAD_FIXTURE_FAIL_REPAIR");
+    if (reject && access(reject, F_OK) == 0) {
+        for (unsigned int i = 0; i < count; ++i) {
+            const struct msghdr *msg = &messages[i].msg_hdr;
+            const unsigned char *data = msg->msg_iovlen ? msg->msg_iov[0].iov_base : NULL;
+            if (data && msg->msg_iov[0].iov_len >= 16 && !(data[0] & 0x80) &&
+                (data[4] & 0x04) && unlink(reject) == 0) {
+                errno = ENETUNREACH;
+                return -1;
+            }
+        }
+    }
     return next(fd, messages, count, flags);
 }
 
@@ -92,6 +105,18 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
         }
     }
     return next(fd, buf, len, flags, addr, addrlen);
+}
+
+unsigned int if_nametoindex(const char *name)
+{
+    const char *gone = getenv("RELOAD_FIXTURE_IFACE_GONE");
+    if (gone && access(gone, F_OK) == 0) {
+        fprintf(stderr, "fixture reported interface %s gone\n", name);
+        errno = ENODEV;
+        return 0;
+    }
+    unsigned int (*next)(const char *) = dlsym(RTLD_NEXT, "if_nametoindex");
+    return next(name);
 }
 
 int getaddrinfo(const char *name, const char *port, const struct addrinfo *hints,

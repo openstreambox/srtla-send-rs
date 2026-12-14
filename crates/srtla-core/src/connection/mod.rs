@@ -2,6 +2,7 @@ mod ack_nak;
 pub mod batch_send;
 mod bitrate;
 mod congestion;
+pub mod delivery;
 mod incoming;
 mod reconnection;
 mod rtt;
@@ -13,14 +14,19 @@ pub use batch_send::{BATCH_SEND_SIZE, BatchSender, DrainedBatch, DrainedPacket};
 pub use bitrate::BitrateTracker;
 pub use congestion::CongestionControl;
 pub use incoming::SrtlaIncoming;
-pub use reconnection::ReconnectionState;
+pub use reconnection::{DeliveryProbation, ReconnectionState};
 pub use rtt::RttTracker;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use srtla_protocol::*;
-pub use stall_gate::{delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next};
+pub use stall_gate::{
+    PayloadGate, delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next,
+};
 use tracing::debug;
 
+use crate::config_snapshot::{
+    LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS, STALL_REJOIN_PROOF_FLOOR_MS,
+};
 use crate::seq::NO_ACK_YET;
 
 pub const STARTUP_GRACE_MS: u64 = 5_000;
@@ -261,6 +267,7 @@ pub struct TickSignals {
 pub const PENDING_NAK_TIMEOUT_MS: u64 = 1_000;
 
 pub struct SrtlaConnection {
+    pub(crate) probation: DeliveryProbation,
     pub conn_id: u64,
     // Shell production API: the sender binds egress sockets to this IP and
     // reports it in stats, so it is unconditionally public across the crate seam.
@@ -322,6 +329,11 @@ pub struct SrtlaConnection {
     pub highest_acked_seq: i32,
     #[cfg(not(feature = "test-internals"))]
     pub(crate) highest_acked_seq: i32,
+    /// Newest data sequence the receiver has reported as arrived on this link
+    /// (an SRTLA ACK for a packet this link sent), or [`NO_ACK_YET`]. One link
+    /// delivers in order, so whatever this link sent after it has no arrival
+    /// report yet. Serial order, like `highest_acked_seq`.
+    pub(crate) newest_arrival_seq: i32,
     pub last_received: Option<u64>,
     /// Timestamp of the last keepalive sent (for periodic telemetry)
     // Test-only exposure: production shell never touches this, but cross-crate
@@ -337,9 +349,11 @@ pub struct SrtlaConnection {
     /// stale. `0` = no proof yet. Read only by the `stall_deselect` selection
     /// guard; never a liveness/timeout signal.
     pub last_ack_or_rtt_sample_ms: u64,
-    /// Send time of the newest keepalive echoed on this link. The proof stamp
-    /// above records arrival; this one dates the outbound trip.
+    /// Send time of the newest keepalive that qualified as delivery proof.
+    /// A mapped handoff uses it to check when the outbound trip started.
     pub echoed_keepalive_sent_ms: u64,
+    /// Newest plausible echo observed, including ones rejected as proof.
+    pub(crate) observed_keepalive_sent_ms: u64,
     /// Payload packets handed to this link since its last delivery proof
     /// ([`Self::last_ack_or_rtt_sample_ms`]). Reset only where that proof is
     /// stamped (and on a reset), never by NAKs or cumulative SRT ACKs: those
@@ -367,6 +381,11 @@ pub struct SrtlaConnection {
     pub stall_gated: bool,
     #[cfg(not(any(test, feature = "test-internals")))]
     pub(crate) stall_gated: bool,
+    /// Set while a queued reload is about to remove this link. The link
+    /// keeps its socket, registration and counters until the reload is applied
+    /// on the housekeeping tick, but it takes no further payload or probes:
+    /// the list that removes it is the supervisor saying the path is gone.
+    pub(crate) leaving: bool,
     /// `now_ms()` when the stall latch engaged; `0` = not latched. The latch
     /// outlives the raw [`Self::is_stalled`] signal on purpose: once a link
     /// stalls, cumulative SRT ACKs (delivered via the healthy links) drain its
@@ -375,6 +394,10 @@ pub struct SrtlaConnection {
     /// black hole and flaps. Rejoin instead requires sustained delivery proof
     /// (see [`Self::update_stall_latch`]).
     pub(crate) stall_latched_since_ms: u64,
+    /// First inbound packet after the most recent recovery gap in this latch.
+    pub(crate) stall_recovery_rx_ms: u64,
+    /// Outstanding wake from before the latest recovery gap.
+    pub(crate) stall_previous_wake_ms: u64,
     /// Start of the current uninterrupted run of fresh delivery proof on a
     /// latched link; `0` = no run in progress. The latch clears once this run
     /// spans the rejoin dwell.
@@ -441,6 +464,54 @@ pub struct SrtlaConnection {
     /// Cumulative silence-pull engagements (rising edges). Expected to tick
     /// on routine cellular HARQ stalls; a high rate is telemetry, not alarm.
     pub(crate) silence_pulls: u64,
+    /// Transient tier for a link that still hears traffic but proves nothing:
+    /// true while it owes delivery proof for
+    /// [`crate::config_snapshot::PROOF_PULL_MIN_UNPROVEN_SENDS`] payload
+    /// packets past their feedback time (see [`Self::update_proof_pull`]).
+    /// Lifts on the next delivery proof; escalates to the latch like the
+    /// silence pull does.
+    pub(crate) proof_pulled: bool,
+    /// Cumulative proof-pull engagements (rising edges).
+    pub(crate) proof_pulls: u64,
+    /// Whether the current latch escalated from a silence or proof pull: the
+    /// path delivered nothing at all, rather than too little (see
+    /// [`crate::config_snapshot::STALL_REJOIN_MUTE_DWELL_MULT`]).
+    pub(crate) stall_latch_on_pull: bool,
+    /// Whether the current silence pull engaged on a quiet link (no load, see
+    /// [`Self::is_quietly_dead`]). Such a pull holds until the link speaks
+    /// and never escalates to the latch.
+    pub(crate) silence_pull_quiet: bool,
+    /// `now_ms()` of the last SRT ACK that arrived on this link; `0` = none.
+    /// Evidence for [`Self::hears_ack_stream`], with [`Self::srt_ack_rx_ring`].
+    pub(crate) last_srt_ack_rx_ms: u64,
+    /// Arrival times of the last
+    /// [`crate::config_snapshot::ACK_STREAM_MIN_ACKS`] SRT ACKs on this link
+    /// (`0` = slot never filled), oldest overwritten first.
+    pub(crate) srt_ack_rx_ring: [u64; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
+    /// Next slot of [`Self::srt_ack_rx_ring`] to overwrite.
+    pub(crate) srt_ack_rx_next: usize,
+    /// SRT ACKs received on this link over the connection's life.
+    pub(crate) srt_acks_rx_total: u64,
+    /// SRT ACKs the other registered links had received when this link last
+    /// heard anything, and the `last_received` stamp that snapshot belongs to.
+    pub(crate) bond_acks_at_rx: u64,
+    pub(crate) bond_acks_rx_mark: Option<u64>,
+    /// SRT ACKs the other links received since this link last heard anything
+    /// (see [`Self::acks_missed`]), refreshed every selection pass.
+    pub(crate) acks_missed: u64,
+    /// `now_ms()` of the selection pass that first saw [`Self::acks_missed`]
+    /// above zero; `0` while it is zero.
+    pub(crate) acks_missed_since_ms: u64,
+    /// The arm that engaged the current latch (see [`Self::stall_arm`]).
+    pub(crate) stall_latch_reason: &'static str,
+    /// Routing view of the payload gate, as of the last selection pass that
+    /// refreshed it: what kind of hold keeps this link off unique payload.
+    pub(crate) payload_gate: PayloadGate,
+    /// `now_ms()` when [`Self::payload_gate`] last changed, or when the
+    /// connection was created if it never has.
+    pub(crate) payload_gate_since_ms: u64,
+    /// Per-incarnation delivery ledger of this link's original sends.
+    pub(crate) delivery: delivery::DeliveryLedger,
     /// SRT DATA datagrams queued on this link: first sends, retransmits and
     /// duplicate probes. SRT control traffic forwarded over the link is not
     /// counted. Monotonic for the life of this connection object.
@@ -543,6 +614,7 @@ impl SrtlaConnection {
     /// tracker; `conn_id` is generated shell-side so it can key the I/O map.
     pub fn new_registering(conn_id: u64, label: String, local_ip: IpAddr, now: u64) -> Self {
         Self {
+            probation: DeliveryProbation::default(),
             conn_id,
             local_ip,
             label,
@@ -553,14 +625,19 @@ impl SrtlaConnection {
             probe_log: FxHashMap::default(),
             pending_naks: FxHashMap::default(),
             highest_acked_seq: NO_ACK_YET,
+            newest_arrival_seq: NO_ACK_YET,
             last_received: None,
             last_keepalive_sent: None,
             last_ack_or_rtt_sample_ms: 0,
             echoed_keepalive_sent_ms: 0,
+            observed_keepalive_sent_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
             stall_gated: false,
+            leaving: false,
             stall_latched_since_ms: 0,
+            stall_recovery_rx_ms: 0,
+            stall_previous_wake_ms: 0,
             stall_recovery_since_ms: 0,
             stall_gate_events: 0,
             stall_probe_counter: 0,
@@ -576,6 +653,22 @@ impl SrtlaConnection {
             silence_pulled: false,
             silence_pull_on_backlog: false,
             silence_pulls: 0,
+            proof_pulled: false,
+            proof_pulls: 0,
+            stall_latch_on_pull: false,
+            silence_pull_quiet: false,
+            last_srt_ack_rx_ms: 0,
+            srt_ack_rx_ring: [0; crate::config_snapshot::ACK_STREAM_MIN_ACKS],
+            srt_ack_rx_next: 0,
+            srt_acks_rx_total: 0,
+            bond_acks_at_rx: 0,
+            bond_acks_rx_mark: None,
+            acks_missed: 0,
+            acks_missed_since_ms: 0,
+            stall_latch_reason: "",
+            payload_gate: PayloadGate::Open,
+            payload_gate_since_ms: now,
+            delivery: delivery::DeliveryLedger::new(),
             data_packets_queued_total: 0,
             srtla_ack_entries_total: 0,
             last_srtla_ack_ms: 0,
@@ -703,10 +796,16 @@ impl SrtlaConnection {
     /// the flush timer fires.
     #[inline]
     pub fn queue_data_packet(&mut self, data: &[u8], seq: Option<u32>, send_time_ms: u64) -> bool {
-        if seq.is_some() {
+        if let Some(seq) = seq {
             self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
+            if self.connected && !SrtData::is_retransmit(data) {
+                self.delivery.note_original(seq as i32);
+            }
         }
         // Track bytes for bitrate calculation (tracked at queue time)
+        if self.connected && seq.is_some() {
+            self.probation.note_attempt();
+        }
         self.bitrate.update_on_send(data.len() as u64);
         self.batch_sender.queue_packet(data, seq, send_time_ms)
     }
@@ -727,7 +826,25 @@ impl SrtlaConnection {
     pub fn queue_probe_packet(&mut self, data: &[u8], seq: u32, send_time_ms: u64) -> bool {
         self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
         self.bitrate.update_on_send(data.len() as u64);
+        self.probation.note_attempt();
         self.record_probe(seq as i32, send_time_ms);
+        self.batch_sender.queue_packet(data, None, send_time_ms)
+    }
+
+    /// Queue a copy of a data packet another link sent and most likely lost,
+    /// with the retransmit flag already set by the caller.
+    ///
+    /// Returns true if the batch queue is full and needs flushing.
+    ///
+    /// Counted as a queued data packet, because the receiver acknowledges it
+    /// on this link like any other, and queued untracked like a duplicate
+    /// probe: it adds no in-flight, and a loss report for the sequence stays
+    /// with the link that sent the packet first. Unlike a probe it is not
+    /// logged, since its acknowledgement has nothing to prove about a link
+    /// that is already carrying.
+    pub fn queue_resend_copy(&mut self, data: &[u8], send_time_ms: u64) -> bool {
+        self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
+        self.bitrate.update_on_send(data.len() as u64);
         self.batch_sender.queue_packet(data, None, send_time_ms)
     }
 
@@ -772,10 +889,17 @@ impl SrtlaConnection {
         seq: u32,
         send_time_ms: u64,
     ) -> Option<bool> {
-        if !(self.stall_gated || self.quality_excluded) || !self.connected {
+        if !self.connected || self.leaving {
             return None;
         }
-        if !self.stall_probe_due() {
+        // A fresh link that timed out gets no data probes: it registers again
+        // first. The stall guard's probes keep their own rule and go on.
+        let probe_due = if self.probation.held {
+            !self.is_timed_out(send_time_ms) && self.probation.probe_due(send_time_ms)
+        } else {
+            (self.stall_gated || self.quality_excluded) && self.stall_probe_due()
+        };
+        if !probe_due {
             return None;
         }
         let mut probe: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
@@ -928,6 +1052,11 @@ impl SrtlaConnection {
 
     /// Transition this link into the registered state after REG3 arrives.
     pub fn on_registered(&mut self, now_ms: u64) {
+        // Each registration of the socket is a new incarnation for the
+        // delivery report; a repeated REG3 on a registered link is not.
+        if !self.connected {
+            self.delivery.begin_incarnation();
+        }
         self.clear_pre_registration_state(now_ms);
         self.connected = true;
         self.last_received = Some(now_ms);
@@ -948,6 +1077,25 @@ impl SrtlaConnection {
     /// re-sending REG2.
     pub fn note_packet_received(&mut self, now_ms: u64) {
         if self.connected || self.reconnection.in_startup_grace(now_ms) {
+            if self.stall_latched()
+                && self.last_received.is_some_and(|last| {
+                    let gap_ms = now_ms.saturating_sub(last);
+                    // Missed ACKs distinguish a short second cut from the
+                    // normal interval between keepalives on a quiet link.
+                    gap_ms >= STALL_REJOIN_PROOF_FLOOR_MS
+                        || (gap_ms >= SILENCE_PULL_FLOOR_MS
+                            && (last < self.stall_latched_since_ms
+                                || self.missed_the_ack_stream(now_ms)))
+                })
+            {
+                if self.stall_previous_wake_ms == 0
+                    && self.stall_recovery_rx_ms > self.observed_keepalive_sent_ms
+                {
+                    self.stall_previous_wake_ms = self.stall_recovery_rx_ms;
+                }
+                self.stall_recovery_rx_ms = now_ms;
+                self.stall_recovery_since_ms = 0;
+            }
             self.last_received = Some(now_ms);
         }
     }
@@ -1033,15 +1181,46 @@ impl SrtlaConnection {
 
     /// Fold an echoed keepalive into RTT and stall-gate state.
     ///
-    /// The echo is an RTT sample only when the tracker armed a measurement,
-    /// but it is delivery proof for `stall_deselect` every time. Arming waits
-    /// for 3 s without any RTT sample, which a stall-latched link fed only by
+    /// The echo is an RTT sample only when the tracker armed a measurement.
+    /// A timely echo can give the latch proof even without an armed sample.
+    /// Arming waits for 3 s without any RTT sample, which a stall-latched link fed only by
     /// sparse probe ACKs rarely reaches; tying proof to it would leave the
     /// latch's rejoin dwell, which needs fresh proof throughout, unable to
     /// complete. Pairs with the SRTLA ACK sites (the per-sequence match in
     /// `ack_nak.rs` and `note_srtla_ack_proof`); together they let a recovered
     /// link un-gate itself without the scheduler probing blindly.
     pub fn handle_keepalive_echo(&mut self, data: &[u8], now_ms: u64) {
+        let sent_ms = rtt::delivery_echo_sent_ms(data, now_ms);
+        let previously_echoed_ms = self.observed_keepalive_sent_ms;
+        if let Some(sent_ms) = sent_ms {
+            self.observed_keepalive_sent_ms = previously_echoed_ms.max(sent_ms);
+        }
+        let latched = self.stall_latched();
+        let timely = !latched
+            || sent_ms.is_some_and(|sent| {
+                delivery_proof_is_timely((now_ms - sent) as f64, self.delay_budget_ms)
+            });
+        if latched {
+            let Some(sent_ms) = sent_ms else {
+                return;
+            };
+            // After a silence, the first packet also triggers a wake
+            // keepalive. A prompt pre-wake echo can count if it fits the
+            // receive budget. An outstanding wake remains eligible even
+            // if another packet arrived first at the end of a new gap.
+            let answered_previous_wake =
+                self.stall_previous_wake_ms != 0 && sent_ms == self.stall_previous_wake_ms;
+            if !answered_previous_wake
+                && (sent_ms <= previously_echoed_ms
+                    || (sent_ms < self.stall_recovery_rx_ms
+                        && (!timely || now_ms - sent_ms > LATCHED_KEEPALIVE_SPACING_MS)))
+            {
+                return;
+            }
+            if answered_previous_wake || (timely && sent_ms > self.stall_previous_wake_ms) {
+                self.stall_previous_wake_ms = 0;
+            }
+        }
         if self
             .rtt
             .handle_keepalive_response(data, &self.label, now_ms)
@@ -1049,11 +1228,9 @@ impl SrtlaConnection {
         {
             self.record_rtt_probe();
         }
-        if rtt::keepalive_echo_proves_delivery(data, now_ms) {
+        if timely && let Some(sent_ms) = sent_ms {
+            self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
             self.note_delivery_proof(now_ms);
-            if let Some(sent_ms) = Keepalive::timestamp(data) {
-                self.echoed_keepalive_sent_ms = self.echoed_keepalive_sent_ms.max(sent_ms);
-            }
         }
     }
 
@@ -1160,7 +1337,61 @@ impl SrtlaConnection {
 
     /// Whether this link is eligible for packet scheduling.
     pub fn is_schedulable(&self) -> bool {
-        self.phase.is_schedulable()
+        self.phase.is_schedulable() && !self.probation.held && !self.leaving
+    }
+
+    pub fn has_delivered_data(&self) -> bool {
+        self.probation.delivered
+    }
+
+    /// Whether this socket can keep an unproved sibling on probation or in backoff.
+    /// The last link may still be schedulable even while its stall latch is set.
+    /// A link the stall guard has pulled does not count, whichever pull it is:
+    /// the guard takes it out as soon as the unproved sibling looks healthy,
+    /// and holding that sibling as well would leave no link to select.
+    pub fn can_carry_proven_data(&self, now_ms: u64) -> bool {
+        self.connected
+            && self.is_schedulable()
+            && !self.is_timed_out(now_ms)
+            && !self.stall_latched()
+            && !self.silence_pulled
+            && !self.proof_pulled
+            && self.has_delivered_data()
+    }
+
+    pub fn note_uplink_delivery(&mut self, now_ms: u64) {
+        if self.connected {
+            self.probation.note_delivery();
+            self.last_ack_or_rtt_sample_ms = now_ms;
+        }
+    }
+
+    pub fn defer_no_data_timeout(&mut self, now_ms: u64, has_alternative: bool) -> bool {
+        self.probation
+            .defer_timeout(now_ms, self.connected, has_alternative)
+    }
+
+    /// Mark or unmark this link as removed by a queued reload. Returns `true`
+    /// when the mark changed.
+    pub fn set_leaving(&mut self, leaving: bool) -> bool {
+        let changed = self.leaving != leaving;
+        self.leaving = leaving;
+        changed
+    }
+
+    /// Whether a queued reload is about to remove this link.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Whether this link can take the stream on its own right now: it is
+    /// schedulable, fresh, and neither stalled nor pulled for silence.
+    pub fn can_carry_payload(&self, now_ms: u64) -> bool {
+        self.is_schedulable()
+            && !self.is_timed_out(now_ms)
+            && !self.stall_latched()
+            && !self.silence_pulled
+            && !self.proof_pulled
     }
 
     /// Scheduling weight contributed by this link's phase
@@ -1181,6 +1412,22 @@ impl SrtlaConnection {
         self.srtla_ack_entries_total = self.srtla_ack_entries_total.saturating_add(entries as u64);
         self.last_srtla_ack_ms = now_ms;
         self.note_delivery_proof(now_ms);
+    }
+
+    /// One SRTLA ACK that arrived on this registered link named `seqs`:
+    /// settle those that were this link's originals in the delivery ledger.
+    #[inline]
+    pub fn note_original_arrivals(&mut self, seqs: &[u32], now_ms: u64) {
+        if self.connected && !seqs.is_empty() {
+            let seqs: SmallVec<i32, 16> = seqs.iter().map(|&s| s as i32).collect();
+            self.delivery.note_arrivals(&seqs, now_ms);
+        }
+    }
+
+    /// The delivery ledger's counters for the current incarnation.
+    #[inline]
+    pub fn delivery_counts(&self) -> delivery::DeliveryCounts {
+        self.delivery.counts()
     }
 
     /// SRT DATA datagrams queued on this link over this connection's life.
@@ -1269,6 +1516,7 @@ impl SrtlaConnection {
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.congestion.reset();
         self.batch_sender.reset();
         self.quality_cache = CachedQuality::default();
@@ -1282,6 +1530,7 @@ impl SrtlaConnection {
     /// Reset core connection state (window, packet tracking, batch queue).
     /// Used by both mark_for_recovery and reset_state.
     fn reset_core_state(&mut self) {
+        self.probation.reset_socket();
         self.connected = false;
         self.window = WINDOW_DEF * WINDOW_MULT;
         self.in_flight_packets = 0;
@@ -1289,6 +1538,7 @@ impl SrtlaConnection {
         self.probe_log.clear();
         self.pending_naks.clear();
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.batch_sender.reset();
         self.phase = LinkPhase::Registering;
         // A reset link has no delivery proof; clear the stall signal so it is
@@ -1298,10 +1548,13 @@ impl SrtlaConnection {
         // of the stall it just latched on.
         self.last_ack_or_rtt_sample_ms = 0;
         self.echoed_keepalive_sent_ms = 0;
+        self.observed_keepalive_sent_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
         self.stall_gated = false;
         self.stall_latched_since_ms = 0;
+        self.stall_recovery_rx_ms = 0;
+        self.stall_previous_wake_ms = 0;
         self.stall_recovery_since_ms = 0;
         self.stall_probe_counter = 0;
         // The rejoin backoff is a judgement about a path that a reset link no
@@ -1325,6 +1578,10 @@ impl SrtlaConnection {
         // engagements over the link's life.
         self.silence_pulled = false;
         self.silence_pull_on_backlog = false;
+        self.proof_pulled = false;
+        self.stall_latch_on_pull = false;
+        self.silence_pull_quiet = false;
+        self.stall_latch_reason = "";
     }
 
     /// Mark connection for recovery (C-style), similar to setting last_rcvd = 1.
@@ -1424,6 +1681,7 @@ impl SrtlaConnection {
         // consumers rebaseline their deltas when the epoch changes.
         self.srtla_ack_epoch = next_srtla_ack_epoch();
         self.last_srtla_ack_ms = 0;
+        self.delivery.begin_incarnation();
 
         // Reset submodule state
         self.congestion.reset();
