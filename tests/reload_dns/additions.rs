@@ -2,7 +2,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2};
+use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3};
 
 use super::fixture::{Fixture, IPV4, eventually};
 
@@ -480,4 +480,39 @@ fn a_blocked_dead_group_join_does_not_hold_a_later_removal() {
     trigger.join().unwrap();
     f.wait_stats(|s| s["total_links"] == 1 && s["active_links"] == 1);
     f.data(1203, ready.unwrap());
+}
+
+/// Two uplinks ask to join a dead group, the receiver has dropped it, and the
+/// request for the new group cannot leave on the first uplink. A late REG3 for
+/// the old group must not bring that uplink up: it never asked to join the new
+/// group.
+#[test]
+fn a_late_old_reg3_does_not_admit_an_uplink_whose_new_join_is_blocked() {
+    let (f, group) = dead_registered_group();
+    f.write_map("::1\n127.0.0.2\n", 2, &["blocked", "ready"]);
+    f.hup();
+    let (_, ready) = f.recv_from(Duration::from_secs(2), |packet, _| packet == group);
+    let (_, blocked) = f.recv_ipv6(|packet, _| packet == group);
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.padded_reply(ready, SRTLA_TYPE_REG_NGP);
+    let new_group = f.reply_reg2(f.reg1());
+    assert_ne!(new_group, group);
+    let (_, from) = f.recv_from(Duration::from_secs(3), |packet, _| packet == new_group);
+    assert_eq!(from, ready);
+    assert!(f.log().contains("fixture made IPv6 REG2 pending"));
+
+    // The ready uplink's own REG3 is held back, so nothing else is active.
+    f.send_ipv6(&SRTLA_TYPE_REG3.to_be_bytes(), blocked);
+    let stats = f.wait_next_stats(|s| s["total_links"] == 2);
+    assert_eq!(stats["links"][0]["link_id"], "blocked");
+    assert_eq!(stats["links"][0]["connected"], false);
+    assert_eq!(stats["active_links"], 0);
+
+    // Its own request leaves on the socket that replaces the blocked one.
+    f.confirm(ready);
+    f.keepalive_peer(ready);
+    let (_, retry) = f.recv_ipv6(|packet, _| packet == new_group);
+    assert_ne!(retry, blocked);
+    f.send_ipv6(&SRTLA_TYPE_REG3.to_be_bytes(), retry);
+    f.wait_stats(|s| s["active_links"] == 2);
 }
