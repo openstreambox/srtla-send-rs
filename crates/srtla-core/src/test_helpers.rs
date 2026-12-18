@@ -69,6 +69,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         silence_pulled: false,
         silence_pull_on_backlog: false,
         silence_pulls: 0,
+        stall_gate_closings: 0,
         proof_pulled: false,
         proof_pulls: 0,
         stall_latch_on_pull: false,

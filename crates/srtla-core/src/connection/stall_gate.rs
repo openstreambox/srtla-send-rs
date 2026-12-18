@@ -534,11 +534,15 @@ impl SrtlaConnection {
         any_pulled: bool,
         any_recovering: bool,
     ) {
-        self.stall_gated = if self.stall_latched() {
+        let gated = if self.stall_latched() {
             any_healthy || (any_pulled && !self.is_recovering_latch())
         } else {
             (any_healthy || any_recovering) && (self.silence_pulled || self.proof_pulled)
         };
+        if gated && !self.stall_gated {
+            self.stall_gate_closings += 1;
+        }
+        self.stall_gated = gated;
     }
 
     /// Whether this link is latched but serving its rejoin dwell: it proves
@@ -1165,5 +1169,52 @@ mod tests {
             rejoin_ramp_multiplier(1000, 500, 900),
             STALL_REJOIN_RAMP_FLOOR
         );
+    }
+
+    #[test]
+    fn every_keepalive_measures_a_link_held_out_for_quality() {
+        // Payload gives such a link no samples, and the verdict that holds it
+        // out is about its RTT. A stale one keeps it out for no reason.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(crate::test_helpers::create_test_connection());
+        let now = 1_000_000;
+        conn.connected = true;
+        conn.reconnection.connection_established_ms = now - 10_000;
+        conn.rtt.last_rtt_measurement_ms = now - 990;
+
+        assert!(!conn.needs_rtt_measurement(now));
+        conn.keepalive_packet(now);
+        assert!(!conn.rtt.waiting_for_keepalive_response);
+
+        conn.quality_excluded = true;
+        assert!(conn.needs_rtt_measurement(now));
+        let echo = conn.keepalive_packet(now);
+        assert!(conn.rtt.waiting_for_keepalive_response);
+        conn.handle_keepalive_echo(&echo, now + 70);
+        assert_eq!(conn.rtt.last_rtt_measurement_ms, now + 70);
+    }
+
+    #[test]
+    fn every_closing_of_the_gate_counts_once_whatever_closed_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(crate::test_helpers::create_test_connection());
+        conn.proof_pulled = true;
+        conn.apply_stall_gate_decision(false, false, false);
+        assert_eq!(conn.stall_gate_closings, 0, "the only carrier stays in");
+        for closings in 1..=2 {
+            for _ in 0..3 {
+                conn.proof_pulled = true;
+                conn.apply_stall_gate_decision(true, false, false);
+                assert_eq!(conn.stall_gate_closings, closings);
+            }
+            // The pull turns into the latch without letting the link back in.
+            conn.proof_pulled = false;
+            conn.stall_latched_since_ms = 1;
+            conn.apply_stall_gate_decision(true, false, false);
+            assert_eq!(conn.stall_gate_closings, closings);
+            conn.stall_latched_since_ms = 0;
+            conn.apply_stall_gate_decision(true, false, false);
+            assert!(!conn.stall_gated);
+        }
     }
 }

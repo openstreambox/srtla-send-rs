@@ -464,6 +464,10 @@ pub struct SrtlaConnection {
     /// Cumulative silence-pull engagements (rising edges). Expected to tick
     /// on routine cellular HARQ stalls; a high rate is telemetry, not alarm.
     pub(crate) silence_pulls: u64,
+    /// How often the stall gate has closed on this link, for whatever reason.
+    /// Two different counts while the link is gated mean that it was let back
+    /// in between.
+    pub(crate) stall_gate_closings: u64,
     /// Transient tier for a link that still hears traffic but proves nothing:
     /// true while it owes delivery proof for
     /// [`crate::config_snapshot::PROOF_PULL_MIN_UNPROVEN_SENDS`] payload
@@ -653,6 +657,7 @@ impl SrtlaConnection {
             silence_pulled: false,
             silence_pull_on_backlog: false,
             silence_pulls: 0,
+            stall_gate_closings: 0,
             proof_pulled: false,
             proof_pulls: 0,
             stall_latch_on_pull: false,
@@ -1007,7 +1012,8 @@ impl SrtlaConnection {
         let pkt = Keepalive::encode_ext(info, now);
         self.last_keepalive_sent = Some(now);
         // Only set waiting flag and timestamp when we intend to measure RTT
-        self.rtt.maybe_record_keepalive_sent(now);
+        self.rtt
+            .maybe_record_keepalive_sent(now, self.rtt_sample_max_age_ms());
         pkt
     }
 
@@ -1146,8 +1152,25 @@ impl SrtlaConnection {
     }
 
     pub fn needs_rtt_measurement(&self, now_ms: u64) -> bool {
-        self.rtt
-            .needs_measurement(self.connected, self.reconnection.established_ms(), now_ms)
+        self.rtt.needs_measurement(
+            self.connected,
+            self.reconnection.established_ms(),
+            now_ms,
+            self.rtt_sample_max_age_ms(),
+        )
+    }
+
+    /// How old the last RTT sample may get before a keepalive is used as one.
+    ///
+    /// A link held out for being late gets no samples from payload. Every
+    /// keepalive counts there, so that the delay verdict ends when the queue
+    /// is gone and not seconds later.
+    fn rtt_sample_max_age_ms(&self) -> u64 {
+        if self.quality_excluded {
+            0
+        } else {
+            rtt::SAMPLE_MAX_AGE_MS
+        }
     }
 
     pub fn needs_keepalive(&self, now_ms: u64) -> bool {
@@ -1574,8 +1597,8 @@ impl SrtlaConnection {
         self.sole_carrier = false;
         self.sole_carrier_since_ms = 0;
         self.sole_carrier_excluded = false;
-        // `silence_pulls` survives like `stall_gate_events`: both count
-        // engagements over the link's life.
+        // `silence_pulls` and `stall_gate_closings` survive like
+        // `stall_gate_events`: all count over the link's life.
         self.silence_pulled = false;
         self.silence_pull_on_backlog = false;
         self.proof_pulled = false;

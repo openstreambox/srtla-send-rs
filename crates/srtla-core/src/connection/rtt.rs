@@ -17,6 +17,10 @@ const SLOW_WINDOW_MS: u64 = 30_000;
 /// measurement, and folding it in would poison the estimator for minutes.
 const MAX_PLAUSIBLE_RTT_MS: u64 = 10_000;
 
+/// How long a link that carries payload may go without an RTT sample before a
+/// keepalive echo is used as one.
+pub(super) const SAMPLE_MAX_AGE_MS: u64 = 3_000;
+
 /// EWMA weight for the mean-absolute-successive-difference (MASD) of
 /// RTT. MASD is the average step size between consecutive samples; it
 /// measures jitter without being fooled by a slow standing-queue ramp
@@ -262,12 +266,9 @@ impl RttTracker {
     }
 
     /// Arm an RTT keepalive measurement when one is not already in flight and
-    /// the last measurement is stale (> 3 s) or absent.
-    pub fn maybe_record_keepalive_sent(&mut self, now_ms: u64) {
-        if !self.waiting_for_keepalive_response
-            && (self.last_rtt_measurement_ms == 0
-                || now_ms.saturating_sub(self.last_rtt_measurement_ms) > 3000)
-        {
+    /// the last measurement is older than `max_age_ms` or absent.
+    pub fn maybe_record_keepalive_sent(&mut self, now_ms: u64, max_age_ms: u64) {
+        if !self.waiting_for_keepalive_response && self.sample_is_stale(now_ms, max_age_ms) {
             self.record_keepalive_sent(now_ms);
         }
     }
@@ -311,6 +312,7 @@ impl RttTracker {
         connected: bool,
         connection_established_ms: u64,
         now_ms: u64,
+        max_age_ms: u64,
     ) -> bool {
         if connection_established_ms == 0 {
             return false;
@@ -318,8 +320,13 @@ impl RttTracker {
 
         connected
             && !self.waiting_for_keepalive_response
-            && (self.last_rtt_measurement_ms == 0
-                || now_ms.saturating_sub(self.last_rtt_measurement_ms) > 3000)
+            && self.sample_is_stale(now_ms, max_age_ms)
+    }
+
+    /// No RTT sample yet, or the last one is older than `max_age_ms`.
+    pub fn sample_is_stale(&self, now_ms: u64, max_age_ms: u64) -> bool {
+        self.last_rtt_measurement_ms == 0
+            || now_ms.saturating_sub(self.last_rtt_measurement_ms) > max_age_ms
     }
 }
 

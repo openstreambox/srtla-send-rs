@@ -246,6 +246,10 @@
 - **Re-home and stall deselect are upstream defaults, ON.** `--no-rehome` and
   `--no-stall-deselect` are the opt-outs. Neither is a CERALIVE experimental flag; they
   are upstream behavior and are documented by upstream's README sections below.
+  On top of it, the weak-link filter leaves the share of a link alone that the gate
+  took out, for at most `UNJUDGED_MAX_TICKS` ticks with payload, and re-tests a link as
+  soon as it stops being late (`crates/srtla-core/src/selection/classifier.rs`). Weak
+  reasons, stats and flags stay as they are.
 - **`-v/--version`** is operator-visible (CeraUI renders it in Settings → Versions).
   Shape: `<version> [(<branch>@<hash>[-dirty])] [srtla_send]`; the parenthetical is
   omitted, not placeholdered, when there is no git context. `src/version.rs`.

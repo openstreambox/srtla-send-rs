@@ -109,6 +109,14 @@ const PROBATION_INTERVAL_TICKS: u32 = 15;
 /// it can't use.
 const PROBATION_WINDOW_TICKS: u32 = 3;
 
+/// Longest a link may carry payload on the strength of windows alone, in
+/// ticks without the stall gate (or with a gate that let go and closed again
+/// since the last tick), before its share is judged again. A link the
+/// gate took out gets a whole window when it returns, and a second stall
+/// inside that window tops it up. Without a limit a link that stalls every few
+/// seconds would never be judged.
+const UNJUDGED_MAX_TICKS: u32 = 2 * PROBATION_WINDOW_TICKS;
+
 /// Ceiling on the probation-interval multiplier (see
 /// [`probation_backoff_next`]). At [`PROBATION_INTERVAL_TICKS`] this caps the
 /// gap between re-tests at ~4 minutes.
@@ -192,7 +200,7 @@ pub struct ClassificationResult {
     pub per_link: Vec<LinkClassification>,
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 struct LinkFilterState {
     /// Registration this state belongs to (the delivery ledger's
     /// incarnation). A link that registered again starts over, also when it
@@ -211,6 +219,49 @@ struct LinkFilterState {
     /// re-test, doubled per failed window and reset once one holds. 0 and 1
     /// both mean 1x — see [`probation_backoff_next`].
     probation_backoff: u32,
+    /// No verdict yet since this registration. The window it starts in is not
+    /// a re-test and leaves `since_probation` alone.
+    newly_registered: bool,
+    /// Ticks since the link's last re-test window, `u32::MAX` if it never had
+    /// one. Keeps the re-test after a delay verdict from coming more often
+    /// than the share-weak ones do.
+    since_probation: u32,
+    /// Ticks on which the link carried payload without a verdict since its
+    /// share was last judged, see [`UNJUDGED_MAX_TICKS`]. A regular re-test
+    /// starts with one window spent, so that a stall inside it adds nothing.
+    unjudged: u32,
+    /// Gate closings so far if the link was gated at the last tick. A higher
+    /// count at the next one means that the link was back meanwhile.
+    gated_at: Option<u64>,
+}
+
+impl LinkFilterState {
+    /// A link that has just registered has an empty throughput window, which
+    /// says nothing about the path. Judging it as `NoTraffic` crushed its
+    /// score before it was offered a share, so it stayed weak for lack of
+    /// traffic until the probation re-test some 15s later. It starts inside a
+    /// window instead: it carries originals, and the share it earned is judged
+    /// when that ends.
+    ///
+    /// That window has the limits of one after a stall (both together add up
+    /// to [`UNJUDGED_MAX_TICKS`] at most, and a delay verdict ends it), but it
+    /// is not a re-test. A link that queues up right after it registered
+    /// is therefore still re-tested once as soon as it stops being late. From
+    /// then on the interval and its backoff apply until it registers again.
+    fn registered(incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            prev_weak: false,
+            delay_weak_streak: 0,
+            weak_streak: 0,
+            probation_ticks: PROBATION_WINDOW_TICKS,
+            probation_backoff: 0,
+            newly_registered: true,
+            since_probation: u32::MAX,
+            unjudged: 0,
+            gated_at: None,
+        }
+    }
 }
 
 /// Stateful filter: tracks per-connection hysteresis, consecutive-tick delay
@@ -339,17 +390,7 @@ impl WeakLinkFilter {
                 0
             };
 
-            // A link that has just registered has an empty throughput window,
-            // which says nothing about the path. Judging it as `NoTraffic`
-            // crushed its score before it was offered a share, so it stayed
-            // weak for lack of traffic until the probation re-test some 15s
-            // later. Start it inside a re-test window instead: it carries
-            // originals, and the share it earned is judged when that ends.
-            let fresh = LinkFilterState {
-                incarnation: conn.delivery_counts().incarnation,
-                probation_ticks: PROBATION_WINDOW_TICKS,
-                ..LinkFilterState::default()
-            };
+            let fresh = LinkFilterState::registered(conn.delivery_counts().incarnation);
             let entry = self.state.entry(conn.conn_id).or_insert(fresh);
             if entry.incarnation != fresh.incarnation {
                 *entry = fresh;
@@ -373,6 +414,7 @@ impl WeakLinkFilter {
             } else {
                 None
             };
+            let was_late = entry.delay_weak_streak >= WEAK_SUSTAIN_TICKS;
             let delay_streak = if delay_signal.is_some() {
                 entry.delay_weak_streak.saturating_add(1)
             } else {
@@ -401,32 +443,90 @@ impl WeakLinkFilter {
             let mut probation = entry.probation_ticks;
             let mut streak = entry.weak_streak;
             let mut backoff = entry.probation_backoff;
-            let (weak, reason) = if probation > 0 && delay_weak {
+            // A link the stall gate holds out carries no payload, so its share
+            // falls to nothing because of the gate, not because of the link.
+            // Judging it on that share would mark it weak during every short
+            // interruption and leave it on the trickle for a whole re-test
+            // interval after the path is back. A link that was fine when the
+            // gate took it out therefore keeps that verdict, and the window
+            // stays armed so it starts the moment the gate lets go. Windows
+            // that follow each other without a verdict add up to
+            // UNJUDGED_MAX_TICKS at most: the gate paces the rejoins after a
+            // latched stall, but one answer is enough to end a silence pull.
+            // It can even return and stall again between two ticks, which
+            // counts as a tick of its window. With nothing left its share
+            // counts, gate or not.
+            // A link that was already weak keeps waiting out its interval.
+            let gated = conn.is_stall_gated();
+            let mut unjudged = entry.unjudged;
+            if gated
+                && entry
+                    .gated_at
+                    .is_some_and(|closings| closings != conn.stall_gate_closings)
+            {
+                unjudged = unjudged.saturating_add(1);
+                probation = probation.min(UNJUDGED_MAX_TICKS.saturating_sub(unjudged));
+            }
+            entry.gated_at = gated.then_some(conn.stall_gate_closings);
+            let held_out = gated && !was_weak && !delay_weak && unjudged < UNJUDGED_MAX_TICKS;
+            // The delay gate starves a link the same way: a late link carries
+            // no unique payload at all. When it stops being late, its share
+            // says nothing yet, so it is re-tested at once instead of after an
+            // interval on the trickle. Otherwise a link that queued up while
+            // its sibling was interrupted is lost for longer than the sibling.
+            // A link that keeps going late doesn't get around the interval:
+            // the last window has to be as far back as for any other re-test.
+            let mut since_probation = entry.since_probation.saturating_add(1);
+            let interval = PROBATION_INTERVAL_TICKS.saturating_mul(backoff.max(1));
+            let drained = share_weak && was_late && since_probation > interval;
+            // A window in progress, or one the gate holds back, is no verdict.
+            let in_window = held_out || probation > 0;
+            let (weak, reason) = if held_out {
+                probation = PROBATION_WINDOW_TICKS.min(UNJUDGED_MAX_TICKS - unjudged);
+                streak = 0;
+                (false, WeakReason::Healthy)
+            } else if probation > 0 && delay_weak {
                 probation = 0;
                 streak = 0;
                 (weak, reason)
             } else if probation > 0 {
                 probation -= 1;
                 streak = 0;
+                if !entry.newly_registered {
+                    since_probation = 0;
+                }
+                unjudged = unjudged.saturating_add(1);
+                (false, WeakReason::Healthy)
+            } else if drained {
+                // This tick is the first of the window.
+                since_probation = 0;
+                probation = PROBATION_WINDOW_TICKS - 1;
+                unjudged = UNJUDGED_MAX_TICKS - probation;
+                streak = 0;
+                backoff = probation_backoff_next(backoff);
                 (false, WeakReason::Healthy)
             } else if share_weak {
                 streak = streak.saturating_add(1);
-                let interval = PROBATION_INTERVAL_TICKS.saturating_mul(backoff.max(1));
                 if streak >= interval {
                     // Arm the window; this trigger tick stays gated, the next
                     // PROBATION_WINDOW_TICKS ticks are forced not-weak.
                     streak = 0;
                     probation = PROBATION_WINDOW_TICKS;
+                    unjudged = UNJUDGED_MAX_TICKS - probation;
                     backoff = probation_backoff_next(backoff);
                 }
                 (weak, reason)
             } else {
                 streak = 0;
+                unjudged = 0;
                 if !weak {
                     backoff = 1;
                 }
                 (weak, reason)
             };
+            entry.newly_registered &= in_window;
+            entry.since_probation = since_probation;
+            entry.unjudged = unjudged;
             entry.weak_streak = streak;
             entry.probation_ticks = probation;
             entry.probation_backoff = backoff;
@@ -538,6 +638,9 @@ fn pick_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_snapshot::ConfigSnapshot;
+    use crate::selection::apply_stall_gate;
+    use crate::utils::now_ms;
 
     #[test]
     fn target_tier_math() {
@@ -711,6 +814,447 @@ mod tests {
         let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
         assert!(!weak, "probation must re-test the starved link");
         assert_eq!(reason, WeakReason::Healthy);
+    }
+
+    /// Two links sharing a stream, the second about to be cut.
+    fn sharing_pair() -> smallvec::SmallVec<SrtlaConnection, 4> {
+        let mut conns = starved_pair();
+        conns[1].bitrate.current_bitrate_bps = 1_000_000.0;
+        conns
+    }
+
+    #[test]
+    fn a_link_held_out_by_the_stall_gate_is_not_judged_on_its_share() {
+        // A 2 s interruption used to cost a good link its share for another
+        // 15 s: no traffic while gated read as a weak link.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+
+        conns[1].stall_gated = true;
+        conns[1].bitrate.current_bitrate_bps = 0.0;
+        for tick in 0..PROBATION_INTERVAL_TICKS * 2 {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(!weak, "tick {tick}: the gate's silence is not a verdict");
+        }
+
+        // The gate lets go. The link gets the whole window to fill up ...
+        conns[1].stall_gated = false;
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        for tick in 0..PROBATION_WINDOW_TICKS {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(!weak, "tick {tick}: a returned link needs traffic first");
+        }
+        // ... and is judged like any other link afterwards.
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(weak, "a link that stays empty is still weak");
+        assert_eq!(reason, WeakReason::LowShare);
+    }
+
+    #[test]
+    fn a_weak_link_gains_no_re_test_from_a_stall() {
+        // A narrow link stalls often. If each stall reopened the window it
+        // would draw a full share of payload again and again.
+        let mut conns = starved_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+
+        conns[1].stall_gated = true;
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+        conns[1].stall_gated = false;
+        for tick in 2..PROBATION_INTERVAL_TICKS {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(weak, "tick {tick}: the interval must keep running");
+        }
+        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        assert!(!weak, "and the regular re-test comes on time");
+    }
+
+    #[test]
+    fn a_late_link_stays_weak_through_a_stall() {
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        set_rtt(&mut conns[1], 3000.0);
+        conns[1].stall_gated = true;
+        for _ in 1..WEAK_SUSTAIN_TICKS {
+            filter.classify(&conns, 0);
+        }
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(weak, "a late link must not come back as healthy");
+        assert_eq!(reason, WeakReason::HighRtt);
+        conns[1].stall_gated = false;
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+    }
+
+    /// Alternate one gated tick with `free` ungated ones and count the
+    /// ungated ticks until the pair's second link is found weak.
+    fn ticks_until_judged(
+        filter: &mut WeakLinkFilter,
+        conns: &mut smallvec::SmallVec<SrtlaConnection, 4>,
+        free: u32,
+    ) -> Option<u32> {
+        let id = conns[1].conn_id;
+        let mut ungated = 0;
+        for _ in 0..PROBATION_INTERVAL_TICKS {
+            conns[1].stall_gated = true;
+            filter.classify(conns, 0);
+            conns[1].stall_gated = false;
+            for _ in 0..free {
+                let (weak, _) = verdict(&filter.classify(conns, 0), id);
+                if weak {
+                    return Some(ungated);
+                }
+                ungated += 1;
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_link_that_keeps_stalling_is_judged_all_the_same() {
+        // Every answer from the link lifts a silence pull, so a poor link can
+        // go in and out of the gate for minutes. A full window each time would
+        // keep it on unique payload without ever looking at its share.
+        for free in 1..=PROBATION_WINDOW_TICKS + 1 {
+            let mut conns = sharing_pair();
+            let mut filter = settled_filter(&conns);
+            filter.classify(&conns, 0);
+            conns[1].bitrate.current_bitrate_bps = 10_000.0;
+            let judged = ticks_until_judged(&mut filter, &mut conns, free);
+            assert!(
+                judged.is_some_and(|ticks| ticks <= UNJUDGED_MAX_TICKS),
+                "{free} free ticks per stall: judged after {judged:?}"
+            );
+        }
+    }
+
+    /// Run the stall gate for a pair whose second link has a backlog and was
+    /// last heard `silent_ms` ago.
+    fn silence(conns: &mut smallvec::SmallVec<SrtlaConnection, 4>, silent_ms: u64) {
+        let now = now_ms();
+        conns[0].last_received = Some(now);
+        conns[1].in_flight_packets = 1_000;
+        conns[1].last_received = Some(now - silent_ms);
+        apply_stall_gate(conns, now, &ConfigSnapshot::default());
+    }
+
+    #[test]
+    fn a_link_that_returns_only_between_two_ticks_is_judged_as_well() {
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        let judged = (1..=2 * UNJUDGED_MAX_TICKS).find(|_| {
+            silence(&mut conns, 0);
+            assert!(!conns[1].stall_gated, "an answer ends the pull at once");
+            silence(&mut conns, 1_000);
+            assert!(conns[1].stall_gated);
+            verdict(&filter.classify(&conns, 0), id).0
+        });
+        // The first stall ends a healthy tick and costs nothing.
+        assert_eq!(judged, Some(UNJUDGED_MAX_TICKS + 1));
+    }
+
+    #[test]
+    fn a_stall_without_a_return_keeps_the_whole_window() {
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        for _ in 0..4 * UNJUDGED_MAX_TICKS {
+            silence(&mut conns, 1_000);
+            assert!(conns[1].stall_gated);
+            assert!(!verdict(&filter.classify(&conns, 0), id).0);
+        }
+        silence(&mut conns, 0);
+        for _ in 0..PROBATION_WINDOW_TICKS {
+            assert!(!verdict(&filter.classify(&conns, 0), id).0);
+        }
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+    }
+
+    #[test]
+    fn answers_during_the_rejoin_dwell_spend_nothing_of_the_window() {
+        // The latch keeps the gate closed while keepalive answers end one
+        // silence pull after the other. The link carries no payload meanwhile.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        conns[1].stall_latched_since_ms = 1;
+        for tick in 1..=4 * u64::from(UNJUDGED_MAX_TICKS) {
+            silence(&mut conns, 0);
+            assert!(conns[1].stall_gated && !conns[1].silence_pulled);
+            silence(&mut conns, 1_000);
+            assert!(conns[1].stall_gated);
+            assert_eq!(conns[1].silence_pulls(), tick);
+            assert!(!verdict(&filter.classify(&conns, 0), id).0, "tick {tick}");
+        }
+        conns[1].clear_stall_latch();
+        silence(&mut conns, 0);
+        assert!(!conns[1].stall_gated);
+        for tick in 0..PROBATION_WINDOW_TICKS {
+            assert!(!verdict(&filter.classify(&conns, 0), id).0, "tick {tick}");
+        }
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+    }
+
+    #[test]
+    fn a_link_that_was_alone_starts_with_a_whole_window() {
+        let mut conns = sharing_pair();
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        for _ in 0..2 {
+            conns[1].stall_gated = true;
+            filter.classify(&conns, 0);
+            conns[1].stall_gated = false;
+            for _ in 0..PROBATION_WINDOW_TICKS {
+                filter.classify(&conns, 0);
+            }
+        }
+        // Nothing is judged without a second link.
+        let other = conns.remove(0);
+        filter.classify(&conns, 0);
+        conns.insert(0, other);
+        assert_eq!(
+            ticks_until_judged(&mut filter, &mut conns, PROBATION_WINDOW_TICKS + 1),
+            Some(PROBATION_WINDOW_TICKS)
+        );
+    }
+
+    #[test]
+    fn a_second_stall_soon_after_the_first_leaves_a_whole_window() {
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        for free in [1, PROBATION_WINDOW_TICKS] {
+            conns[1].stall_gated = true;
+            filter.classify(&conns, 0);
+            conns[1].stall_gated = false;
+            for tick in 0..free {
+                let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+                assert!(!weak, "tick {tick} of {free}");
+            }
+        }
+        // The share is back in time, and the next stall starts afresh.
+        conns[1].bitrate.current_bitrate_bps = conns[0].bitrate.current_bitrate_bps;
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+        conns[1].bitrate.current_bitrate_bps = 10_000.0;
+        assert_eq!(
+            ticks_until_judged(&mut filter, &mut conns, PROBATION_WINDOW_TICKS + 1),
+            Some(PROBATION_WINDOW_TICKS)
+        );
+    }
+
+    #[test]
+    fn a_stall_adds_nothing_to_a_regular_re_test() {
+        let mut conns = starved_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        while verdict(&filter.classify(&conns, 0), id).0 {}
+        // That was the first tick of the window.
+        assert_eq!(
+            ticks_until_judged(&mut filter, &mut conns, 1),
+            Some(PROBATION_WINDOW_TICKS - 1)
+        );
+
+        // The same for the re-test of a link that stopped being late.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        queue_up_and_drain(&mut filter, &mut conns);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+        assert_eq!(
+            ticks_until_judged(&mut filter, &mut conns, 1),
+            Some(PROBATION_WINDOW_TICKS - 1)
+        );
+    }
+
+    /// Make the pair's second link late until the delay verdict stands, then
+    /// let its queue drain. It is left with next to no payload, as the delay
+    /// gate leaves it.
+    fn queue_up_and_drain(
+        filter: &mut WeakLinkFilter,
+        conns: &mut smallvec::SmallVec<SrtlaConnection, 4>,
+    ) {
+        let id = conns[1].conn_id;
+        set_rtt(&mut conns[1], 3000.0);
+        for _ in 1..WEAK_SUSTAIN_TICKS {
+            filter.classify(conns, 0);
+        }
+        let (weak, reason) = verdict(&filter.classify(conns, 0), id);
+        assert!(weak, "precondition: the link is held out for being late");
+        assert_eq!(reason, WeakReason::HighRtt);
+        conns[1].bitrate.current_bitrate_bps = 0.0;
+        for _ in 0..4 {
+            set_rtt(&mut conns[1], 50.0);
+        }
+    }
+
+    #[test]
+    fn a_link_that_stops_being_late_is_re_tested_at_once() {
+        // It carried everything while its sibling was interrupted and queued
+        // up for that. Its empty share afterwards is the delay gate's doing.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        queue_up_and_drain(&mut filter, &mut conns);
+
+        for tick in 0..PROBATION_WINDOW_TICKS {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(!weak, "tick {tick}: a drained link needs traffic first");
+        }
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(weak, "a link that stays empty is still weak");
+        assert_eq!(reason, WeakReason::NoTraffic);
+    }
+
+    #[test]
+    fn a_link_that_keeps_going_late_waits_out_the_interval() {
+        // Every window puts unique payload on the link. One that queues up
+        // each time must not get them faster than any other weak link.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        filter.classify(&conns, 0);
+        queue_up_and_drain(&mut filter, &mut conns);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+
+        // The re-test goes badly. The next one is due an interval later, and
+        // that interval is the doubled one.
+        queue_up_and_drain(&mut filter, &mut conns);
+        for tick in 0..PROBATION_INTERVAL_TICKS + 2 {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(weak, "tick {tick}: the second re-test came too early");
+        }
+        // Going late and draining once more doesn't shorten the wait.
+        queue_up_and_drain(&mut filter, &mut conns);
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+    }
+
+    /// Let the pair's second link register, with nothing sent so far.
+    fn register(conns: &mut smallvec::SmallVec<SrtlaConnection, 4>) {
+        conns[1].connected = false;
+        conns[1].bitrate.current_bitrate_bps = 0.0;
+        conns[1].on_registered(60_000);
+    }
+
+    #[test]
+    fn a_stall_right_after_registering_leaves_a_whole_window() {
+        // A path that has just come back often stutters once more.
+        for before in 0..=PROBATION_WINDOW_TICKS {
+            let mut conns = sharing_pair();
+            let id = conns[1].conn_id;
+            let mut filter = settled_filter(&conns);
+            register(&mut conns);
+            for _ in 0..before {
+                assert!(!verdict(&filter.classify(&conns, 0), id).0);
+            }
+            conns[1].stall_gated = true;
+            for _ in 0..PROBATION_INTERVAL_TICKS {
+                assert!(!verdict(&filter.classify(&conns, 0), id).0);
+            }
+            conns[1].stall_gated = false;
+            for tick in 0..PROBATION_WINDOW_TICKS {
+                let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+                assert!(!weak, "stalled after {before}, tick {tick}");
+            }
+            assert!(verdict(&filter.classify(&conns, 0), id).0);
+        }
+    }
+
+    #[test]
+    fn a_new_link_that_keeps_stalling_is_judged_all_the_same() {
+        for free in 1..=PROBATION_WINDOW_TICKS + 1 {
+            let mut conns = sharing_pair();
+            let mut filter = settled_filter(&conns);
+            register(&mut conns);
+            let judged = ticks_until_judged(&mut filter, &mut conns, free);
+            assert!(
+                judged.is_some_and(|ticks| ticks <= UNJUDGED_MAX_TICKS),
+                "{free} free ticks per stall: judged after {judged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_link_that_stops_being_late_is_re_tested_at_once() {
+        // After a full outage every link registers or starts over, and the
+        // backlog makes one of them late straight away. The window it started
+        // in must not cost it the re-test it gets when the queue is gone.
+        for before in 0..=PROBATION_WINDOW_TICKS {
+            let mut conns = sharing_pair();
+            let id = conns[1].conn_id;
+            let mut filter = settled_filter(&conns);
+            register(&mut conns);
+            for _ in 0..before {
+                filter.classify(&conns, 0);
+            }
+            queue_up_and_drain(&mut filter, &mut conns);
+            for tick in 0..PROBATION_WINDOW_TICKS {
+                let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+                assert!(!weak, "late after {before}, tick {tick}");
+            }
+            assert!(verdict(&filter.classify(&conns, 0), id).0);
+
+            // That was a re-test, so the next one waits out the interval.
+            queue_up_and_drain(&mut filter, &mut conns);
+            for tick in 0..PROBATION_INTERVAL_TICKS {
+                let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+                assert!(weak, "late after {before}: re-tested again at {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stall_before_the_first_verdict_keeps_the_link_new() {
+        // The window is used up, but the gate closes before the share was
+        // judged. The one that follows still isn't a re-test.
+        for before in 0..=PROBATION_WINDOW_TICKS {
+            let mut conns = sharing_pair();
+            let id = conns[1].conn_id;
+            let mut filter = settled_filter(&conns);
+            register(&mut conns);
+            for _ in 0..before {
+                filter.classify(&conns, 0);
+            }
+            conns[1].stall_gated = true;
+            filter.classify(&conns, 0);
+            conns[1].stall_gated = false;
+            filter.classify(&conns, 0);
+            queue_up_and_drain(&mut filter, &mut conns);
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(!weak, "stalled after {before}");
+        }
+    }
+
+    #[test]
+    fn a_window_after_the_first_verdict_counts_as_a_re_test() {
+        // Only the window a link registers into is free. One it gets for a
+        // stall later on spaces the re-tests like any other.
+        let mut conns = sharing_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+        conns[1].stall_gated = true;
+        filter.classify(&conns, 0);
+        conns[1].stall_gated = false;
+        for _ in 0..PROBATION_WINDOW_TICKS {
+            filter.classify(&conns, 0);
+        }
+        queue_up_and_drain(&mut filter, &mut conns);
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
     }
 
     #[test]
