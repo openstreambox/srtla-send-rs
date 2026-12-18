@@ -57,6 +57,68 @@ pub const STALL_UNPROVEN_FEEDBACK_RTT_MULT: u64 = 2;
 /// measured round trip.
 pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 
+/// Unproven payload packets that, with total inbound silence, make a link a
+/// silence-pull candidate: one receiver ACK interval, the oldest of them past
+/// its feedback time (see [`STALL_UNPROVEN_FEEDBACK_RTT_MULT`]).
+///
+/// A healthy link is never silent while the bond streams: the receiver sends
+/// every SRT ACK down every registered link, ten or more a second, besides the
+/// keepalive echo. So a link that heard nothing for the silence window while it
+/// owed an ACK for a full batch has lost its path both ways, and the pull that
+/// follows clears on its next inbound byte. With the stall threshold
+/// ([`STALL_MIN_UNPROVEN_SENDS`]) here instead, a link carrying 50 packets/s
+/// took a second to pull after a silent cut, and a quiet one longer.
+pub const SILENCE_PULL_MIN_UNPROVEN_SENDS: u32 = RECEIVER_ACK_INTERVAL_PACKETS;
+
+/// SRT ACKs the other links must have received since a link last heard
+/// anything before its silence counts as a lost path on its own (see
+/// `SrtlaConnection::acks_missed`). The receiver sends every SRT ACK down every
+/// link, so a working link gets its copy within the difference in path delay,
+/// a few ACK intervals at most; an encoder pause, or a receiver holding its
+/// cumulative ACK for a lost packet, sends no SRT ACK to anyone and counts for
+/// nothing.
+pub const MISSED_ACKS_MIN: u64 = 5;
+
+/// SRT ACKs a link must have heard within [`ACK_STREAM_WINDOW_MS`] to count
+/// as hearing the receiver's ACK stream (see
+/// `SrtlaConnection::hears_ack_stream`). The receivers in use (BELABOX
+/// `srtla_rec`, irlserver/srtla, OpenIRL/srtla, CeraLive's srtla) send every
+/// SRT ACK down every link of the group, and an SRT receiver acknowledges
+/// every 10 ms while media flows, so a working link hears dozens a second.
+pub const ACK_STREAM_MIN_ACKS: usize = 5;
+
+/// Window (ms) the last [`ACK_STREAM_MIN_ACKS`] SRT ACKs must fall within.
+pub const ACK_STREAM_WINDOW_MS: u64 = 1_000;
+
+/// Largest gap (ms) between a link's last SRT ACK and its last inbound packet
+/// for the ACK-stream evidence to describe the time just before its silence:
+/// a keepalive echo shortly after the last ACK does not hide it, while a link
+/// that has lived on echoes for longer than this (it no longer gets the
+/// receiver's ACKs) does not qualify.
+pub const ACK_STREAM_MAX_GAP_MS: u64 = 500;
+
+/// Spacing (ms) of the extra keepalives a latched link sends on inbound
+/// traffic while it still hears the receiver (see
+/// `SrtlaConnection::wants_wake_keepalive`): four 38-byte frames a second on a
+/// link that carries no payload.
+pub const LATCHED_KEEPALIVE_SPACING_MS: u64 = 250;
+
+/// Unproven payload packets that make a link a proof-pull candidate while it
+/// still hears traffic: the latch's own count ([`STALL_MIN_UNPROVEN_SENDS`],
+/// five receiver ACK intervals) past its feedback time, with no SRTLA ACK and
+/// no keepalive echo, but without the latch's time floor.
+///
+/// This is the one-way case the silence pull cannot see: the uplink is dead,
+/// but the receiver still sends SRT ACKs down the link until its own timeout.
+/// At field rates the count fills in a few hundred ms, where the latch waits
+/// out [`STALL_UNPROVEN_STALE_FLOOR_MS`]; at low rates it takes as long as the
+/// floor anyway. The pull is transient and lifts on the link's next delivery
+/// proof, so a path that only queued for a moment is back as soon as its ACKs
+/// arrive. A live link needs five ACKs in a row lost to trip it: three, tried
+/// first, held a link with 5 to 10 % loss each way out every few seconds at
+/// 400 packets/s in the dead-link simulation.
+pub const PROOF_PULL_MIN_UNPROVEN_SENDS: u32 = STALL_MIN_UNPROVEN_SENDS;
+
 /// Ceiling (ms) on the delivery-proof staleness window under
 /// `stall_deselect`. The effective window is RTT-adaptive —
 /// `clamp(STALL_STALE_RTT_MULT x smoothed RTT, STALL_STALE_FLOOR_MS, this)` —
@@ -96,6 +158,19 @@ pub const STALL_REJOIN_PROOF_FLOOR_MS: u64 = srtla_protocol::IDLE_TIME * 1000 + 
 /// cannot flap back in and re-glitch the stream.
 pub const STALL_REJOIN_DWELL_MULT: u64 = 2;
 
+/// Rejoin dwell, as a multiple of the staleness window judged on the path RTT
+/// (`SrtlaConnection::path_stale_ms`), for a latch that grew out of a silence
+/// or proof pull: the path delivered nothing at all (silent, or hearing the
+/// receiver without any delivery proof) rather than too little. Such a link
+/// comes back proving delivery at once: its wake keepalive echoes one round
+/// trip after the cut heals, and later keepalives keep the proof fresh, which
+/// must be renewed during the dwell. One window of sustained proof is enough
+/// to tell a healed cut from a flicker, and a failed rejoin still doubles the
+/// next wait (see [`crate::connection::stall_rejoin_backoff_next`]). The
+/// marginal links the full dwell exists for go stale under load, not silent,
+/// and keep [`STALL_REJOIN_DWELL_MULT`].
+pub const STALL_REJOIN_MUTE_DWELL_MULT: u64 = 1;
+
 /// Ceiling on the rejoin-dwell backoff multiplier (see
 /// [`crate::connection::stall_rejoin_backoff_next`]). At the floor staleness
 /// window this caps the wait between retries at ~32s: long enough that a
@@ -112,11 +187,13 @@ pub const STALL_REJOIN_BACKOFF_MAX: u32 = 16;
 /// not the backed-off one, so the bar to clear does not rise with the penalty.
 pub const STALL_REJOIN_PROBATION_MULT: u64 = STALL_REJOIN_DWELL_MULT + 1;
 
-/// Size at which the outstanding-probe log starts expiring entries. A probe is
-/// only removed by its own SRTLA ACK, which may never arrive, so the log needs
-/// a bound. Well above the number a link can have outstanding at the 1-in-N
-/// probe rate even at a multi-second RTT.
-pub const PROBE_LOG_SOFT_CAP: usize = 128;
+/// Minimum interval between duplicates sent to a freshly registered link.
+pub(crate) const PROBATION_PROBE_INTERVAL_MS: u64 = 20;
+
+/// Start sweeping only after the log can hold the full age window at the
+/// probation probe rate, including both endpoints of the retained interval.
+pub const PROBE_LOG_SOFT_CAP: usize =
+    (PROBE_LOG_MAX_AGE_MS / PROBATION_PROBE_INTERVAL_MS) as usize + 2;
 
 /// Age at which an unanswered probe is dropped from that log. Matches the
 /// longest round trip the RTT estimator will accept: past it, no arriving ACK

@@ -31,12 +31,17 @@ pub fn create_test_conn_io() -> ConnIo {
 /// shared IP would collapse every test connection into a single key, so the
 /// spec has to track the connection it belongs to.
 pub fn create_test_conn_io_for(source_ip: IpAddr) -> ConnIo {
+    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+    create_test_conn_io_to(source_ip, remote)
+}
+
+/// Same, but sending to `remote`, for tests that read what the link carried.
+pub fn create_test_conn_io_to(source_ip: IpAddr, remote: SocketAddr) -> ConnIo {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket
         .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
         .unwrap();
     socket.set_nonblocking(true).unwrap();
-    let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
     ConnIo::unmapped(
         Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
         Arc::new(SourceIpBinder),

@@ -126,6 +126,7 @@ pub(crate) fn apply_link_feedback(
     // arrived on, so these entries are arrival reports and delivery proof for
     // the arrival link, whatever the sender's packet logs still hold.
     connections[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), current_time_ms);
+    connections[idx].note_original_arrivals(&incoming.srtla_ack_numbers, current_time_ms);
 
     for srtla_ack in incoming.srtla_ack_numbers.iter() {
         // Match the arrival link's packet log FIRST. The receiver sends an
@@ -140,6 +141,15 @@ pub(crate) fn apply_link_feedback(
         // RTT sample or window growth from it (`handle_srtla_ack_foreign`).
         let found_on_arrival =
             connections[idx].handle_srtla_ack_specific(*srtla_ack as i32, classic, current_time_ms);
+        // Probation ends on an ACK for something this socket sent. A faster
+        // sibling can prune this link's packet with a cumulative SRT ACK before
+        // its own SRTLA ACK arrives; the sequence tracker still names the
+        // owner. An ACK that matches neither admits nothing.
+        if found_on_arrival
+            || seq_tracker.get(*srtla_ack, current_time_ms) == Some(connections[idx].conn_id)
+        {
+            connections[idx].note_uplink_delivery(current_time_ms);
+        }
         if !found_on_arrival {
             for (i, c) in connections.iter_mut().enumerate() {
                 if i == idx {
@@ -312,6 +322,15 @@ pub(crate) async fn handle_uplink_packet_at(
                         connections[idx].label
                     );
                 }
+                if let Some(ka) = incoming.keepalive_send.take()
+                    && let Some(io) = conn_io.get(&connections[idx].conn_id)
+                    && let Err(e) = io.send_control_padded(&ka).await
+                {
+                    debug!(
+                        "{}: failed to send the wake keepalive: {e}",
+                        connections[idx].label
+                    );
+                }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on
                 // the shared config where the next `ConfigSnapshot` picks it up
@@ -444,17 +463,28 @@ pub(crate) fn note_srt_session_start(
     true
 }
 
-/// Pick the link for one packet from the local SRT client: normal
-/// selection, then the best-path override for must-land traffic
-/// (`must_land`: a data packet inside a keyframe window, or an SRT
-/// retransmit).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacketPriority {
+    Normal,
+    Keyframe,
+    Retransmit,
+}
+
+pub(crate) struct PacketPath {
+    pub(crate) index: usize,
+    pub(crate) preferred_index: usize,
+}
+
+/// Pick a link for a packet from the local SRT client. Priority traffic can
+/// prefer a higher-quality path, and repairs also require recent delivery
+/// proof when another eligible path has it.
 pub(crate) fn choose_link(
     connections: &mut [SrtlaConnection],
     last_selected_idx: Option<usize>,
     now_ms: u64,
     config_snap: &ConfigSnapshot,
-    must_land: bool,
-) -> Option<usize> {
+    priority: PacketPriority,
+) -> Option<PacketPath> {
     let mut sel_idx = select_connection_idx(connections, last_selected_idx, now_ms, config_snap);
 
     // Best-path override for must-land traffic. Two triggers share it:
@@ -481,7 +511,7 @@ pub(crate) fn choose_link(
     // when one path is actually better. Otherwise these packets are
     // scheduled like any other (window / in-flight, times the link
     // weight).
-    if must_land
+    if priority != PacketPriority::Normal
         && let Some(best_idx) = srtla_core::priority::select_best_path_override_idx(
             connections,
             now_ms,
@@ -496,7 +526,21 @@ pub(crate) fn choose_link(
         );
         sel_idx = Some(best_idx);
     }
-    sel_idx
+    sel_idx.map(|preferred_index| {
+        let index = if priority == PacketPriority::Retransmit {
+            srtla_core::priority::prefer_recent_retransmit_path(
+                connections,
+                preferred_index,
+                now_ms,
+            )
+        } else {
+            preferred_index
+        };
+        PacketPath {
+            index,
+            preferred_index,
+        }
+    })
 }
 
 /// Handle one incoming local SRT datagram using the caller's batch timestamp
@@ -567,17 +611,24 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let sel_idx = choose_link(
+    let priority = match seq {
+        Some(_) if srtla_protocol::SrtData::is_retransmit(pkt) => PacketPriority::Retransmit,
+        Some(_) if critical_window.is_critical_now(packet_time_ms) => PacketPriority::Keyframe,
+        _ => PacketPriority::Normal,
+    };
+    let path = choose_link(
         connections,
         *last_selected_idx,
         packet_time_ms,
         config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
+        priority,
     );
 
-    if let Some(sel_idx) = sel_idx {
+    if let Some(PacketPath {
+        index: sel_idx,
+        preferred_index,
+    }) = path
+    {
         if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
             log_event(event, src);
         }
@@ -592,6 +643,9 @@ pub async fn handle_srt_datagram(
             packet_time_ms,
         )
         .await;
+        // A freshness redirect is local to this repair. Carrying its choice
+        // into enhanced hysteresis would also steer the following originals.
+        *last_selected_idx = Some(preferred_index);
         if let Some(probe_seq) = seq {
             send_stall_probes(
                 sel_idx,
@@ -606,6 +660,63 @@ pub async fn handle_srt_datagram(
         }
     } else if let Some(event) = no_link_log.on_dropped(packet_time_ms) {
         log_event(event, src);
+    }
+}
+
+/// The forwarding path of the send loop for one local SRT client, for tests
+/// that must route through the shell itself rather than a mirrored copy.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ForwardingPath {
+    client_pin: ClientPin,
+    no_link_log: NoLinkLog,
+    last_session_isn: Option<u32>,
+    critical_window: srtla_core::priority::CriticalWindow,
+}
+
+#[cfg(test)]
+impl ForwardingPath {
+    /// Forward `pkt` as the send loop does once registration is complete.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward(
+        &mut self,
+        pkt: &[u8],
+        src: SocketAddr,
+        connections: &mut [SrtlaConnection],
+        conn_io: &mut ConnIoMap,
+        last_selected_idx: &mut Option<usize>,
+        seq_tracker: &mut SequenceTracker,
+        config_snap: &ConfigSnapshot,
+        packet_time_ms: u64,
+    ) {
+        handle_srt_datagram(
+            pkt,
+            src,
+            connections,
+            conn_io,
+            last_selected_idx,
+            seq_tracker,
+            &mut self.client_pin,
+            &mut self.no_link_log,
+            &mut self.last_session_isn,
+            true,
+            config_snap,
+            &self.critical_window,
+            packet_time_ms,
+        )
+        .await;
+    }
+
+    /// Flush one link's batch as the send loop's periodic flush does, at the
+    /// caller's clock.
+    pub(crate) async fn flush(
+        &mut self,
+        conn: &mut SrtlaConnection,
+        io: &mut ConnIo,
+        seq_tracker: &mut SequenceTracker,
+        now: u64,
+    ) {
+        flush_connection(conn, io, seq_tracker, "periodic batch flush", now).await;
     }
 }
 
@@ -1133,6 +1244,137 @@ mod tests {
         pkt[..4].copy_from_slice(&seq.to_be_bytes());
         pkt[16..].copy_from_slice(b"payload!");
         pkt
+    }
+
+    #[tokio::test]
+    async fn retransmits_prefer_recent_delivery_over_a_larger_window() {
+        use srtla_core::mode::SchedulingMode;
+
+        let now = srtla_core::utils::now_ms();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let mut connections = crate::test_helpers::create_test_connections(2).await;
+            for conn in &mut connections {
+                conn.last_received = Some(now);
+            }
+            // Both links still hear the receiver, but only link 1 has recent
+            // proof that its own outbound traffic is getting through.
+            connections[0].window = 60_000;
+            connections[0].note_srtla_ack_arrival(10, now - 800);
+            connections[1].note_srtla_ack_arrival(10, now - 50);
+            connections[1].cc_target_bps = 200_000;
+            connections[1].in_flight_packets = 6;
+            assert!(srtla_core::selection::enhanced::in_flight_cap_exceeded(
+                &connections[1]
+            ));
+            let config = ConfigSnapshot {
+                mode,
+                ..ConfigSnapshot::default()
+            };
+
+            assert_eq!(
+                choose_link(&mut connections, None, now, &config, PacketPriority::Normal)
+                    .map(|path| path.index),
+                Some(0)
+            );
+            assert_eq!(
+                choose_link(
+                    &mut connections,
+                    None,
+                    now,
+                    &config,
+                    PacketPriority::Retransmit
+                )
+                .map(|path| (path.index, path.preferred_index)),
+                Some((1, 0)),
+                "{mode:?}: a retransmit should use the delivering link even when it is capped"
+            );
+
+            assert_eq!(
+                choose_link(
+                    &mut connections,
+                    None,
+                    now + 400,
+                    &config,
+                    PacketPriority::Retransmit
+                )
+                .map(|path| path.index),
+                Some(1),
+                "{mode:?}: when both links are stale, use the freshest proof"
+            );
+
+            connections[0].note_srtla_ack_arrival(10, now + 150);
+            connections[1].note_srtla_ack_arrival(10, now + 400);
+            for (at, expected) in [(now + 500, 0), (now + 501, 1)] {
+                assert_eq!(
+                    choose_link(
+                        &mut connections,
+                        None,
+                        at,
+                        &config,
+                        PacketPriority::Retransmit
+                    )
+                    .map(|path| path.index),
+                    Some(expected),
+                    "{mode:?}: keep the preferred path through the 350 ms limit"
+                );
+            }
+
+            connections[1].connected = false;
+            assert_eq!(
+                choose_link(
+                    &mut connections,
+                    None,
+                    now + 501,
+                    &config,
+                    PacketPriority::Retransmit
+                )
+                .map(|path| path.index),
+                Some(0),
+                "{mode:?}: keep using the remaining link even when its proof is old"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retransmit_redirect_preserves_the_next_packets_preference() {
+        let mut connections = crate::test_helpers::create_test_connections(2).await;
+        let mut conn_io = crate::test_helpers::create_test_conn_io_map(&connections);
+        let mut tracker = SequenceTracker::new();
+        let mut path = ForwardingPath::default();
+        let mut last_selected = Some(0);
+        let now = srtla_core::utils::now_ms();
+        let config = ConfigSnapshot::default();
+
+        connections[0].window = 60_000;
+        connections[0].note_srtla_ack_arrival(10, now - 800);
+        connections[1].note_srtla_ack_arrival(10, now - 50);
+        let ack = SrtlaIncoming {
+            ack_numbers: smallvec::smallvec![12],
+            read_any: true,
+            ..Default::default()
+        };
+        for idx in 0..connections.len() {
+            connections[idx].last_received = Some(now);
+            apply_link_feedback(idx, &mut connections, &tracker, false, &ack, now);
+        }
+
+        let seq = 12;
+        let mut repair = data_packet(seq);
+        srtla_protocol::SrtData::set_retransmit(&mut repair);
+        path.forward(
+            &repair,
+            "127.0.0.1:9".parse().unwrap(),
+            &mut connections,
+            &mut conn_io,
+            &mut last_selected,
+            &mut tracker,
+            &config,
+            now,
+        )
+        .await;
+
+        assert_eq!(tracker.get(seq, now), Some(connections[1].conn_id));
+        assert_eq!(last_selected, Some(0));
     }
 
     /// A packet waiting on a quieter link was routed before the packets that

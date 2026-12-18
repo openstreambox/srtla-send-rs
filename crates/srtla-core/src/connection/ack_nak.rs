@@ -313,6 +313,10 @@ impl SrtlaConnection {
     /// congestion window, RTT and phase stay, because they describe the link,
     /// not the session.
     pub fn reset_srt_session(&mut self) {
+        // A new SRT session numbers its packets from a new start, which can
+        // land behind what the delivery ledger still holds from the old one;
+        // the report starts a new incarnation rather than mixing the two.
+        self.delivery.begin_incarnation();
         self.highest_acked_seq = NO_ACK_YET;
         self.packet_log.clear();
         self.probe_log.clear();
