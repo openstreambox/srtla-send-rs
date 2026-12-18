@@ -551,7 +551,8 @@ pub async fn run_sender_with_receiver(
     }
 
     // Joins every added socket that is not registered yet, including the
-    // replacements that did not win a handoff.
+    // replacements that did not win a handoff. With no answering link left,
+    // each addition sends one REG2 at once instead of waiting out its grace.
     #[cfg(unix)]
     macro_rules! commit_mapped_reload {
         ($plan:expr, $staged:expr, $update:expr) => {{
@@ -561,11 +562,16 @@ pub async fn run_sender_with_receiver(
                 .map(|(conn, _)| conn.conn_id)
                 .collect();
             commit_reload!($plan, $staged, Some($update));
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
+            let authority = (link_source.adopted_order(), rehome.rehome_count(), &reg);
+            reload_join =
+                reload_join::ReloadJoin::start(&added, (&connections, &conn_io), authority)
+                    .or_else(|| {
+                        reload_join::ReloadJoin::start_dead_group(
+                            &added,
+                            (&connections, &conn_io),
+                            authority,
+                        )
+                    });
         }};
     }
 

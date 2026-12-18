@@ -74,6 +74,10 @@ pub struct SrtlaRegistrationManager {
     /// an already-established, forwarding uplink.
     connected_snapshot: SmallVec<u64, 4>,
     out_of_phase: OutOfPhaseCounters,
+    /// The receiver has answered REG3 to the current `srtla_id`, so a REG2
+    /// with it joins an existing group. Cleared when a re-home discards the
+    /// receiver-issued half, and when an accepted REG2 replaces the full id.
+    group_admitted: bool,
 }
 
 impl Default for SrtlaRegistrationManager {
@@ -101,6 +105,7 @@ impl SrtlaRegistrationManager {
             awaiting_reg3: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
             out_of_phase: OutOfPhaseCounters::default(),
+            group_admitted: false,
         }
     }
 
@@ -142,6 +147,7 @@ impl SrtlaRegistrationManager {
         self.reg1_next_send_at_ms = 0;
         self.awaiting_reg3.clear();
         self.connected_snapshot.clear();
+        self.group_admitted = false;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -381,7 +387,12 @@ impl SrtlaRegistrationManager {
                 return;
             }
             // server returns full id starting at byte 2
-            self.srtla_id.copy_from_slice(&buf[2..2 + SRTLA_ID_LEN]);
+            let id = &buf[2..2 + SRTLA_ID_LEN];
+            if self.srtla_id[..] != *id {
+                // A new group: the receiver has not answered REG3 to this id yet.
+                self.group_admitted = false;
+            }
+            self.srtla_id.copy_from_slice(id);
             debug!(
                 "REG2 from uplink {:x} accepted; broadcasting to peers",
                 conn_id
@@ -419,6 +430,7 @@ impl SrtlaRegistrationManager {
         }
         self.revoke_reg3_grant(conn_id);
         self.has_connected = true;
+        self.group_admitted = true;
         true
     }
 
@@ -537,6 +549,12 @@ impl SrtlaRegistrationManager {
     /// A group start or its broadcast still owns the registration sends.
     pub fn group_registration_in_progress(&self) -> bool {
         self.pending_reg2_conn.is_some() || self.broadcast_reg2_pending
+    }
+
+    /// A REG2 with the current id would join a group the receiver has already
+    /// admitted, and no group start owns the registration sends.
+    pub fn group_joinable(&self) -> bool {
+        self.group_admitted && !self.group_registration_in_progress()
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
@@ -690,5 +708,46 @@ mod tests {
         assert_eq!(reg.pending_timeout_at_ms, 0);
         assert!(!reg.awaiting_reg3.contains(&7));
         assert!(reg.awaiting_reg3.contains(&8));
+    }
+
+    #[test]
+    fn a_new_group_id_is_not_joinable_before_its_reg3() {
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let reg2_with = |reg: &SrtlaRegistrationManager, tail: u8| {
+            let mut id = *reg.srtla_id();
+            id[SRTLA_ID_LEN / 2..].fill(tail);
+            RegPacket::reg2(&id)
+        };
+        let mut reg = SrtlaRegistrationManager::new();
+        let _ = reg.build_reg1_for(7, 1_000);
+        let first = reg2_with(&reg, 0xa5);
+        reg.process_registration_packet(7, &first, 1_100);
+        let _ = reg.reg_driver_pending_sends(&[], 1_200);
+        assert!(!reg.group_joinable(), "no REG3 for the first group yet");
+        reg.arm_reg3_grant(7);
+        assert!(reg.process_registration_packet(7, &reg3, 1_300).is_some());
+        assert!(reg.group_joinable());
+
+        // Every link lost, then a fresh REG1 exchange on the same receiver.
+        let _ = reg.build_reg1_for(7, 9_000);
+        assert!(!reg.group_joinable(), "a group start is in progress");
+        let same = reg2_with(&reg, 0xa5);
+        reg.process_registration_packet(7, &same, 9_100);
+        let _ = reg.reg_driver_pending_sends(&[], 9_200);
+        assert!(reg.group_joinable(), "the receiver kept the same group");
+
+        let _ = reg.build_reg1_for(7, 19_000);
+        let second = reg2_with(&reg, 0x5a);
+        reg.process_registration_packet(7, &second, 19_100);
+        // The broadcast clears the in-progress flag before any REG3 comes back.
+        let _ = reg.reg_driver_pending_sends(&[], 19_200);
+        assert!(!reg.group_registration_in_progress());
+        assert!(
+            !reg.group_joinable(),
+            "admission must not carry over to a new id"
+        );
+        reg.arm_reg3_grant(7);
+        assert!(reg.process_registration_packet(7, &reg3, 19_300).is_some());
+        assert!(reg.group_joinable());
     }
 }
