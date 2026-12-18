@@ -64,6 +64,11 @@ impl ReloadDns {
         self.latest = None;
     }
 
+    /// Whether a lookup for a reload is still running.
+    pub(super) fn in_flight(&self) -> bool {
+        self.latest.is_some()
+    }
+
     pub(super) fn start(
         &mut self,
         links: SmallVec<UplinkSpec, 4>,

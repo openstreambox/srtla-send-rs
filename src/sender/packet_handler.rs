@@ -4,7 +4,7 @@ use anyhow::Result;
 use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
-use srtla_core::selection::select_connection_idx;
+use srtla_core::selection::{select_connection_idx, select_original_connection_idx};
 use srtla_core::seq::srt_ack_last_acked;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -126,6 +126,7 @@ pub(crate) fn apply_link_feedback(
     // arrived on, so these entries are arrival reports and delivery proof for
     // the arrival link, whatever the sender's packet logs still hold.
     connections[idx].note_srtla_ack_arrival(incoming.srtla_ack_numbers.len(), current_time_ms);
+    connections[idx].note_original_arrivals(&incoming.srtla_ack_numbers, current_time_ms);
 
     for srtla_ack in incoming.srtla_ack_numbers.iter() {
         // Match the arrival link's packet log FIRST. The receiver sends an
@@ -140,6 +141,15 @@ pub(crate) fn apply_link_feedback(
         // RTT sample or window growth from it (`handle_srtla_ack_foreign`).
         let found_on_arrival =
             connections[idx].handle_srtla_ack_specific(*srtla_ack as i32, classic, current_time_ms);
+        // Probation ends on an ACK for something this socket sent. A faster
+        // sibling can prune this link's packet with a cumulative SRT ACK before
+        // its own SRTLA ACK arrives; the sequence tracker still names the
+        // owner. An ACK that matches neither admits nothing.
+        if found_on_arrival
+            || seq_tracker.get(*srtla_ack, current_time_ms) == Some(connections[idx].conn_id)
+        {
+            connections[idx].note_uplink_delivery(current_time_ms);
+        }
         if !found_on_arrival {
             for (i, c) in connections.iter_mut().enumerate() {
                 if i == idx {
@@ -237,7 +247,7 @@ pub async fn handle_uplink_packet(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
 ) {
@@ -268,7 +278,7 @@ pub(crate) async fn handle_uplink_packet_at(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
     now_ms: u64,
@@ -311,6 +321,38 @@ pub(crate) async fn handle_uplink_packet_at(
                         "{}: failed to send immediate REG1: {e}",
                         connections[idx].label
                     );
+                }
+                if let Some(ka) = incoming.keepalive_send.take()
+                    && let Some(io) = conn_io.get(&connections[idx].conn_id)
+                    && let Err(e) = io.send_control_padded(&ka).await
+                {
+                    debug!(
+                        "{}: failed to send the wake keepalive: {e}",
+                        connections[idx].label
+                    );
+                }
+                // The receiver no longer knows the group, so no uplink is
+                // registered any more. Each one starts over as it does after
+                // its connection timeout, and joins the group the REG1 above
+                // opens.
+                if incoming.group_lost {
+                    for conn in connections.iter_mut().filter(|conn| conn.connected) {
+                        recover_connection(conn, seq_tracker);
+                    }
+                }
+                // The receiver named the group: every uplink asks to join now,
+                // not at the next housekeeping tick.
+                if incoming.reg2_accepted {
+                    reg.update_active_connections(connections);
+                    if let Some(pkt) = reg.take_reg2_broadcast(connections) {
+                        for conn in connections.iter() {
+                            if let Some(io) = conn_io.get(&conn.conn_id)
+                                && let Err(e) = io.send_control_padded(&pkt).await
+                            {
+                                warn!("{}: failed to send REG2: {e}", conn.label);
+                            }
+                        }
+                    }
                 }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on
@@ -359,7 +401,7 @@ pub async fn drain_packet_queue(
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
-    seq_tracker: &SequenceTracker,
+    seq_tracker: &mut SequenceTracker,
     config_snap: &ConfigSnapshot,
     config: &DynamicConfig,
 ) {
@@ -428,14 +470,16 @@ pub(crate) fn note_srt_session_start(
     isn: u32,
     connections: &mut [SrtlaConnection],
     last_session_isn: &mut Option<u32>,
+    seq_tracker: &mut SequenceTracker,
 ) -> bool {
-    // A resent induction carries no data, so repeating the reset is harmless.
-    for conn in connections.iter_mut() {
-        conn.reset_srt_session();
-    }
     if *last_session_isn == Some(isn) {
         return false;
     }
+    for conn in connections.iter_mut() {
+        conn.reset_srt_session();
+    }
+    // ACK and sequence numbers belong to the same SRT session as queued and cached DATA.
+    *seq_tracker = SequenceTracker::new();
     *last_session_isn = Some(isn);
     info!(
         "encoder started a new SRT session (isn {isn}), resetting ACK state on {} links",
@@ -536,6 +580,7 @@ pub async fn handle_srt_datagram(
             return;
         }
         ClientVerdict::Accept { repinned: true } => {
+            *last_session_isn = None;
             info!(
                 previous = ?previous,
                 new = %src,
@@ -545,7 +590,7 @@ pub async fn handle_srt_datagram(
         ClientVerdict::Accept { repinned: false } => {}
     }
     if let Some(isn) = session_isn {
-        note_srt_session_start(isn, connections, last_session_isn);
+        note_srt_session_start(isn, connections, last_session_isn, seq_tracker);
     }
     let seq = srtla_protocol::SrtData::sequence_number(pkt);
     if !registration_complete {
@@ -567,15 +612,20 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let sel_idx = choose_link(
-        connections,
-        *last_selected_idx,
-        packet_time_ms,
-        config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
-    );
+    let must_land = seq.is_some()
+        && (critical_window.is_critical_now(packet_time_ms)
+            || srtla_protocol::SrtData::is_retransmit(pkt));
+    let sel_idx = if seq.is_some() && !must_land {
+        select_original_connection_idx(connections, *last_selected_idx, packet_time_ms, config_snap)
+    } else {
+        choose_link(
+            connections,
+            *last_selected_idx,
+            packet_time_ms,
+            config_snap,
+            must_land,
+        )
+    };
 
     if let Some(sel_idx) = sel_idx {
         if let Some(event) = no_link_log.on_forwarded(packet_time_ms) {
@@ -606,6 +656,63 @@ pub async fn handle_srt_datagram(
         }
     } else if let Some(event) = no_link_log.on_dropped(packet_time_ms) {
         log_event(event, src);
+    }
+}
+
+/// The forwarding path of the send loop for one local SRT client, for tests
+/// that must route through the shell itself rather than a mirrored copy.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ForwardingPath {
+    client_pin: ClientPin,
+    no_link_log: NoLinkLog,
+    last_session_isn: Option<u32>,
+    critical_window: srtla_core::priority::CriticalWindow,
+}
+
+#[cfg(test)]
+impl ForwardingPath {
+    /// Forward `pkt` as the send loop does once registration is complete.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward(
+        &mut self,
+        pkt: &[u8],
+        src: SocketAddr,
+        connections: &mut [SrtlaConnection],
+        conn_io: &mut ConnIoMap,
+        last_selected_idx: &mut Option<usize>,
+        seq_tracker: &mut SequenceTracker,
+        config_snap: &ConfigSnapshot,
+        packet_time_ms: u64,
+    ) {
+        handle_srt_datagram(
+            pkt,
+            src,
+            connections,
+            conn_io,
+            last_selected_idx,
+            seq_tracker,
+            &mut self.client_pin,
+            &mut self.no_link_log,
+            &mut self.last_session_isn,
+            true,
+            config_snap,
+            &self.critical_window,
+            packet_time_ms,
+        )
+        .await;
+    }
+
+    /// Flush one link's batch as the send loop's periodic flush does, at the
+    /// caller's clock.
+    pub(crate) async fn flush(
+        &mut self,
+        conn: &mut SrtlaConnection,
+        io: &mut ConnIo,
+        seq_tracker: &mut SequenceTracker,
+        now: u64,
+    ) {
+        flush_connection(conn, io, seq_tracker, "periodic batch flush", now).await;
     }
 }
 
@@ -665,6 +772,8 @@ pub async fn forward_via_connection(
     // Track immediately when queued (not when flushed) for accurate NAK attribution
     if let Some(s) = seq {
         seq_tracker.insert(s, conn_id, packet_time_ms);
+        #[cfg(unix)]
+        seq_tracker.keep_payload(s, pkt);
     }
 
     if needs_flush {
@@ -687,6 +796,168 @@ pub async fn forward_via_connection(
         if let Some(io) = conn_io.get_mut(&conn_id) {
             let conn = &mut connections[sel_idx];
             flush_connection(conn, io, seq_tracker, "batch flush", packet_time_ms).await;
+        }
+    }
+}
+
+/// Most packets one reload may send again; more than that is left to the
+/// receiver's own loss reports.
+#[cfg(unix)]
+pub(super) const RESEND_MAX_PACKETS: usize = 1024;
+
+/// How old a packet may be and still be sent again when the receiver's latency
+/// is not known (no handshake seen). Short on purpose: without the real
+/// deadline, older copies are more likely to arrive too late than to help.
+#[cfg(unix)]
+const RESEND_MAX_AGE_UNKNOWN_LATENCY_MS: u64 = 500;
+
+/// Send again, on the links that stay, what the links in `leaving` sent and
+/// the receiver has not reported as arrived.
+///
+/// A link is removed because its path is gone, so those packets are most
+/// likely lost. The receiver reports them and the encoder retransmits them,
+/// but only within its retransmission budget, and after a dead path took a
+/// share of the stream for a few hundred milliseconds that queue can outlast
+/// the receiver's latency. By the time the reload is signalled most of them
+/// have been reported lost already, which takes them out of the link's packet
+/// log, so the choice is made from sequence ownership and
+/// [`SrtlaConnection::has_no_arrival_report`], not from the log.
+///
+/// A copy carries the retransmit flag, like the encoder's own retransmission:
+/// the receiver fills the gap from it, drops whatever arrives twice, and does
+/// not read it as reordering. It is not charged to the link that carries it
+/// (see [`SrtlaConnection::queue_resend_copy`]).
+///
+/// Nothing is sent or flushed on a leaving link here. What it still has queued
+/// is among the candidates and goes out as a copy with the rest.
+///
+/// Skipped: a sequence the encoder has already sent again on another link (the
+/// tracker names that link then), a packet older than the negotiated latency
+/// (it would arrive too late to be played), and anything the payload ring no
+/// longer holds. Returns how many packets were queued.
+#[cfg(unix)]
+pub(crate) async fn resend_unacknowledged(
+    scope: (&[u64], usize),
+    connections: &mut [SrtlaConnection],
+    conn_io: &mut ConnIoMap,
+    last_selected_idx: Option<usize>,
+    seq_tracker: &mut SequenceTracker,
+    config_snap: &ConfigSnapshot,
+    now_ms: u64,
+) -> usize {
+    let due = reload_repair_sequences(
+        scope,
+        connections,
+        seq_tracker,
+        config_snap.negotiated_latency_ms,
+        now_ms,
+    );
+    let mut resent = 0;
+    let mut pkt = [0u8; srtla_protocol::MTU];
+    for seq in due {
+        // A flush earlier in the burst can put the last staying path into
+        // recovery. The normal scheduler would then release the removal fence.
+        if !connections
+            .iter()
+            .any(|conn| conn.can_carry_payload(now_ms))
+        {
+            break;
+        }
+        let Some(kept) = seq_tracker.payload(seq) else {
+            continue;
+        };
+        let len = kept.len();
+        pkt[..len].copy_from_slice(kept);
+        srtla_protocol::SrtData::set_retransmit(&mut pkt[..len]);
+        let Some(idx) = choose_link(connections, last_selected_idx, now_ms, config_snap, true)
+        else {
+            break;
+        };
+        let conn = &mut connections[idx];
+        let needs_flush = conn.queue_resend_copy(&pkt[..len], now_ms);
+        resent += 1;
+        if needs_flush && let Some(io) = conn_io.get_mut(&conn.conn_id) {
+            flush_connection(conn, io, seq_tracker, "resend flush", now_ms).await;
+        }
+    }
+    resent
+}
+
+#[cfg(unix)]
+fn reload_repair_sequences(
+    (leaving, limit): (&[u64], usize),
+    connections: &[SrtlaConnection],
+    seq_tracker: &SequenceTracker,
+    latency_ms: u32,
+    now_ms: u64,
+) -> impl Iterator<Item = u32> + use<> {
+    let max_age_ms = match latency_ms {
+        0 => RESEND_MAX_AGE_UNKNOWN_LATENCY_MS,
+        latency => u64::from(latency),
+    };
+    let mut due: Vec<(u64, u32)> = seq_tracker
+        .kept_sequences()
+        .filter_map(|seq| {
+            let (owner, sent_ms) = seq_tracker.sent_by(seq, now_ms)?;
+            let conn = connections
+                .iter()
+                .find(|conn| conn.conn_id == owner && leaving.contains(&owner))?;
+            (now_ms.saturating_sub(sent_ms) < max_age_ms && conn.has_no_arrival_report(seq as i32))
+                .then_some((sent_ms, seq))
+        })
+        .collect();
+    due.sort_unstable();
+    let skip = due.len().saturating_sub(limit);
+    // Send the newest bounded set oldest first, closest to its deadline.
+    due.into_iter().skip(skip).map(|(_, seq)| seq)
+}
+
+/// A confirmed replacement may be the only successor. Send eligible repairs
+/// on it before removing the old sockets so a failed send can still abort.
+#[cfg(unix)]
+pub(super) async fn repair_on_staged_successor(
+    scope: (&[u64], usize),
+    connections: &[SrtlaConnection],
+    staged: &mut (SrtlaConnection, ConnIo),
+    seq_tracker: &mut SequenceTracker,
+    latency_ms: u32,
+    now_ms: u64,
+) -> usize {
+    let (conn, io) = staged;
+    let mut resent = 0;
+    let mut pkt = [0u8; srtla_protocol::MTU];
+    for seq in reload_repair_sequences(scope, connections, seq_tracker, latency_ms, now_ms) {
+        let Some(payload) = seq_tracker.payload(seq) else {
+            continue;
+        };
+        let len = payload.len();
+        pkt[..len].copy_from_slice(payload);
+        srtla_protocol::SrtData::set_retransmit(&mut pkt[..len]);
+        let flush = conn.queue_resend_copy(&pkt[..len], now_ms);
+        resent += 1;
+        if flush {
+            flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
+            if !conn.connected {
+                return resent;
+            }
+        }
+    }
+    flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
+    resent
+}
+
+/// Drain queued repairs while the departing sockets can still be retained if
+/// the survivor's send fails. Leave the departing links' batches untouched.
+#[cfg(unix)]
+pub(super) async fn flush_mapped_reload_repairs(
+    connections: &mut [SrtlaConnection],
+    conn_io: &mut ConnIoMap,
+    seq_tracker: &mut SequenceTracker,
+    now_ms: u64,
+) {
+    for conn in connections.iter_mut().filter(|conn| !conn.is_leaving()) {
+        if let Some(io) = conn_io.get_mut(&conn.conn_id) {
+            flush_connection(conn, io, seq_tracker, "mapped reload repair flush", now_ms).await;
         }
     }
 }
@@ -1038,6 +1309,317 @@ mod tests {
             seq_tracker.get(4242, now).is_none(),
             "recovery must drop the sequence ownership of the recovered link"
         );
+    }
+
+    /// Two registered links; the second sent `seqs` at `sent_ms` and has no
+    /// reply for them.
+    #[cfg(unix)]
+    async fn bond_with_unacknowledged(
+        seqs: &[u32],
+        sent_ms: u64,
+    ) -> (Vec<SrtlaConnection>, ConnIoMap, SequenceTracker) {
+        let mut connections = crate::test_helpers::create_test_connections(2)
+            .await
+            .into_vec();
+        let conn_io = crate::test_helpers::create_test_conn_io_map(&connections);
+        let mut seq_tracker = SequenceTracker::new();
+        let leaving = connections[1].conn_id;
+        for &seq in seqs {
+            connections[1].register_packet(seq as i32, sent_ms);
+            seq_tracker.insert(seq, leaving, sent_ms);
+            seq_tracker.keep_payload(seq, &data_packet(seq));
+        }
+        connections[1].set_leaving(true);
+        (connections, conn_io, seq_tracker)
+    }
+
+    /// Run the resend for the second link and return the sequences queued on
+    /// the first, in queue order.
+    #[cfg(unix)]
+    async fn resend_for_the_second_link(
+        connections: &mut [SrtlaConnection],
+        conn_io: &mut ConnIoMap,
+        seq_tracker: &mut SequenceTracker,
+        latency_ms: u32,
+        now: u64,
+    ) -> Vec<u32> {
+        let config = ConfigSnapshot {
+            negotiated_latency_ms: latency_ms,
+            ..ConfigSnapshot::default()
+        };
+        let leaving = [connections[1].conn_id];
+        let resent = resend_unacknowledged(
+            (&leaving, RESEND_MAX_PACKETS),
+            connections,
+            conn_io,
+            None,
+            seq_tracker,
+            &config,
+            now,
+        )
+        .await;
+        let batch = connections[0].batch_sender.drain(now);
+        let copies: Vec<u32> = batch
+            .datagrams()
+            .iter()
+            .map(|pkt| {
+                assert!(
+                    srtla_protocol::SrtData::is_retransmit(pkt),
+                    "a copy goes out marked as a retransmission"
+                );
+                srtla_protocol::SrtData::sequence_number(pkt).expect("a data packet")
+            })
+            .collect();
+        assert_eq!(resent, copies.len());
+        copies
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_leaving_link_sent_without_a_reply_is_sent_again_on_the_other() {
+        let now = srtla_core::utils::now_ms();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41, 42], now - 100).await;
+        let leaving = connections[1].conn_id;
+        let queued_before = connections[0].telemetry(now).data_packets_queued_total;
+
+        let copies = resend_for_the_second_link(
+            &mut connections,
+            &mut conn_io,
+            &mut seq_tracker,
+            2_000,
+            now,
+        )
+        .await;
+
+        assert_eq!(copies, [40, 41, 42]);
+        assert_eq!(
+            connections[0].telemetry(now).data_packets_queued_total,
+            queued_before + 3,
+            "the carrier counts each copy as a queued data packet"
+        );
+        assert_eq!(
+            connections[0].in_flight_packets, 0,
+            "a copy is not charged to the link that carries it"
+        );
+        for seq in [40, 41, 42] {
+            assert_eq!(
+                seq_tracker.get(seq, now),
+                Some(leaving),
+                "a loss report for {seq} stays with the link that lost it"
+            );
+        }
+        assert!(
+            !srtla_protocol::SrtData::is_retransmit(seq_tracker.payload(40).unwrap()),
+            "the kept copy itself stays as the encoder sent it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_resend_flush_does_not_send_copies_on_the_leaving_uplink() {
+        let now = srtla_core::utils::now_ms();
+        let seqs: Vec<_> = (40..104).collect();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&seqs, now - 100).await;
+        conn_io.insert(connections[0].conn_id, unsendable_conn_io());
+        let leaving = [connections[1].conn_id];
+        let resent = resend_unacknowledged(
+            (&leaving, RESEND_MAX_PACKETS),
+            &mut connections,
+            &mut conn_io,
+            None,
+            &mut seq_tracker,
+            &ConfigSnapshot::default(),
+            now,
+        )
+        .await;
+
+        assert!(!connections[0].connected, "the carrier's batch must fail");
+        assert_eq!(connections[1].telemetry(now).data_packets_queued_total, 0);
+        assert_eq!(
+            resent as u64,
+            connections[0].telemetry(now).data_packets_queued_total
+        );
+        assert!((1..seqs.len()).contains(&resent));
+    }
+
+    /// By the time a dead link is removed the receiver has usually reported
+    /// its packets lost, which takes them out of the link's packet log. Those
+    /// are the packets the resend is for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_packet_already_reported_lost_is_sent_again() {
+        for classic in [false, true] {
+            let now = srtla_core::utils::now_ms();
+            let (mut connections, mut conn_io, mut seq_tracker) =
+                bond_with_unacknowledged(&[40, 41, 42], now - 100).await;
+            assert_eq!(
+                attribute_nak(&mut connections, &seq_tracker, 40, classic, now - 50),
+                Some(1)
+            );
+            assert_eq!(
+                attribute_nak(&mut connections, &seq_tracker, 41, classic, now - 50),
+                Some(1)
+            );
+            // Long enough for a parked loss report to be charged and dropped.
+            connections[1].expire_pending_naks(now + 5_000);
+            assert_eq!(connections[1].logged_send(40), None);
+
+            let copies = resend_for_the_second_link(
+                &mut connections,
+                &mut conn_io,
+                &mut seq_tracker,
+                2_000,
+                now,
+            )
+            .await;
+            assert_eq!(copies, [40, 41, 42], "classic={classic}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_packet_the_receiver_has_is_not_sent_again() {
+        let now = srtla_core::utils::now_ms();
+
+        // The receiver reported 42 as arrived on the leaving link itself. 40
+        // and 41 are older and were reported lost while the link still
+        // delivered, so the encoder is repairing them; 43 came after.
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41, 42, 43], now - 100).await;
+        attribute_nak(&mut connections, &seq_tracker, 40, true, now - 60);
+        attribute_nak(&mut connections, &seq_tracker, 41, true, now - 60);
+        assert!(connections[1].handle_srtla_ack_specific(42, true, now - 50));
+        let copies = resend_for_the_second_link(
+            &mut connections,
+            &mut conn_io,
+            &mut seq_tracker,
+            2_000,
+            now,
+        )
+        .await;
+        assert_eq!(copies, [43]);
+
+        // The cumulative SRT ACK has passed 41: the receiver has those,
+        // whichever link carried them.
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41, 42], now - 100).await;
+        connections[1].handle_srt_ack(41, now - 50, false);
+        let copies = resend_for_the_second_link(
+            &mut connections,
+            &mut conn_io,
+            &mut seq_tracker,
+            2_000,
+            now,
+        )
+        .await;
+        assert_eq!(copies, [42]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resend_skips_what_is_repaired_too_old_or_no_longer_kept() {
+        let now = srtla_core::utils::now_ms();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41, 42, 43], now - 100).await;
+        let leaving = connections[1].conn_id;
+
+        // 40: the encoder has already sent it again on the staying link.
+        seq_tracker.insert(40, connections[0].conn_id, now - 10);
+        // 41: sent longer ago than the receiver waits.
+        seq_tracker.insert(41, leaving, now - 3_000);
+        // 42: its slot in the payload ring has been reused.
+        seq_tracker.keep_payload(
+            42 + crate::sender::sequence::PAYLOAD_RING_SIZE as u32,
+            &data_packet(0),
+        );
+
+        let copies = resend_for_the_second_link(
+            &mut connections,
+            &mut conn_io,
+            &mut seq_tracker,
+            2_000,
+            now,
+        )
+        .await;
+        assert_eq!(copies, [43], "only 43 is still worth a copy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unknown_latency_still_bounds_how_old_a_copy_may_be() {
+        let now = srtla_core::utils::now_ms();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41], now - 100).await;
+        seq_tracker.insert(
+            40,
+            connections[1].conn_id,
+            now - RESEND_MAX_AGE_UNKNOWN_LATENCY_MS,
+        );
+
+        // No SRT handshake was seen, so the receiver's latency is 0 here.
+        let copies =
+            resend_for_the_second_link(&mut connections, &mut conn_io, &mut seq_tracker, 0, now)
+                .await;
+        assert_eq!(copies, [41]);
+    }
+
+    /// What the leaving link still has queued must not be pushed out on its
+    /// socket first: if that socket refuses the batch, the recovery clears
+    /// the link's log and ownership, and nothing would be left to send again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_leaving_links_own_queue_is_copied_not_flushed() {
+        let now = srtla_core::utils::now_ms();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40], now - 100).await;
+        // 41 was selected for the leaving link just before the reload and is
+        // still in its batch.
+        let leaving = connections[1].conn_id;
+        connections[1].queue_data_packet(&data_packet(41), Some(41), now - 5);
+        seq_tracker.insert(41, leaving, now - 5);
+        seq_tracker.keep_payload(41, &data_packet(41));
+
+        let copies = resend_for_the_second_link(
+            &mut connections,
+            &mut conn_io,
+            &mut seq_tracker,
+            2_000,
+            now,
+        )
+        .await;
+
+        assert_eq!(copies, [40, 41]);
+        assert_eq!(
+            connections[1].batch_sender.queued_count(),
+            1,
+            "the resend sends nothing on the leaving link"
+        );
+        assert_eq!(seq_tracker.get(40, now), Some(leaving));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resend_leaves_other_links_packets_alone() {
+        let now = srtla_core::utils::now_ms();
+        let (mut connections, mut conn_io, mut seq_tracker) =
+            bond_with_unacknowledged(&[40, 41], now - 100).await;
+
+        // The link is not among the ones being removed.
+        let resent = resend_unacknowledged(
+            (&[], RESEND_MAX_PACKETS),
+            &mut connections,
+            &mut conn_io,
+            None,
+            &mut seq_tracker,
+            &ConfigSnapshot::default(),
+            now,
+        )
+        .await;
+
+        assert_eq!(resent, 0);
+        assert_eq!(connections[0].batch_sender.queued_count(), 0);
     }
 
     /// The success side of the same seam: a confirmed flush registers the batch
