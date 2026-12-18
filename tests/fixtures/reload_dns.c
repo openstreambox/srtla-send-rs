@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdatomic.h>
@@ -92,6 +93,18 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
         }
     }
     return next(fd, buf, len, flags, addr, addrlen);
+}
+
+unsigned int if_nametoindex(const char *name)
+{
+    const char *gone = getenv("RELOAD_FIXTURE_IFACE_GONE");
+    if (gone && access(gone, F_OK) == 0) {
+        fprintf(stderr, "fixture reported interface %s gone\n", name);
+        errno = ENODEV;
+        return 0;
+    }
+    unsigned int (*next)(const char *) = dlsym(RTLD_NEXT, "if_nametoindex");
+    return next(name);
 }
 
 int getaddrinfo(const char *name, const char *port, const struct addrinfo *hints,

@@ -88,7 +88,7 @@ mod tests {
                 &mut self.dedup,
                 Some(client_addr),
                 &self.listener,
-                &self.seq_tracker,
+                &mut self.seq_tracker,
                 &self.config.snapshot(),
                 &self.config,
             )

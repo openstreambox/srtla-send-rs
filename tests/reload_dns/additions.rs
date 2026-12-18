@@ -123,10 +123,14 @@ fn mapped_addition_joins_between_first_reg3_and_housekeeping_refresh() {
     f.write_map("127.0.0.1\n::1\n", 2, &["incumbent", "added"]);
     f.hup();
     f.wait_log("uplink changes queued for next processing cycle");
+    // A tick takes the queued reload and its lookup is held. The incumbent
+    // registers while that lookup is out. Its REG2 answers the receiver's at
+    // once and pauses the clock, so no tick refreshes the active count
+    // between the REG3 and the apply.
+    f.wait_log("fixture DNS enter 2");
     fs::write(f.path("freeze-clock"), []).unwrap();
     let group = f.reply_reg2(reg1);
     f.finish_registration(&group, old);
-    f.wait_log("fixture DNS enter 2");
     f.wait_log("REG3 from uplink");
     f.release_dns();
     f.wait_log("connection changes applied successfully");
