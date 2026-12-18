@@ -194,6 +194,10 @@ pub struct ClassificationResult {
 
 #[derive(Copy, Clone, Default)]
 struct LinkFilterState {
+    /// Registration this state belongs to (the delivery ledger's
+    /// incarnation). A link that registered again starts over, also when it
+    /// came back between two ticks and was never seen disconnected.
+    incarnation: u64,
     prev_weak: bool,
     delay_weak_streak: u32,
     /// Consecutive ticks a link has been share-weak (LowShare/NoTraffic),
@@ -335,7 +339,21 @@ impl WeakLinkFilter {
                 0
             };
 
-            let entry = self.state.entry(conn.conn_id).or_default();
+            // A link that has just registered has an empty throughput window,
+            // which says nothing about the path. Judging it as `NoTraffic`
+            // crushed its score before it was offered a share, so it stayed
+            // weak for lack of traffic until the probation re-test some 15s
+            // later. Start it inside a re-test window instead: it carries
+            // originals, and the share it earned is judged when that ends.
+            let fresh = LinkFilterState {
+                incarnation: conn.delivery_counts().incarnation,
+                probation_ticks: PROBATION_WINDOW_TICKS,
+                ..LinkFilterState::default()
+            };
+            let entry = self.state.entry(conn.conn_id).or_insert(fresh);
+            if entry.incarnation != fresh.incarnation {
+                *entry = fresh;
+            }
             let was_weak = entry.prev_weak;
             let threshold = if was_weak {
                 leave_threshold_permille
@@ -657,6 +675,15 @@ mod tests {
         conns
     }
 
+    /// A filter whose links are past the window a new registration starts in.
+    fn settled_filter(conns: &[SrtlaConnection]) -> WeakLinkFilter {
+        let mut filter = WeakLinkFilter::new();
+        for _ in 0..PROBATION_WINDOW_TICKS {
+            filter.classify(conns, 0);
+        }
+        filter
+    }
+
     fn verdict(result: &ClassificationResult, conn_id: u64) -> (bool, WeakReason) {
         let e = result
             .per_link
@@ -670,7 +697,7 @@ mod tests {
     fn probation_re_tests_a_share_starved_link() {
         let conns = starved_pair();
         let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         // Share-weak every tick, and stays gated right up to the trigger tick.
         for tick in 0..PROBATION_INTERVAL_TICKS {
@@ -694,7 +721,7 @@ mod tests {
         // stall the delay gate exists to prevent, on a 15s timer.
         let mut conns = starved_pair();
         let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         for _ in 0..PROBATION_INTERVAL_TICKS {
             filter.classify(&conns, 0);
@@ -744,7 +771,7 @@ mod tests {
         // its place in the queue, not just reset the timer.
         let conns = starved_pair();
         let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         // First re-test, at the base interval.
         for _ in 0..PROBATION_INTERVAL_TICKS {
@@ -778,7 +805,7 @@ mod tests {
         // escalation earned by whatever starved it earlier.
         let mut conns = starved_pair();
         let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         // Earn and fail one window, escalating to 2x.
         for _ in 0..=PROBATION_INTERVAL_TICKS {
@@ -810,7 +837,7 @@ mod tests {
         // under load — so it must not be cheaper than simply staying starved.
         let mut conns = starved_pair();
         let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         for _ in 0..=PROBATION_INTERVAL_TICKS {
             filter.classify(&conns, 0);
@@ -838,7 +865,7 @@ mod tests {
         let mut conns = starved_pair();
         let id = conns[1].conn_id;
         set_rtt(&mut conns[1], 3000.0);
-        let mut filter = WeakLinkFilter::new();
+        let mut filter = settled_filter(&conns);
 
         for tick in 0..(PROBATION_INTERVAL_TICKS * 2) {
             let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
@@ -851,5 +878,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_link_that_registers_again_is_offered_a_share_before_it_is_judged() {
+        // The hole this closes: a link back from a long cut has sent nothing
+        // in the current throughput window. It was weak on its first tick, its
+        // score was crushed, and it waited out the whole probation interval.
+        let mut conns = starved_pair();
+        let id = conns[1].conn_id;
+        conns[1].bitrate.current_bitrate_bps = 500_000.0;
+        let mut filter = settled_filter(&conns);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+
+        // The cut outlasts the timeout, then the link registers again.
+        conns[1].connected = false;
+        filter.classify(&conns, 0);
+        conns[1].bitrate.current_bitrate_bps = 0.0;
+        conns[1].on_registered(60_000);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(!weak, "an empty window is not a verdict on a new link");
+        assert_eq!(reason, WeakReason::Healthy);
+
+        // It carried its share in the window, so it stays in.
+        conns[1].bitrate.current_bitrate_bps = 400_000.0;
+        for tick in 0..PROBATION_INTERVAL_TICKS {
+            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            assert!(!weak, "tick {tick}: a link with a real share is healthy");
+        }
+    }
+
+    #[test]
+    fn a_link_that_registers_again_between_two_ticks_starts_over() {
+        // Weak from an earlier starvation, the link drops and registers again
+        // without a tick in between; the old verdict is not about this socket.
+        let mut conns = starved_pair();
+        let id = conns[1].conn_id;
+        let mut filter = settled_filter(&conns);
+        assert!(verdict(&filter.classify(&conns, 0), id).0);
+
+        conns[1].connected = false;
+        conns[1].on_registered(60_000);
+        assert!(!verdict(&filter.classify(&conns, 0), id).0);
+
+        // A repeated REG3 on a registered link is no new registration.
+        for _ in 1..PROBATION_WINDOW_TICKS {
+            filter.classify(&conns, 0);
+        }
+        conns[1].on_registered(61_000);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(weak, "still starved after the window");
+        assert_eq!(reason, WeakReason::LowShare);
     }
 }
