@@ -2,7 +2,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use srtla_protocol::SRTLA_TYPE_REG2;
+use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2};
 
 use super::fixture::{Fixture, IPV4, eventually};
 
@@ -435,4 +435,49 @@ fn a_pending_dead_group_join_does_not_hold_a_ready_sibling() {
     let joined = f.wait_stats(|s| s["active_links"] == 1);
     assert_eq!(joined["links"][1]["link_id"], "ready");
     f.shutdown();
+}
+
+/// Two uplinks join a dead group and the first one's socket cannot send. A
+/// later reload that takes that uplink away must still be applied, also when
+/// the receiver has dropped the group and the sender has to register anew.
+#[test]
+fn a_blocked_dead_group_join_does_not_hold_a_later_removal() {
+    let (f, group) = dead_registered_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_map("::1\n127.0.0.2\n", 2, &["blocked", "ready"]);
+    f.hup();
+    eventually("first apply", || {
+        f.log()
+            .contains("connection changes applied successfully")
+            .then_some(())
+    });
+
+    // The receiver loop below has to keep answering, so the second reload is
+    // asked for from outside, inside the blocked uplink's startup grace.
+    let receiver = f.receiver.local_addr().unwrap();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(b"reload", receiver).unwrap();
+    });
+    let (mut reloaded, mut new_group, mut ready) = (false, None, None);
+    while !reloaded || ready.is_none() {
+        let (packet, from) = f.recv_from(Duration::from_secs(10), |_, _| true);
+        if packet == b"reload" {
+            f.write_map("127.0.0.2\n", 3, &["ready"]);
+            f.hup();
+            reloaded = true;
+        } else if packet == group {
+            f.padded_reply(from, SRTLA_TYPE_REG_NGP);
+        } else if packet.starts_with(&SRTLA_TYPE_REG1.to_be_bytes()) {
+            new_group = Some(f.reply_reg2((packet, from)));
+        } else if Some(&packet) == new_group.as_ref() {
+            f.confirm(from);
+            f.keepalive_peer(from);
+            ready = Some(from);
+        }
+    }
+    trigger.join().unwrap();
+    f.wait_stats(|s| s["total_links"] == 1 && s["active_links"] == 1);
+    f.data(1203, ready.unwrap());
 }

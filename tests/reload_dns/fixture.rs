@@ -22,7 +22,7 @@ const BOUND: Duration = Duration::from_secs(8);
 pub struct Fixture {
     child: Child,
     scratch: tempfile::TempDir,
-    receiver: UdpSocket,
+    pub receiver: UdpSocket,
     peer: Cell<Option<SocketAddr>>,
     // Preserve the IPv6 receiver port for the entire run, even when not read.
     ipv6: UdpSocket,
