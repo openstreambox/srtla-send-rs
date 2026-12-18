@@ -287,7 +287,7 @@ pub(super) fn broadcast_reg2(
             reg.broadcast_reg2_not_sent(broadcast, conn.conn_id);
             continue;
         };
-        match io.try_send_control_padded(&broadcast.packet) {
+        match io.try_send_reg2(&broadcast.packet) {
             Ok(_) => debug!("REG2 → uplink {} sent", conn.label),
             Err(e) => {
                 if e.kind() == ErrorKind::WouldBlock {
@@ -318,7 +318,7 @@ fn retry_unsent_joins(
         };
         let sent = match conn_io.get(&conn_id) {
             Some(io) if !io.egress.is_removed() && !io.egress.needs_rebind() => {
-                io.try_send_control_padded(&reg.current_group_reg2())
+                io.try_send_reg2(&reg.current_group_reg2())
             }
             _ => Err(ErrorKind::NotConnected.into()),
         };
@@ -354,7 +354,7 @@ fn register_recovering_link(
         None => {
             info!("{label} marked for recovery; re-sending REG2");
             if let Some(io) = io {
-                match io.try_send_control_padded(&reg.current_group_reg2()) {
+                match io.try_send_reg2(&reg.current_group_reg2()) {
                     Ok(_) => reg.note_reg2_sent(conn.conn_id),
                     Err(e) => {
                         warn!("Failed to send REG2 to {label}: {e:?}");
@@ -413,7 +413,10 @@ mod tests {
             std::sync::Arc::new(crate::net::BatchUdpSocket::new(socket, remote).unwrap())
         };
         // An IPv4 socket cannot send to an IPv6 peer, so every send fails.
-        fixture.conn_io.get_mut(&id).unwrap().socket = socket_to("[::1]:9".parse().unwrap());
+        let refused: SocketAddr = "[::1]:9".parse().unwrap();
+        let io = fixture.conn_io.get_mut(&id).unwrap();
+        io.socket = socket_to(refused);
+        io.remote = refused;
 
         let reg = &mut fixture.reg;
         register_recovering_link(&fixture.connections[0], fixture.conn_io.get(&id), reg, now);
@@ -428,8 +431,9 @@ mod tests {
         fixture.tick(&mut gate, now + 1_000).await.unwrap();
         assert!(!fixture.reg.is_awaiting_reg3(id), "still refused");
 
-        let socket = socket_to(remote);
-        fixture.conn_io.get_mut(&id).unwrap().socket = socket;
+        let io = fixture.conn_io.get_mut(&id).unwrap();
+        io.socket = socket_to(remote);
+        io.remote = remote;
         fixture.tick(&mut gate, now + 2_000).await.unwrap();
         assert!(fixture.reg.is_awaiting_reg3(id));
         let request = fixture.reg.current_group_reg2();

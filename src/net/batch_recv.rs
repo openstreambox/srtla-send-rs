@@ -116,6 +116,12 @@ mod unix_impl {
             self.generation
         }
 
+        /// Whether this socket sends to `remote`. After a failed rebuild an
+        /// uplink keeps its old socket, which still sends to the old receiver.
+        pub fn sends_to(&self, remote: SocketAddr) -> bool {
+            self.peer.as_socket() == Some(remote)
+        }
+
         /// Monotonic `now_ms()` timestamp of the last confirmed send on this
         /// socket, or `None` if nothing has left the socket yet.
         pub fn last_sent_ms(&self) -> Option<u64> {
@@ -872,6 +878,11 @@ mod fallback_impl {
         /// Process-unique id of this socket; see the Linux variant.
         pub fn generation(&self) -> u64 {
             self.generation
+        }
+
+        /// Whether this socket sends to `remote`; see the Linux variant.
+        pub fn sends_to(&self, remote: SocketAddr) -> bool {
+            self.peer == remote
         }
 
         /// Monotonic `now_ms()` timestamp of the last confirmed send on this

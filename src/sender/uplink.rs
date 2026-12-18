@@ -80,6 +80,19 @@ impl ConnIo {
         }
     }
 
+    /// Send a REG2, but only to the receiver this uplink belongs to now. After a
+    /// re-home whose socket rebuild failed, the old socket still sends to the
+    /// old receiver, which must not get the new group's join.
+    pub(super) fn try_send_reg2(&self, pkt: &[u8]) -> io::Result<usize> {
+        if !self.socket.sends_to(self.remote) {
+            return Err(io::Error::new(
+                ErrorKind::AddrNotAvailable,
+                "the socket still sends to the previous receiver",
+            ));
+        }
+        self.try_send_control_padded(pkt)
+    }
+
     pub(super) fn try_send_reg1(
         &self,
         pkt: &[u8],

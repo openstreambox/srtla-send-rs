@@ -300,6 +300,7 @@ async fn rehome_bond(
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
 
     use srtla_core::utils::now_ms;
 
@@ -367,6 +368,107 @@ mod tests {
             now,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_failed_rebuild_keeps_the_new_join_from_the_old_receiver() {
+        struct FailBind;
+        impl crate::net::UplinkBinder for FailBind {
+            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
+                anyhow::bail!("temporary bind failure")
+            }
+        }
+        let receiver = || {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+        let socket_to = |remote: SocketAddr| {
+            Arc::new(crate::net::BatchUdpSocket::new(receiver().into(), remote).unwrap())
+        };
+        let old = receiver();
+        let new = receiver();
+        let old_addr = old.local_addr().unwrap();
+        let new_addr = new.local_addr().unwrap();
+
+        let mut bond = Bond::new(old_addr).await;
+        let now = now_ms();
+        let id = bond.connections[0].conn_id;
+        let other = bond.connections[1].conn_id;
+        // In reconnect backoff, so no tick here rebuilds the socket.
+        bond.connections[0].reconnection.last_reconnect_attempt_ms = now;
+        bond.connections[0].reconnection.reconnect_failure_count = 5;
+        let io = bond.conn_io.get_mut(&id).unwrap();
+        let works = std::mem::replace(&mut io.binder, Arc::new(FailBind));
+        io.socket = socket_to(old_addr);
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        rehome_bond(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.reg,
+            &mut bond.seq_tracker,
+            &mut bond.reader_handles,
+            &packet_tx,
+            &[new_addr],
+            now,
+        )
+        .await;
+
+        // The other uplink gets a new group from the new receiver.
+        bond.reg.handle_probe_response(other, now + 10);
+        assert!(bond.reg.check_probing_complete(now + 2_001));
+        bond.reg.build_reg1_for(other, now + 2_010);
+        let mut group = bond.reg.current_group_reg2();
+        group[250] ^= 1;
+        bond.reg
+            .process_registration_packet(other, &group, now + 2_020);
+        let broadcast = bond.reg.take_reg2_broadcast(&bond.connections).unwrap();
+        crate::sender::housekeeping::broadcast_reg2(
+            &bond.connections,
+            &bond.conn_io,
+            &mut bond.reg,
+            &broadcast,
+        );
+        assert!(!bond.reg.is_awaiting_reg3(id), "nothing went out for it");
+        let reg3 = srtla_protocol::SRTLA_TYPE_REG3.to_be_bytes();
+        bond.reg
+            .process_registration_packet(other, &reg3, now + 2_030);
+        bond.connections[1].on_registered(now + 2_030);
+
+        let joined = |socket: &std::net::UdpSocket| {
+            let mut buf = [0u8; 1500];
+            let mut found = false;
+            while let Ok(n) = socket.recv(&mut buf) {
+                found |= buf[..n] == group;
+            }
+            found
+        };
+        assert!(joined(&new), "the other uplink joins at the new receiver");
+        for (at, repaired) in [(now + 3_000, false), (now + 4_000, true)] {
+            if repaired {
+                let io = bond.conn_io.get_mut(&id).unwrap();
+                io.binder = works.clone();
+                io.socket = socket_to(new_addr);
+            }
+            crate::sender::housekeeping::handle_housekeeping(
+                &mut bond.connections,
+                &mut bond.conn_io,
+                &mut bond.reg,
+                &mut bond.seq_tracker,
+                None,
+                false,
+                at,
+                &mut None,
+                &mut bond.reader_handles,
+                &packet_tx,
+                &mut RehomeGate::new(false),
+            )
+            .await
+            .unwrap();
+            assert!(!joined(&old), "the old receiver must not get the new group");
+            assert_eq!(bond.reg.is_awaiting_reg3(id), repaired);
+            assert_eq!(joined(&new), repaired);
+        }
     }
 
     #[test]
