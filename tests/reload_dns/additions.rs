@@ -187,7 +187,7 @@ fn mapped_addition_before_a_live_group_waits_for_initial_registration() {
 }
 
 #[test]
-fn mapped_addition_retries_normally_after_an_immediate_send_failure() {
+fn mapped_addition_joins_on_the_next_tick_after_an_immediate_send_failure() {
     let mut f = Fixture::start(true, IPV4, Some("incumbent"));
     let (old, group) = f.register_group();
     fs::write(f.path("fail-v6-reg2"), []).unwrap();
@@ -206,7 +206,11 @@ fn mapped_addition_retries_normally_after_an_immediate_send_failure() {
     let (_, failed) = log
         .split_once("fixture rejected one IPv6 REG2 send")
         .unwrap();
-    assert!(failed.contains("initial registration timed out; retrying"));
+    let (before_join, _) = failed.split_once("REG2 → uplink").unwrap();
+    assert!(
+        !before_join.contains("initial registration timed out; retrying"),
+        "the next tick sends the join again, before the reply deadline"
+    );
     f.shutdown();
 }
 

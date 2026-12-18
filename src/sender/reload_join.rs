@@ -162,11 +162,14 @@ pub(super) async fn finish(
             let Poll::Ready(result) = attempt.send.as_mut().poll(cx) else {
                 return true;
             };
-            // The owner cannot process a reply between the send and its grant.
-            reg.note_reg2_attempt(attempt.id);
             attempted = true;
-            if let Err(error) = result {
-                warn!(conn_id = attempt.id, %error, "Failed to send REG2 to added uplink");
+            match result {
+                // The owner cannot process a reply between the send and its grant.
+                Ok(_) => reg.note_reg2_sent(attempt.id),
+                Err(error) => {
+                    warn!(conn_id = attempt.id, %error, "Failed to send REG2 to added uplink");
+                    reg.join_not_sent(attempt.id);
+                }
             }
             false
         });

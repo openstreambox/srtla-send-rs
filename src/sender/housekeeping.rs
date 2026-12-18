@@ -175,6 +175,9 @@ pub async fn handle_housekeeping(
     // C code resets active_connections=0 then counts non-timed-out connections
     reg.update_active_connections(connections);
 
+    // An uplink that could not take its REG2 earlier asks to join now.
+    retry_unsent_joins(connections, conn_io, reg);
+
     // drive registration (send REG1/REG2 as needed)
     let sends = reg.reg_driver_pending_sends(connections, current_ms);
     if let Some((conn_id, pkt)) = sends.reg1
@@ -271,7 +274,8 @@ pub async fn handle_housekeeping(
 }
 
 /// Send an accepted group's REG2 on every uplink. One that cannot take it now
-/// keeps no REG3 grant from it, and does not hold up the others.
+/// keeps no REG3 grant from it, does not hold up the others, and is tried again
+/// on the next tick.
 pub(super) fn broadcast_reg2(
     connections: &[SrtlaConnection],
     conn_io: &ConnIoMap,
@@ -285,11 +289,45 @@ pub(super) fn broadcast_reg2(
         };
         match io.try_send_control_padded(&broadcast.packet) {
             Ok(_) => debug!("REG2 → uplink {} sent", conn.label),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                debug!("{}: REG2 not sent, the socket is full", conn.label);
+            Err(e) => {
+                if e.kind() == ErrorKind::WouldBlock {
+                    debug!("{}: REG2 not sent, the socket is full", conn.label);
+                } else {
+                    warn!("{}: failed to send REG2: {e}", conn.label);
+                }
                 reg.broadcast_reg2_not_sent(broadcast, conn.conn_id);
             }
-            Err(e) => warn!("{}: failed to send REG2: {e}", conn.label),
+        }
+    }
+}
+
+/// Send the current group's REG2 again on every uplink whose last one did not
+/// leave. This waits for neither the reply deadline nor the uplink's reconnect
+/// backoff, and goes on when another uplink has registered.
+fn retry_unsent_joins(
+    connections: &[SrtlaConnection],
+    conn_io: &ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+) {
+    for conn_id in reg.take_unsent_joins() {
+        let Some(conn) = connections
+            .iter()
+            .find(|conn| conn.conn_id == conn_id && !conn.connected)
+        else {
+            continue;
+        };
+        let sent = match conn_io.get(&conn_id) {
+            Some(io) if !io.egress.is_removed() && !io.egress.needs_rebind() => {
+                io.try_send_control_padded(&reg.current_group_reg2())
+            }
+            _ => Err(ErrorKind::NotConnected.into()),
+        };
+        match sent {
+            Ok(_) => reg.note_reg2_sent(conn_id),
+            Err(e) => {
+                debug!("{}: REG2 still not sent: {e}", conn.label);
+                reg.join_not_sent(conn_id);
+            }
         }
     }
 }
@@ -316,15 +354,12 @@ fn register_recovering_link(
         None => {
             info!("{label} marked for recovery; re-sending REG2");
             if let Some(io) = io {
-                let result = io.try_send_control_padded(&reg.current_group_reg2());
-                if !result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
-                {
-                    reg.note_reg2_attempt(conn.conn_id);
-                }
-                if let Err(e) = result {
-                    warn!("Failed to send REG2 to {label}: {e:?}");
+                match io.try_send_control_padded(&reg.current_group_reg2()) {
+                    Ok(_) => reg.note_reg2_sent(conn.conn_id),
+                    Err(e) => {
+                        warn!("Failed to send REG2 to {label}: {e:?}");
+                        reg.join_not_sent(conn.conn_id);
+                    }
                 }
             }
         }
@@ -348,6 +383,68 @@ mod tests {
     mod group_check;
     #[cfg(target_os = "linux")]
     mod rebind;
+
+    /// A REG2 the socket refused owes no REG3, and the next tick sends it
+    /// again although the other uplink has registered in the meantime.
+    #[tokio::test]
+    async fn a_refused_join_is_sent_again_on_the_next_tick() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = receiver.local_addr().unwrap();
+        let mut fixture = RehomeFixture::new(remote).await;
+        let now = now_ms();
+        fixture.keep_all_uplinks_live(now);
+        let id = fixture.connections[0].conn_id;
+        fixture.connections[0].mark_for_recovery();
+        // In reconnect backoff, so no tick here rebuilds the socket.
+        fixture.connections[0]
+            .reconnection
+            .last_reconnect_attempt_ms = now + 10 * GLOBAL_TIMEOUT_MS;
+
+        let socket_to = |remote: SocketAddr| {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            socket.bind(&any.into()).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            std::sync::Arc::new(crate::net::BatchUdpSocket::new(socket, remote).unwrap())
+        };
+        // An IPv4 socket cannot send to an IPv6 peer, so every send fails.
+        fixture.conn_io.get_mut(&id).unwrap().socket = socket_to("[::1]:9".parse().unwrap());
+
+        let reg = &mut fixture.reg;
+        register_recovering_link(&fixture.connections[0], fixture.conn_io.get(&id), reg, now);
+        assert!(!reg.is_awaiting_reg3(id), "a failed send owes no REG3");
+        reg.set_broadcast_reg2_pending(true);
+        reg.update_active_connections(&fixture.connections);
+        let broadcast = reg.take_reg2_broadcast(&fixture.connections).unwrap();
+        broadcast_reg2(&fixture.connections, &fixture.conn_io, reg, &broadcast);
+        assert!(!reg.is_awaiting_reg3(id), "a failed broadcast owes no REG3");
+
+        let mut gate = RehomeGate::new(false);
+        fixture.tick(&mut gate, now + 1_000).await.unwrap();
+        assert!(!fixture.reg.is_awaiting_reg3(id), "still refused");
+
+        let socket = socket_to(remote);
+        fixture.conn_io.get_mut(&id).unwrap().socket = socket;
+        fixture.tick(&mut gate, now + 2_000).await.unwrap();
+        assert!(fixture.reg.is_awaiting_reg3(id));
+        let request = fixture.reg.current_group_reg2();
+        let mut buf = [0u8; 1500];
+        loop {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv(&mut buf))
+                    .await
+                    .expect("the retried REG2 must reach the receiver")
+                    .unwrap();
+            if buf[..n] == request {
+                break;
+            }
+        }
+    }
 
     #[tokio::test]
     async fn dead_reader_is_restarted_for_active_connection() {

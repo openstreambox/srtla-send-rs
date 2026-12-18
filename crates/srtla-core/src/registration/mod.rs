@@ -104,6 +104,10 @@ pub struct SrtlaRegistrationManager {
     /// connection vector, so a reload that removes an uplink cannot move a
     /// grant onto the link that slides into its position.
     awaiting_reg3: SmallVec<u64, 4>,
+    /// Uplinks whose REG2 for the current group did not leave the host. Each
+    /// housekeeping tick tries them again, whatever the reply deadline or the
+    /// other uplinks do. See [`Self::take_unsent_joins`].
+    unsent_joins: SmallVec<u64, 4>,
     /// Ids of the uplinks [`Self::update_active_connections`] saw as
     /// connected, keyed by `SrtlaConnection::conn_id` for the same reason.
     /// Used only to keep a REG2 broadcast from re-arming the one-shot gate on
@@ -150,6 +154,7 @@ impl SrtlaRegistrationManager {
             probe_id: new_probe_id(),
             probe_results: new_probe_results(),
             awaiting_reg3: SmallVec::new(),
+            unsent_joins: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
             group_checks: SmallVec::new(),
             group_check_sent_at_ms: 0,
@@ -198,7 +203,7 @@ impl SrtlaRegistrationManager {
         self.broadcast_reg2_pending = false;
         self.reg1_target_conn = None;
         self.reg1_next_send_at_ms = 0;
-        self.awaiting_reg3.clear();
+        self.forget_joins();
         self.connected_snapshot.clear();
         self.group_checks.clear();
         self.group_check_lost = false;
@@ -214,13 +219,10 @@ impl SrtlaRegistrationManager {
 
     /// Arm the one-shot REG3 grant for `conn_id`.
     ///
-    /// Sans-IO caveat: the manager builds packets and the shell transmits them,
-    /// so the grant is armed when a REG2 is *queued*, not when it provably left
-    /// the host (the fork this is ported from can gate on the send result). A
-    /// REG2 the kernel then drops therefore leaves a grant armed for one
-    /// handshake window — deliberately the liveness-safe direction: over-arming
-    /// can only admit a REG3 for an uplink we did try to register, whereas
-    /// under-arming would silently refuse a legitimate registration.
+    /// The manager builds packets and the shell transmits them. A broadcast
+    /// arms its grants when it is taken, and the shell reports each uplink it
+    /// could not send on through [`Self::broadcast_reg2_not_sent`]. Every other
+    /// REG2 arms its grant through [`Self::note_reg2_sent`], after the send.
     fn arm_reg3_grant(&mut self, conn_id: u64) -> bool {
         if self.awaiting_reg3.contains(&conn_id) {
             return false;
@@ -232,6 +234,12 @@ impl SrtlaRegistrationManager {
     /// Cancel an outstanding REG3 grant, including when its socket is retired.
     pub fn revoke_reg3_grant(&mut self, conn_id: u64) {
         self.awaiting_reg3.retain(|&id| id != conn_id);
+    }
+
+    /// The group changed, so no REG2 sent or still owed for the old one counts.
+    fn forget_joins(&mut self) {
+        self.awaiting_reg3.clear();
+        self.unsent_joins.clear();
     }
 
     fn is_connected_snapshot(&self, conn_id: u64) -> bool {
@@ -272,19 +280,39 @@ impl SrtlaRegistrationManager {
     /// must be able to complete a fresh handshake. Only the broadcast in
     /// [`Self::reg_driver_pending_sends`] skips established links.
     pub fn build_reg2(&mut self, conn_id: u64) -> [u8; SRTLA_TYPE_REG2_LEN] {
-        self.note_reg2_attempt(conn_id);
+        self.note_reg2_sent(conn_id);
         self.current_group_reg2()
     }
 
-    /// Arm the existing grant for a REG2 send that was attempted, even on a
-    /// hard send error. A socket still waiting for readiness has not attempted it.
-    pub fn note_reg2_attempt(&mut self, conn_id: u64) {
+    /// Arm the grant for a REG2 that left on this uplink. One that did not
+    /// gets no REG3, so it goes to [`Self::join_not_sent`] instead.
+    pub fn note_reg2_sent(&mut self, conn_id: u64) {
         debug!("queueing REG2 for uplink {:x}", conn_id);
+        self.unsent_joins.retain(|id| *id != conn_id);
         info!(
             "REG2 → uplink {:x} ({} bytes)",
             conn_id, SRTLA_TYPE_REG2_LEN
         );
         self.arm_reg3_grant(conn_id);
+    }
+
+    /// The REG2 for the current group did not leave on this uplink, whether
+    /// its socket was full or the send failed. Try it again on the next tick.
+    pub fn join_not_sent(&mut self, conn_id: u64) {
+        if !self.unsent_joins.contains(&conn_id) {
+            self.unsent_joins.push(conn_id);
+        }
+    }
+
+    /// Take the uplinks that still owe the current group a REG2. The caller
+    /// sends it on each and reports the result through
+    /// [`Self::note_reg2_sent`] or [`Self::join_not_sent`]. Empty while a
+    /// group start owns the registration sends: its broadcast reaches them.
+    pub fn take_unsent_joins(&mut self) -> SmallVec<u64, 4> {
+        if self.group_registration_in_progress() || self.is_probing() {
+            return SmallVec::new();
+        }
+        std::mem::take(&mut self.unsent_joins)
     }
 
     /// Build a join request without mutating the live registration grants.
@@ -527,6 +555,7 @@ impl SrtlaRegistrationManager {
             return None;
         }
         let pkt = self.current_group_reg2();
+        self.unsent_joins.clear();
         let mut new_reg3_grants = SmallVec::new();
         info!(
             "broadcast REG2 to {} uplinks ({} bytes)",
@@ -559,10 +588,14 @@ impl SrtlaRegistrationManager {
     }
 
     /// Undo this broadcast's grant for a datagram that was not sent, while
-    /// preserving any grant that an earlier REG2 is still using.
+    /// preserving any grant that an earlier REG2 is still using, and have the
+    /// next tick send it again.
     pub fn broadcast_reg2_not_sent(&mut self, broadcast: &Reg2Broadcast, conn_id: u64) {
         if broadcast.new_reg3_grants.contains(&conn_id) {
             self.revoke_reg3_grant(conn_id);
+        }
+        if !self.is_connected_snapshot(conn_id) {
+            self.join_not_sent(conn_id);
         }
     }
 
@@ -599,7 +632,7 @@ impl SrtlaRegistrationManager {
             // A REG2 still in flight was sent with the dropped id. Its late
             // REG3 would admit the group again before the new REG1, so the
             // grants go with the group.
-            self.awaiting_reg3.clear();
+            self.forget_joins();
             self.group_recovery = Some(GroupRecovery {
                 conn_id,
                 deadline_ms: now_ms + REG2_TIMEOUT * 1000,
@@ -657,6 +690,8 @@ impl SrtlaRegistrationManager {
             if self.srtla_id[..] != *id {
                 // A new group: the receiver has not answered REG3 to this id yet.
                 self.group_admitted = false;
+                // A REG3 to the old id must not register an uplink in this one.
+                self.forget_joins();
             }
             self.srtla_id.copy_from_slice(id);
             debug!(
@@ -703,6 +738,7 @@ impl SrtlaRegistrationManager {
             return false;
         }
         self.revoke_reg3_grant(conn_id);
+        self.unsent_joins.retain(|id| *id != conn_id);
         if self
             .group_recovery
             .as_ref()
@@ -909,6 +945,7 @@ impl SrtlaRegistrationManager {
             self.reg1_target_conn = None;
         }
         self.awaiting_reg3.retain(|id| !removed.contains(id));
+        self.unsent_joins.retain(|id| !removed.contains(id));
         self.connected_snapshot.retain(|id| !removed.contains(id));
         self.group_checks.retain(|id| !removed.contains(id));
         if self
@@ -1047,6 +1084,67 @@ mod tests {
         reg.broadcast_reg2_not_sent(&broadcast, 7);
         reg.broadcast_reg2_not_sent(&broadcast, 8);
         assert_eq!(reg.awaiting_reg3.as_slice(), &[8, 9]);
+    }
+
+    #[test]
+    fn an_unsent_join_stays_owed_after_a_sibling_registers() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let links = [7, 8].map(|id| {
+            SrtlaConnection::new_registering(
+                id,
+                id.to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                1_000,
+            )
+        });
+        reg.broadcast_reg2_pending = true;
+        let broadcast = reg.take_reg2_broadcast(&links).expect("a REG2 broadcast");
+        reg.broadcast_reg2_not_sent(&broadcast, 7);
+
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(reg.process_registration_packet(8, &reg3, 1_010).is_some());
+        assert_eq!(reg.take_unsent_joins().as_slice(), &[7]);
+        assert!(reg.take_unsent_joins().is_empty(), "taken once");
+
+        reg.join_not_sent(7);
+        let _ = reg.build_reg1_for(8, 1_020);
+        assert!(reg.take_unsent_joins().is_empty(), "a group start owns it");
+        reg.reg1_not_sent(8, 1_020);
+        reg.note_reg2_sent(7);
+        assert!(reg.take_unsent_joins().is_empty(), "the retry left");
+        assert!(reg.is_awaiting_reg3(7));
+    }
+
+    #[test]
+    fn a_new_group_drops_the_old_groups_grants_and_the_same_group_keeps_them() {
+        let reg2_with = |reg: &SrtlaRegistrationManager, tail: u8| {
+            let mut id = *reg.srtla_id();
+            id[SRTLA_ID_LEN / 2..].fill(tail);
+            RegPacket::reg2(&id)
+        };
+        let mut reg = SrtlaRegistrationManager::new();
+        let _ = reg.build_reg1_for(7, 1_000);
+        let first = reg2_with(&reg, 0xa5);
+        reg.process_registration_packet(7, &first, 1_010);
+        let _ = reg.take_reg2_broadcast(&[]);
+        reg.note_reg2_sent(8);
+        reg.join_not_sent(9);
+
+        let _ = reg.build_reg1_for(7, 2_000);
+        reg.process_registration_packet(7, &first, 2_010);
+        assert!(reg.is_awaiting_reg3(8), "the receiver kept the group");
+
+        let _ = reg.build_reg1_for(7, 3_000);
+        let second = reg2_with(&reg, 0x5a);
+        reg.process_registration_packet(7, &second, 3_010);
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(reg.process_registration_packet(8, &reg3, 3_020).is_none());
+        assert!(
+            !reg.group_joinable(),
+            "the old group's reply admits nothing"
+        );
+        assert!(reg.reg2_broadcast_pending());
+        assert!(reg.unsent_joins.is_empty());
     }
 
     #[test]
