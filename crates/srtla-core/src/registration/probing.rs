@@ -73,6 +73,13 @@ impl SrtlaRegistrationManager {
         }
     }
 
+    /// Drop an uplink that cannot reach the receiver from this round, so it is
+    /// no REG1 target either, not even as the fallback. It joins later through
+    /// its reconnect.
+    pub fn exclude_from_probing(&mut self, conn_id: u64) {
+        self.probe_results.retain(|r| r.conn_id != conn_id);
+    }
+
     pub fn handle_probe_response(&mut self, conn_id: u64, now: u64) {
         if self.probing_state != ProbingState::WaitingForProbes {
             return;

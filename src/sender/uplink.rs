@@ -63,6 +63,14 @@ impl ConnIo {
         }
     }
 
+    /// Whether the socket talks to the receiver this uplink belongs to now.
+    /// After a re-home whose socket rebuild failed, the old socket still talks
+    /// to the old receiver. Until it is rebuilt, the old receiver must get
+    /// nothing from the new registration, and no reply from it may count.
+    pub(super) fn reaches_receiver(&self) -> bool {
+        self.socket.sends_to(self.remote)
+    }
+
     /// Send a control-plane frame, zero-padding it to [`MIN_CONTROL_PKT_LEN`]
     /// when it is smaller.
     ///
@@ -70,7 +78,14 @@ impl ConnIo {
     /// already at or above the minimum go out unchanged; smaller ones go out as
     /// a 32-byte frame with trailing zeros. This attempts one send without
     /// waiting for the socket. `WouldBlock` means no datagram was queued.
+    /// `AddrNotAvailable` means the socket still talks to the previous receiver.
     pub fn try_send_control_padded(&self, pkt: &[u8]) -> io::Result<usize> {
+        if !self.reaches_receiver() {
+            return Err(io::Error::new(
+                ErrorKind::AddrNotAvailable,
+                "the socket still sends to the previous receiver",
+            ));
+        }
         if pkt.len() >= MIN_CONTROL_PKT_LEN {
             self.socket.try_send(pkt)
         } else {
@@ -78,19 +93,6 @@ impl ConnIo {
             padded[..pkt.len()].copy_from_slice(pkt);
             self.socket.try_send(&padded)
         }
-    }
-
-    /// Send a REG2, but only to the receiver this uplink belongs to now. After a
-    /// re-home whose socket rebuild failed, the old socket still sends to the
-    /// old receiver, which must not get the new group's join.
-    pub(super) fn try_send_reg2(&self, pkt: &[u8]) -> io::Result<usize> {
-        if !self.socket.sends_to(self.remote) {
-            return Err(io::Error::new(
-                ErrorKind::AddrNotAvailable,
-                "the socket still sends to the previous receiver",
-            ));
-        }
-        self.try_send_control_padded(pkt)
     }
 
     pub(super) fn try_send_reg1(
@@ -101,12 +103,14 @@ impl ConnIo {
         now: u64,
     ) -> io::Result<usize> {
         let result = self.try_send_control_padded(pkt);
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        if let Err(e) = &result
+            && matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::AddrNotAvailable
+            )
         {
             reg.reg1_not_sent(conn_id, now);
-            debug!("REG1 not sent on uplink {conn_id:x}: socket is not writable");
+            debug!("REG1 not sent on uplink {conn_id:x}: {e}");
         }
         result
     }
@@ -124,10 +128,16 @@ pub(super) fn start_uplink_probes(
     now: u64,
 ) {
     for (conn_id, pkt) in reg.start_probing(connections, now) {
-        if conn_io.get(&conn_id).is_none_or(|io| {
-            io.try_send_control_padded(&pkt)
-                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
-        }) {
+        let Some(io) = conn_io.get(&conn_id) else {
+            reg.probe_not_sent(conn_id);
+            continue;
+        };
+        if !io.reaches_receiver() {
+            reg.exclude_from_probing(conn_id);
+        } else if io
+            .try_send_control_padded(&pkt)
+            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        {
             reg.probe_not_sent(conn_id);
         }
     }

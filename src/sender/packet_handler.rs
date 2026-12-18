@@ -290,9 +290,10 @@ pub(crate) async fn handle_uplink_packet_at(
     }
     // A datagram the link's previous socket queued before a rebuild belongs to
     // a peer the link no longer talks to. Counting it (a late REG3, say) would
-    // credit the new socket's address with a registration it never made.
+    // credit the new socket's address with a registration it never made. The
+    // same goes for a socket a re-home could not rebuild yet.
     if let Some(io) = conn_io.get(&packet.conn_id)
-        && io.socket.generation() != packet.generation
+        && (io.socket.generation() != packet.generation || !io.reaches_receiver())
     {
         debug!(
             "dropping a datagram from a retired socket of uplink {}",

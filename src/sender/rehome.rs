@@ -370,22 +370,36 @@ mod tests {
         .await
     }
 
+    struct FailBind;
+    impl crate::net::UplinkBinder for FailBind {
+        fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
+            anyhow::bail!("temporary bind failure")
+        }
+    }
+
+    fn receiver() -> std::net::UdpSocket {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    }
+
+    fn socket_to(remote: SocketAddr) -> Arc<crate::net::BatchUdpSocket> {
+        Arc::new(crate::net::BatchUdpSocket::new(receiver().into(), remote).unwrap())
+    }
+
+    /// The type of every datagram waiting at `socket`.
+    fn received(socket: &std::net::UdpSocket) -> Vec<u16> {
+        let mut buf = [0u8; 1500];
+        let mut types = Vec::new();
+        while let Ok(n) = socket.recv(&mut buf) {
+            assert!(n >= 2);
+            types.push(u16::from_be_bytes([buf[0], buf[1]]));
+        }
+        types
+    }
+
     #[tokio::test]
     async fn a_failed_rebuild_keeps_the_new_join_from_the_old_receiver() {
-        struct FailBind;
-        impl crate::net::UplinkBinder for FailBind {
-            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
-                anyhow::bail!("temporary bind failure")
-            }
-        }
-        let receiver = || {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            socket.set_nonblocking(true).unwrap();
-            socket
-        };
-        let socket_to = |remote: SocketAddr| {
-            Arc::new(crate::net::BatchUdpSocket::new(receiver().into(), remote).unwrap())
-        };
         let old = receiver();
         let new = receiver();
         let old_addr = old.local_addr().unwrap();
@@ -469,6 +483,146 @@ mod tests {
             assert_eq!(bond.reg.is_awaiting_reg3(id), repaired);
             assert_eq!(joined(&new), repaired);
         }
+    }
+
+    /// Two uplinks of which the first `failing` ones cannot rebuild their
+    /// socket, moved from `old` to `new`.
+    async fn moved_with_failed_rebuilds(
+        old: SocketAddr,
+        new: SocketAddr,
+        failing: usize,
+        packet_tx: &UnboundedSender<UplinkPacket>,
+        now: u64,
+    ) -> Bond {
+        let mut bond = Bond::new(old).await;
+        for conn in &mut bond.connections[..failing] {
+            // In reconnect backoff, so no tick here rebuilds the socket.
+            conn.reconnection.last_reconnect_attempt_ms = now;
+            conn.reconnection.reconnect_failure_count = 5;
+            let io = bond.conn_io.get_mut(&conn.conn_id).unwrap();
+            io.binder = Arc::new(FailBind);
+            io.socket = socket_to(old);
+        }
+        rehome_bond(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.reg,
+            &mut bond.seq_tracker,
+            &mut bond.reader_handles,
+            packet_tx,
+            &[new],
+            now,
+        )
+        .await;
+        bond
+    }
+
+    async fn tick(bond: &mut Bond, packet_tx: &UnboundedSender<UplinkPacket>, now: u64) {
+        crate::sender::housekeeping::handle_housekeeping(
+            &mut bond.connections,
+            &mut bond.conn_io,
+            &mut bond.reg,
+            &mut bond.seq_tracker,
+            None,
+            false,
+            now,
+            &mut None,
+            &mut bond.reader_handles,
+            packet_tx,
+            &mut RehomeGate::new(false),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A REG_NGP arrives on the socket this uplink has now.
+    async fn hear_ngp(bond: &mut Bond, conn_id: ConnectionId, now: u64) {
+        let (instant_tx, _instant_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::DynamicConfig::new();
+        crate::sender::packet_handler::handle_uplink_packet_at(
+            UplinkPacket {
+                conn_id,
+                generation: bond.conn_io[&conn_id].socket.generation(),
+                bytes: smallvec::SmallVec::from_slice_copy(
+                    &srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes(),
+                ),
+            },
+            &mut bond.connections,
+            &bond.conn_io,
+            &mut bond.reg,
+            &instant_tx,
+            &mut crate::sender::ClientDedup::new(),
+            None,
+            &listener,
+            &mut bond.seq_tracker,
+            &config.snapshot(),
+            &config,
+            now,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_old_receiver_cannot_win_the_new_registration() {
+        use srtla_protocol::{SRTLA_TYPE_REG1, SRTLA_TYPE_REG2};
+        let (old, new) = (receiver(), receiver());
+        let (old_addr, new_addr) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        let now = now_ms();
+        let mut bond = moved_with_failed_rebuilds(old_addr, new_addr, 1, &packet_tx, now).await;
+        let (stuck, works) = (bond.connections[0].conn_id, bond.connections[1].conn_id);
+        assert!(received(&old).is_empty(), "no probe to the old receiver");
+        assert_eq!(received(&new), [SRTLA_TYPE_REG2]);
+
+        // The old receiver answers first, the new one later.
+        hear_ngp(&mut bond, stuck, now + 5).await;
+        hear_ngp(&mut bond, works, now + 25).await;
+        tick(&mut bond, &packet_tx, now + 30).await;
+        assert_eq!(bond.reg.pending_reg2_conn(), Some(works));
+        assert!(received(&old).is_empty());
+        assert_eq!(received(&new), [SRTLA_TYPE_REG1]);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_probe_round_never_falls_back_to_the_old_receiver() {
+        use srtla_protocol::SRTLA_TYPE_REG1;
+        let (old, new) = (receiver(), receiver());
+        let (old_addr, new_addr) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        let now = now_ms();
+        let mut bond = moved_with_failed_rebuilds(old_addr, new_addr, 1, &packet_tx, now).await;
+        let works = bond.connections[1].conn_id;
+        tick(&mut bond, &packet_tx, now + 2_001).await;
+        assert_eq!(bond.reg.pending_reg2_conn(), Some(works));
+        assert!(received(&old).is_empty());
+        assert_eq!(received(&new).last(), Some(&SRTLA_TYPE_REG1));
+    }
+
+    #[tokio::test]
+    async fn a_bond_with_no_rebuilt_socket_registers_once_one_is_back() {
+        use srtla_protocol::SRTLA_TYPE_REG1;
+        let (old, new) = (receiver(), receiver());
+        let (old_addr, new_addr) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        let now = now_ms();
+        let mut bond = moved_with_failed_rebuilds(old_addr, new_addr, 2, &packet_tx, now).await;
+        let first = bond.connections[0].conn_id;
+        tick(&mut bond, &packet_tx, now + 1_000).await;
+        hear_ngp(&mut bond, first, now + 1_010).await;
+        tick(&mut bond, &packet_tx, now + 2_000).await;
+        assert_eq!(bond.reg.pending_reg2_conn(), None);
+        assert!(received(&old).is_empty());
+
+        let io = bond.conn_io.get_mut(&first).unwrap();
+        io.binder = Arc::new(crate::net::SourceIpBinder);
+        bond.connections[0].reconnection.last_reconnect_attempt_ms = 0;
+        bond.connections[0].reconnection.reconnect_failure_count = 0;
+        tick(&mut bond, &packet_tx, now + 20_000).await;
+        hear_ngp(&mut bond, first, now + 20_010).await;
+        tick(&mut bond, &packet_tx, now + 21_000).await;
+        assert!(received(&new).contains(&SRTLA_TYPE_REG1));
+        assert!(received(&old).is_empty());
     }
 
     #[test]
