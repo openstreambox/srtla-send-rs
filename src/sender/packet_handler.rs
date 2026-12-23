@@ -763,10 +763,13 @@ async fn send_connection_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    let result = {
+    let (result, accepted) = {
         let bufs = batch.datagrams();
-        crate::net::send_all_datagrams(socket, &bufs).await
+        let result = crate::net::send_all_datagrams(socket, &bufs).await;
+        let accepted = crate::net::accepted_bytes(&bufs, &result);
+        (result, accepted)
     };
+    conn.note_bytes_accepted(accepted);
     conn.recycle_batch(batch);
     result?;
     Ok(())
@@ -1059,6 +1062,50 @@ mod tests {
         assert!(connections[0].connected);
         assert!(conn_io[&conn_id].socket.last_sent_ms().is_some());
         assert_eq!(seq_tracker.get(7, now), Some(conn_id));
+    }
+
+    /// The kernel accepted the whole batch: the accepted count matches the
+    /// queued one.
+    #[tokio::test]
+    async fn a_flush_counts_the_bytes_the_kernel_accepted() {
+        let mut connections = vec![create_test_connection().await];
+        let mut conn_io = crate::test_helpers::create_test_conn_io_map(&connections);
+        let now = srtla_core::utils::now_ms();
+        let mut seq_tracker = SequenceTracker::new();
+        connections[0].queue_data_packet(&[0u8; 1316], Some(7), now);
+        connections[0].queue_data_packet(&[0u8; 100], Some(8), now);
+        assert_eq!(connections[0].bytes_accepted_total(), 0, "queued, not sent");
+
+        flush_all_batches(&mut connections, &mut conn_io, &mut seq_tracker).await;
+
+        assert!(connections[0].connected);
+        assert_eq!(connections[0].bytes_accepted_total(), 1_416);
+        assert_eq!(connections[0].session_bytes_sent(), 1_416);
+    }
+
+    /// A refused batch never reaches the interface: the queue-time total still
+    /// counts it, the accepted count does not, and recovery keeps both in the
+    /// same run.
+    #[tokio::test]
+    async fn a_refused_flush_counts_nothing_as_accepted() {
+        let mut connections = vec![create_test_connection().await];
+        let conn_id = connections[0].conn_id;
+        let epoch = connections[0].bytes_sent_epoch();
+        let mut conn_io = ConnIoMap::new();
+        conn_io.insert(conn_id, unsendable_conn_io());
+        let now = srtla_core::utils::now_ms();
+        let mut seq_tracker = SequenceTracker::new();
+        connections[0].queue_data_packet(&[0u8; 1316], Some(4242), now);
+
+        flush_all_batches(&mut connections, &mut conn_io, &mut seq_tracker).await;
+
+        assert!(
+            !connections[0].connected,
+            "precondition: the socket must really have refused the batch"
+        );
+        assert_eq!(connections[0].session_bytes_sent(), 1_316);
+        assert_eq!(connections[0].bytes_accepted_total(), 0);
+        assert_eq!(connections[0].bytes_sent_epoch(), epoch);
     }
 
     /// Whichever link carries a retransmit takes over the sequence in the

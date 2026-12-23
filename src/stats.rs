@@ -87,6 +87,17 @@ pub struct LinkStats {
     /// Wire bytes this link has sent for the whole process lifetime (ADR-002).
     /// Survives a socket replacement; restarts only when the process does.
     pub bytes_sent_total: u64,
+    /// Identifies the run of `bytes_sent_total` and `bytes_accepted_total`:
+    /// set when the link's connection is created, kept when its socket is
+    /// replaced (the counts carry on), and never repeated within one
+    /// `sender_session_id`. Two snapshots' counts differ by the bytes between
+    /// them only when both the session and the epoch match.
+    pub bytes_sent_epoch: u64,
+    /// Bytes of this link's datagrams the kernel accepted for sending, counted
+    /// when `sendmmsg` confirms them. Unlike `bytes_sent_total`, counted when a
+    /// datagram is queued, it leaves out the part of a batch a failed send
+    /// never handed to the kernel. Same run as `bytes_sent_total`.
+    pub bytes_accepted_total: u64,
 
     // --- RTT baseline tracking ---
     /// Dual-window minimum RTT baseline in milliseconds.
@@ -267,6 +278,8 @@ impl Default for LinkStats {
             nak_count: 0,
             bitrate_bytes_per_sec: 0,
             bytes_sent_total: 0,
+            bytes_sent_epoch: 0,
+            bytes_accepted_total: 0,
             rtt_min_ms: 0.0,
             rtt_velocity: 0.0,
             base_score: 0,
@@ -301,6 +314,44 @@ impl Default for LinkStats {
         }
     }
 }
+
+/// [`StatsSnapshot::sender_session_id`]: drawn once per process.
+pub fn sender_session_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| format!("{:032x}", rand::random::<u128>()))
+}
+
+/// The host's `CLOCK_MONOTONIC` in ms, for [`StatsSnapshot::snapshot_mono_ms`].
+///
+/// Not [`now_ms`]: that is anchored per process, so a reader on the same host
+/// could not compare it with its own clock. Falls back to [`now_ms`] where the
+/// clock is unavailable (non-unix builds), which keeps differences valid; the
+/// second value names the clock for [`StatsSnapshot::snapshot_clock`].
+pub fn host_monotonic_ms() -> (u64, &'static str) {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec for the duration of the
+        // call, and CLOCK_MONOTONIC is always supported on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            let ms = (ts.tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add(ts.tv_nsec as u64 / 1_000_000);
+            return (ms, SNAPSHOT_CLOCK_MONOTONIC);
+        }
+    }
+    (now_ms(), SNAPSHOT_CLOCK_PROCESS)
+}
+
+/// [`StatsSnapshot::snapshot_clock`] when `snapshot_mono_ms` is the host's
+/// `CLOCK_MONOTONIC`.
+pub const SNAPSHOT_CLOCK_MONOTONIC: &str = "monotonic";
+/// [`StatsSnapshot::snapshot_clock`] when it is only this process's clock:
+/// good for differences between two snapshots, not for an age.
+pub const SNAPSHOT_CLOCK_PROCESS: &str = "process";
 
 /// Aggregate statistics snapshot.
 #[derive(Clone, Debug, Serialize)]
@@ -346,6 +397,19 @@ pub struct StatsSnapshot {
     /// from its own RTT samples in that case.
     pub negotiated_latency_ms: u32,
 
+    /// This sender process: 128 random bits in hex, drawn once at start, so a
+    /// restarted sender (whose counters start over) is never mistaken for the
+    /// same one.
+    pub sender_session_id: String,
+    /// The host's `CLOCK_MONOTONIC` (ms) when this snapshot was sampled. Two
+    /// snapshots are differenced on it, and a reader on the same host gets the
+    /// sample's age as its own `CLOCK_MONOTONIC` minus this.
+    pub snapshot_mono_ms: u64,
+    /// Which clock `snapshot_mono_ms` is: `monotonic` (the host's
+    /// `CLOCK_MONOTONIC`, comparable with a same-host reader's own) or
+    /// `process` (this process's clock, good for differences only).
+    pub snapshot_clock: &'static str,
+
     /// Per-link details
     pub links: Vec<LinkStats>,
 
@@ -373,6 +437,9 @@ impl Default for StatsSnapshot {
             weak_link_estimated_max_delay_ms: 0,
             weak_link_selected_delay_ms: 0,
             negotiated_latency_ms: 0,
+            sender_session_id: sender_session_id().to_string(),
+            snapshot_mono_ms: 0,
+            snapshot_clock: SNAPSHOT_CLOCK_PROCESS,
             links: Vec::new(),
             bind_map: crate::bind_map::BindMapReport::default(),
         }
@@ -540,6 +607,7 @@ impl SharedStats {
 
         let session_bytes_sent = self.observe_session_bytes(connections);
 
+        let (snapshot_mono_ms, snapshot_clock) = host_monotonic_ms();
         let mut snapshot = StatsSnapshot {
             mode: format!("{}", config.mode),
             quality_enabled,
@@ -550,6 +618,8 @@ impl SharedStats {
                 .unwrap_or(0),
             weak_link_selected_delay_ms: classification.map(|c| c.selected_delay_ms).unwrap_or(0),
             negotiated_latency_ms: config.negotiated_latency_ms,
+            snapshot_mono_ms,
+            snapshot_clock,
             ..Default::default()
         };
 
@@ -634,6 +704,8 @@ impl SharedStats {
                 nak_count: t.nak_count,
                 bitrate_bytes_per_sec: (t.bitrate_mbps * 1_000_000.0 / 8.0) as u32,
                 bytes_sent_total: conn.session_bytes_sent(),
+                bytes_sent_epoch: t.bytes_sent_epoch,
+                bytes_accepted_total: t.bytes_accepted_total,
                 rtt_min_ms: t.rtt_min_ms,
                 rtt_velocity: t.rtt_velocity,
                 base_score: t.base_score,

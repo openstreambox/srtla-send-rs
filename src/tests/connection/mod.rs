@@ -15,3 +15,6 @@ pub mod registration_tests;
 
 #[cfg(test)]
 pub mod socket_generation_tests;
+
+#[cfg(all(test, unix))]
+pub mod byte_epoch_tests;

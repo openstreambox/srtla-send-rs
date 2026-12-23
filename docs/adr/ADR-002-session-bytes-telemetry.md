@@ -136,6 +136,40 @@ tick are banked before any link is removed. This extra observation does not
 update the stats snapshot. The next housekeeping update includes the banked
 bytes and prunes bookkeeping for the departed links.
 
+### Sampling time and byte epochs
+
+The counters in one snapshot are sampled together on a housekeeping tick and
+published until the next one, so `last_updated_ms` (the write) can be later than
+the counters it carries. A consumer that pairs these counts with its own
+measurements needs the sampling time and needs to know when a link's count
+started again. Four optional fields, added later on the same additive terms
+(`schema_version` stays `1`), carry that:
+
+- `sender_session_id` (top level): 32 hex digits drawn at random once per
+  sender process. The stats file path is reused across launches, and a
+  restarted sender numbers its epochs from 1 again, so only this tells two
+  processes' samples apart.
+- `snapshot_mono_ms` (top level): the host's `CLOCK_MONOTONIC` in
+  milliseconds when the counters were sampled, written only when the sender
+  could read that clock.
+- `connections[].bytes_sent_epoch`: set when the link's connection is created,
+  kept across a socket replacement (the count survives it, see the table above),
+  unique within one `sender_session_id`. A link a reload removes and adds again
+  counts from 0 under a new epoch.
+- `connections[].bytes_accepted_total`: the link's bytes the kernel accepted
+  for sending, counted when `sendmmsg` confirms them, in the same run as
+  `bytes_sent_total`.
+
+Between two snapshots with the same `sender_session_id` and the same epoch, a
+link's `bytes_sent_total` grew by exactly the bytes queued on it between their
+sampling times, and `bytes_accepted_total` by the part of those (and of bytes
+queued earlier) the kernel accepted. A batch that fails to send stays in
+`bytes_sent_total` but never reaches the interface. The bond total grows by the
+sum of the links' `bytes_sent_total` growths unless a link came and went
+between the two samples. A consumer rebaselines whenever the session or the
+epoch differs. Older producers omit these fields; a consumer then cannot place
+the counts in time or tell a restart from one run, and must not try.
+
 ### Consumer contract
 
 `bytes_sent_total` is `z.number().int().min(0).optional()` at both scopes in
