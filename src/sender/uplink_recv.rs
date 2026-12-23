@@ -86,9 +86,19 @@ pub(crate) async fn process_uplink_packet_at(
             return Ok(incoming);
         }
 
+        // Checked before the arrival is recorded: it asks whether the link was
+        // silent until this packet.
+        if conn.wants_wake_keepalive(now) {
+            debug!(
+                "{}: heard again while held out, sending a keepalive now",
+                conn.label
+            );
+            incoming.keepalive_send = Some(conn.keepalive_packet(now));
+        }
         conn.note_packet_received(now);
 
         if pt == SRT_TYPE_ACK {
+            conn.note_srt_ack_rx(now);
             if let Some(ack) = ControlPacket::parse_srt_ack(data) {
                 incoming.ack_numbers.push(ack);
             }

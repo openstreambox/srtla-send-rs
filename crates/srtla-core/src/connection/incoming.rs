@@ -1,5 +1,5 @@
 use smallvec::SmallVec;
-use srtla_protocol::SRTLA_TYPE_REG1_LEN;
+use srtla_protocol::{SRTLA_KEEPALIVE_EXT_LEN, SRTLA_TYPE_REG1_LEN};
 
 #[derive(Default)]
 pub struct SrtlaIncoming {
@@ -19,4 +19,10 @@ pub struct SrtlaIncoming {
     /// rather than per-link: the shell stores it on the shared config, where the
     /// delay budget in `ConfigSnapshot` picks it up.
     pub negotiated_latency_ms: Option<u16>,
+    /// Keepalive to transmit on THIS connection's socket at once: the link was
+    /// held out after going silent and has just heard from the receiver again,
+    /// so its echo is the quickest delivery proof (see
+    /// `SrtlaConnection::wants_wake_keepalive`). Sent by the shell like
+    /// `reg1_send`.
+    pub keepalive_send: Option<[u8; SRTLA_KEEPALIVE_EXT_LEN]>,
 }
