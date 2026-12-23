@@ -14,6 +14,12 @@ pub struct SrtlaIncoming {
     /// uplink I/O. Boxed so this rare field does not inflate every per-packet
     /// `SrtlaIncoming` stack frame by 258 bytes.
     pub reg1_send: Option<Box<[u8; SRTLA_TYPE_REG1_LEN]>>,
+    /// The receiver answered a group check with REG_NGP. The shell takes
+    /// every registered uplink out of the group that is gone.
+    pub group_lost: bool,
+    /// The receiver's REG2 was accepted on this connection. The shell
+    /// broadcasts the group's REG2 on every uplink now.
+    pub reg2_accepted: bool,
     /// TSBPD receive delay (ms) the far-end SRT listener declared in its
     /// handshake response, when one just crossed this link. Session-scoped
     /// rather than per-link: the shell stores it on the shared config, where the

@@ -125,7 +125,7 @@ mod tests {
         let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seq_tracker = SequenceTracker::new();
+        let mut seq_tracker = SequenceTracker::new();
         let config = DynamicConfig::new();
         let acks: Vec<u32> = (1..=10).collect();
 
@@ -144,7 +144,7 @@ mod tests {
                 &mut dedup,
                 None,
                 &listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config.snapshot(),
                 &config,
             )

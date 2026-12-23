@@ -29,7 +29,7 @@ mod tests {
         let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seq_tracker = SequenceTracker::new();
+        let mut seq_tracker = SequenceTracker::new();
         let config = DynamicConfig::new();
 
         for (generation, registers) in [(live_generation + 1_000, false), (live_generation, true)] {
@@ -49,7 +49,7 @@ mod tests {
                 &mut dedup,
                 None,
                 &listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config.snapshot(),
                 &config,
             )
@@ -74,7 +74,7 @@ mod tests {
         let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seq_tracker = SequenceTracker::new();
+        let mut seq_tracker = SequenceTracker::new();
         let config = DynamicConfig::new();
         let now = srtla_core::utils::now_ms();
         for seq in 0..20u32 {
@@ -105,7 +105,7 @@ mod tests {
                 &mut dedup,
                 None,
                 &listener,
-                &seq_tracker,
+                &mut seq_tracker,
                 &config.snapshot(),
                 &config,
             )
