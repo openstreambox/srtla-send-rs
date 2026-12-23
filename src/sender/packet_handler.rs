@@ -870,6 +870,53 @@ mod tests {
     use crate::net::{BatchUdpSocket, SourceIpBinder};
     use crate::test_helpers::create_test_connection;
 
+    #[tokio::test]
+    async fn reg3_retires_group_wait_before_the_next_housekeeping_rebind() {
+        use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG3};
+
+        let mut connections = [create_test_connection().await];
+        let id = connections[0].conn_id;
+        let now = 10_000;
+        connections[0].reset_for_reconnect(now);
+        let mut reg = SrtlaRegistrationManager::new();
+        let _ = reg.build_reg1_for(id, now);
+        reg.process_registration_packet(id, &reg.current_group_reg2(), now + 5);
+        let _ = reg.reg_driver_pending_sends(&connections, now + 1_000);
+
+        let config = DynamicConfig::new();
+        let (instant_tx, _instant_rx) = tokio::sync::mpsc::unbounded_channel();
+        handle_uplink_packet_at(
+            UplinkPacket {
+                conn_id: id,
+                generation: 0,
+                bytes: SmallVec::from_slice_copy(&SRTLA_TYPE_REG3.to_be_bytes()),
+            },
+            &mut connections,
+            &ConnIoMap::default(),
+            &mut reg,
+            &instant_tx,
+            &mut ClientDedup::new(),
+            None,
+            &UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            &SequenceTracker::new(),
+            &config.snapshot(),
+            &config,
+            now + 1_005,
+        )
+        .await;
+        assert!(connections[0].connected);
+
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        reg.process_registration_packet(id, &ngp, now + 1_010);
+        assert!(reg.reg1_if_ngp_immediate(id, now + 1_010).is_none());
+
+        connections[0].reset_for_reconnect(now + 2_000);
+        let _ = reg.build_reg2(id);
+        reg.update_active_connections(&connections);
+        reg.process_registration_packet(id, &ngp, now + 2_005);
+        assert!(reg.reg1_if_ngp_immediate(id, now + 2_005).is_some());
+    }
+
     /// An uplink whose socket can never send: an IPv4 socket pinned to an IPv6
     /// peer, so `sendmmsg`/`sendto` fails immediately (EAFNOSUPPORT / EINVAL)
     /// rather than blocking or succeeding. That is the whole fake-socket seam
