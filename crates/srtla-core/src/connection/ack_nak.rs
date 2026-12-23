@@ -186,6 +186,32 @@ impl SrtlaConnection {
         });
     }
 
+    /// Whether the receiver has not reported `seq`, a data packet this link
+    /// sent, as arrived.
+    ///
+    /// The packet log alone cannot answer that: a loss report takes a packet
+    /// out of it, and on a path that died those are exactly the packets that
+    /// never arrived. So a packet counts as unreported while the cumulative
+    /// SRT ACK has not passed it and either this link still holds it (logged,
+    /// or parked after a loss report) or it is newer than everything the
+    /// receiver has reported for this link.
+    pub fn has_no_arrival_report(&self, seq: i32) -> bool {
+        let seq = seq_normalize(seq);
+        let after = |mark: i32| mark == NO_ACK_YET || seq_after(seq, mark);
+        after(self.highest_acked_seq)
+            && (after(self.newest_arrival_seq)
+                || self.packet_log.contains_key(&seq)
+                || self.pending_naks.contains_key(&seq))
+    }
+
+    /// Advance [`Self::newest_arrival_seq`] to `seq` if it is newer.
+    fn note_arrival_report(&mut self, seq: i32) {
+        let seq = seq_normalize(seq);
+        if self.newest_arrival_seq == NO_ACK_YET || seq_after(seq, self.newest_arrival_seq) {
+            self.newest_arrival_seq = seq;
+        }
+    }
+
     /// What this link logged for `seq`: `Some(Some(send_ms))` for a first send,
     /// `Some(None)` for a resend, `None` when the link does not hold it.
     pub fn logged_send(&self, seq: i32) -> Option<Option<u64>> {
@@ -219,6 +245,7 @@ impl SrtlaConnection {
         // proves it was lost here, because one link delivers in order.
         if let Some(pending) = self.pending_naks.remove(&seq) {
             self.note_delivery_proof(now_ms);
+            self.note_arrival_report(seq);
             // A resend logged after the NAK makes the ACK ambiguous between
             // the two copies, so it yields no round trip.
             if self.packet_log.remove(&seq).is_some() {
@@ -234,6 +261,7 @@ impl SrtlaConnection {
         let logged = self.packet_log.remove(&seq);
         if let Some(sent_ms) = logged {
             self.in_flight_packets = self.packet_log.len() as i32;
+            self.note_arrival_report(seq);
 
             // Delivery proof for `stall_deselect`: this link OWNED the acked seq,
             // the strongest per-link proof it is still moving data. The other
@@ -314,6 +342,7 @@ impl SrtlaConnection {
     /// not the session.
     pub fn reset_srt_session(&mut self) {
         self.highest_acked_seq = NO_ACK_YET;
+        self.newest_arrival_seq = NO_ACK_YET;
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
@@ -750,6 +779,91 @@ mod tests {
         assert_eq!(conn.in_flight_packets, 0);
         assert_eq!(conn.congestion.nak_count, naks + 1);
         assert!(conn.window < window);
+    }
+
+    /// A loss report takes a packet out of the log without saying whether it
+    /// arrived. What the receiver reported for this link, and how far the
+    /// cumulative ACK got, decide instead.
+    #[tokio::test]
+    async fn a_packet_is_unreported_until_the_receiver_says_it_arrived() {
+        for classic_mode in [false, true] {
+            let mut conn = create_test_connection().await;
+            for seq in 40..=44 {
+                conn.register_packet(seq, 1_000);
+            }
+            assert!((40..=44).all(|seq| conn.has_no_arrival_report(seq)));
+
+            // Reported lost, and in enhanced mode charged after the wait: the
+            // log no longer holds 41 and 43, but nothing says they arrived.
+            assert!(conn.handle_nak(41, classic_mode, 1_020));
+            assert!(conn.handle_nak(43, classic_mode, 1_020));
+            conn.expire_pending_naks(1_020 + PENDING_NAK_TIMEOUT_MS);
+            assert!(!conn.packet_log.contains_key(&41));
+            assert!(conn.has_no_arrival_report(41), "classic={classic_mode}");
+            assert!(conn.has_no_arrival_report(43), "classic={classic_mode}");
+
+            // The receiver reports 42 on this link. 42 has arrived; 41 is
+            // older and no longer held, so it is the encoder's to repair; 40
+            // is older and still open; 43 and 44 came after.
+            assert!(conn.handle_srtla_ack_specific(42, classic_mode, 1_030));
+            assert!(!conn.has_no_arrival_report(42));
+            assert!(!conn.has_no_arrival_report(41));
+            assert!(conn.has_no_arrival_report(40));
+            assert!(conn.has_no_arrival_report(43));
+            assert!(conn.has_no_arrival_report(44));
+
+            // The cumulative ACK passes 43: the receiver has everything up to
+            // it, whichever link carried it.
+            conn.handle_srt_ack(43, 1_040, false);
+            assert!((40..=43).all(|seq| !conn.has_no_arrival_report(seq)));
+            assert!(conn.has_no_arrival_report(44));
+        }
+    }
+
+    #[tokio::test]
+    async fn arrival_reports_start_over_with_the_link() {
+        let mut conn = create_test_connection().await;
+        conn.register_packet(40, 1_000);
+        assert!(conn.handle_srtla_ack_specific(40, false, 1_010));
+        assert_eq!(conn.newest_arrival_seq, 40);
+        // An older report does not move the mark back.
+        conn.register_packet(39, 1_011);
+        assert!(conn.handle_srtla_ack_specific(39, false, 1_020));
+        assert_eq!(conn.newest_arrival_seq, 40);
+
+        conn.mark_for_recovery();
+        assert_eq!(conn.newest_arrival_seq, NO_ACK_YET);
+        assert!(
+            conn.has_no_arrival_report(12),
+            "a new SRT session may start anywhere in the sequence space"
+        );
+    }
+
+    #[tokio::test]
+    async fn arrival_reports_start_over_with_the_srt_session() {
+        for classic_mode in [true, false] {
+            let mut conn = create_test_connection().await;
+            // The old session ran far ahead of where the next one starts.
+            conn.register_packet(1_000_000, 1_000);
+            assert!(conn.handle_srtla_ack_specific(1_000_000, classic_mode, 1_010));
+            assert_eq!(conn.newest_arrival_seq, 1_000_000);
+
+            // The encoder dials again on the live bond and starts at 40.
+            conn.reset_srt_session();
+            assert_eq!(conn.newest_arrival_seq, NO_ACK_YET);
+            for seq in 40..=42 {
+                conn.register_packet(seq, 2_000);
+            }
+
+            // Two packets are reported lost and the reports expire: the link
+            // holds neither any more, and nothing says they arrived.
+            assert!(conn.handle_nak(40, classic_mode, 2_020));
+            assert!(conn.handle_nak(41, classic_mode, 2_020));
+            conn.expire_pending_naks(2_020 + PENDING_NAK_TIMEOUT_MS);
+            assert!(conn.has_no_arrival_report(40), "classic={classic_mode}");
+            assert!(conn.has_no_arrival_report(41), "classic={classic_mode}");
+            assert!(conn.has_no_arrival_report(42), "classic={classic_mode}");
+        }
     }
 
     #[tokio::test]

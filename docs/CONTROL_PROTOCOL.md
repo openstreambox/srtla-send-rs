@@ -111,7 +111,7 @@ The receiver acknowledges each data packet in an SRTLA ACK sent back on the link
 
 | field | meaning |
 | --- | --- |
-| `data_packets_queued_total` | SRT DATA datagrams queued on the link: first sends, retransmits and duplicate probes. Forwarded SRT control traffic is not counted. Queued is not sent: a batch that fails to send still counted. |
+| `data_packets_queued_total` | SRT DATA datagrams queued on the link: first sends, retransmits, duplicate probes and the copies sent for a link a reload removes. Forwarded SRT control traffic is not counted. Queued is not sent: a batch that fails to send still counted. |
 | `srtla_ack_entries_total` | Sequence entries in SRTLA ACKs that arrived on the link's current socket while the sender had the link registered. Every entry counts, including a repeated ACK or a packet that arrived twice. |
 | `last_srtla_ack_age_ms` | Milliseconds since the sender handled a non-empty SRTLA ACK for the link in the current epoch, measured on the sender's monotonic clock when the snapshot is taken (not a socket timestamp). Absent before the first one, never `null`. Keepalive replies do not reset it. |
 | `srtla_ack_epoch` | Changes when the link's connection is created or its socket replaced. Local to the process: a restarted sender starts numbering again. |
