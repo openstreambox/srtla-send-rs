@@ -470,6 +470,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resend_acknowledged_before_it_leaves_the_batch_is_not_in_flight() {
+        // The receiver can have a packet before its resend leaves: the loss
+        // report named a cross-link reorder, or an earlier resend arrived.
+        // The next cumulative ACK clears only what lies after this one, so if
+        // such a resend or its SRTLA ACK is lost, nothing takes it out of the
+        // log again.
+        for first in [1_000, SEQ_MASK - 1] {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|n| first.wrapping_add(n) & SEQ_MASK);
+            let mut conn = create_test_connection().await;
+            let queue = |conn: &mut crate::connection::SrtlaConnection, seq: i32, resend: bool| {
+                let mut packet = [0u8; 16];
+                packet[..4].copy_from_slice(&(seq as u32).to_be_bytes());
+                if resend {
+                    srtla_protocol::SrtData::set_retransmit(&mut packet);
+                }
+                conn.queue_data_packet(&packet, Some(seq as u32), 1_051);
+            };
+            for seq in [a, b, c] {
+                conn.register_packet(seq, 1_000);
+            }
+            conn.handle_srt_ack(a, 1_050, false);
+            assert!(conn.handle_nak(b, false, 1_050));
+
+            queue(&mut conn, b, true);
+            conn.handle_srt_ack(c, 1_052, false);
+            queue(&mut conn, d, false);
+
+            assert_eq!(conn.take_batch(1_066).len(), 2, "both packets still leave");
+            assert_eq!(conn.logged_send(b), None);
+            assert_eq!(conn.logged_send(d), Some(Some(1_051)));
+            assert_eq!(conn.in_flight_packets, 1);
+
+            conn.handle_srt_ack(d, 1_100, false);
+            assert_eq!(conn.in_flight_packets, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn first_ack_after_sentinel_is_accepted() {
         let mut conn = create_test_connection().await;
         assert_eq!(conn.highest_acked_seq, NO_ACK_YET);

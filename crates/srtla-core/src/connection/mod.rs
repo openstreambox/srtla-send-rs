@@ -27,7 +27,7 @@ use tracing::debug;
 use crate::config_snapshot::{
     LATCHED_KEEPALIVE_SPACING_MS, SILENCE_PULL_FLOOR_MS, STALL_REJOIN_PROOF_FLOOR_MS,
 };
-use crate::seq::NO_ACK_YET;
+use crate::seq::{NO_ACK_YET, seq_after};
 
 pub const STARTUP_GRACE_MS: u64 = 5_000;
 
@@ -944,10 +944,11 @@ impl SrtlaConnection {
 
     /// Drain the batch queue for transmission.
     ///
-    /// Pure builder: registers each tracked packet as in-flight and returns the
-    /// queued datagrams. The shell sends them (see `net::send_all_datagrams`)
-    /// and must, on *any* send error, put the link into recovery — the shell
-    /// funnels every flush path through one helper so none can skip it (see
+    /// Pure builder: registers each tracked packet the receiver has not
+    /// acknowledged yet as in-flight and returns the queued datagrams. The shell
+    /// sends them (see `net::send_all_datagrams`) and must, on *any* send error,
+    /// put the link into recovery — the shell funnels every flush path through
+    /// one helper so none can skip it (see
     /// `sender::packet_handler::flush_connection`).
     ///
     /// In-flight registration is deliberately optimistic and covers the whole
@@ -969,11 +970,18 @@ impl SrtlaConnection {
         for (data, seq, send_time_ms) in batch.iter() {
             if let Some(s) = seq {
                 let seq = s as i32;
-                self.register_packet(seq, send_time_ms);
                 if self.unproven_sends == 0 {
                     self.first_unproven_send_ms = send_time_ms;
                 }
                 self.unproven_sends = self.unproven_sends.saturating_add(1);
+                // The receiver can acknowledge a packet while its resend waits
+                // here. `handle_srt_ack` walks on from the last ACK, so a
+                // resend logged behind it stays in flight, possibly for hours,
+                // when it or its SRTLA ACK gets lost.
+                if self.highest_acked_seq != NO_ACK_YET && !seq_after(seq, self.highest_acked_seq) {
+                    continue;
+                }
+                self.register_packet(seq, send_time_ms);
                 // A NAK usually clears the original from the log before SRT
                 // resends it, so the repeat check in `register_packet` cannot
                 // see this copy is a resend. The retransmit flag can.
