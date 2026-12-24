@@ -7,8 +7,9 @@
 //! whether the mapping is in force, whether the last valid one is retained, or
 //! whether the sender falls open to legacy behavior with the ambiguity named.
 //!
-//! The fully applied mapping is the generation baseline. Working mapped startup
-//! sockets can also be retained, even before there is a committed generation.
+//! The fully applied mapping is the generation baseline. Working mapped sockets
+//! of a pair that was only partly applied can also be retained, without a
+//! committed generation.
 
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -98,7 +99,7 @@ pub struct LinkSource {
     ips_file: String,
     sidecar: Option<String>,
     last_valid: Option<MappedPool>,
-    partial_startup: bool,
+    partly_applied: bool,
     report: BindMapReport,
     /// Reload reads can finish out of order, so each is numbered and an older
     /// one is never adopted after a newer one.
@@ -131,7 +132,7 @@ impl LinkSource {
             ips_file: paths.ips_file.to_string(),
             sidecar: paths.bind_map.map(ToString::to_string),
             last_valid: None,
-            partial_startup: false,
+            partly_applied: false,
             // A legacy run never resolves, so the default is what it reports for
             // its whole lifetime: absent, running legacy, nothing excluded.
             report: BindMapReport::default(),
@@ -159,7 +160,7 @@ impl LinkSource {
     fn mapped_retention(&self) -> Option<BindMapDisposition> {
         if self.last_valid.is_some() {
             Some(BindMapDisposition::RetainedLastValid)
-        } else if self.partial_startup {
+        } else if self.partly_applied {
             Some(BindMapDisposition::Mapped)
         } else {
             None
@@ -259,15 +260,18 @@ impl LinkSource {
         if let Some(applied) = update.applied {
             info!("bind-map active (mapped)");
             self.last_valid = Some(applied);
-            self.partial_startup = false;
+            self.partly_applied = false;
         }
     }
 
-    pub(super) fn finish_startup(&mut self, update: MapUpdate, requested: usize, opened: usize) {
+    /// `opened` of the `requested` rows are now in force. Only a pair applied
+    /// in full becomes the generation baseline (ADR-003 §6.2).
+    pub(super) fn finish(&mut self, update: MapUpdate, requested: usize, opened: usize) {
         if !update.is_candidate() || (opened != 0 && opened == requested) {
             self.commit(update);
         } else {
-            self.partial_startup = opened != 0;
+            self.last_valid = None;
+            self.partly_applied = opened != 0;
             self.admission_failed();
         }
     }

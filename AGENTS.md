@@ -82,7 +82,7 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - Keep bytes_sent_total process-monotonic in bytes; never reset on replacement or reload, never treat missing as zero.
 - Arrival-report totals belong to one connection object and are compared only within one srtla_ack_epoch; never present them as goodput.
 - Capability probe keys are frozen; nonzero exit, malformed output or timeout means no support, regardless of error wording.
-- --bind-map stays optional; IP-list bytes stay unchanged; degraded reload retains the last valid mapped pool; an overlapping reload never applies an older or conflicting read over a newer one.
+- --bind-map stays optional; IP-list bytes stay unchanged; degraded reload retains the last valid mapped pool; a coherent one leaves out only rows in a family the receiver lacks; an overlapping reload never applies an older or conflicting read over a newer one.
 - For applied additions, mapped or plain, start joins at apply time without waiting on new sockets in the forwarding loop; see the parity contract.
 - Stable identity is link_id, not IP or (ip, iface); mapped sockets bind both interface and source IP.
 - Never install policy routes or silently source-filter upstream's unconnected uplink sockets.

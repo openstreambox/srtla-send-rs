@@ -9,6 +9,7 @@ mod fixture;
 mod handoff;
 
 use std::fs;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use fixture::{Fixture, IPV4, IPV6, PAYLOAD};
@@ -400,8 +401,8 @@ fn mapped_reload_with_a_missing_receiver_family_allows_same_hash_generation_corr
         failed["bind_map_status"],
         serde_json::json!({"state":"degraded"})
     );
-    assert_eq!(failed["disposition"]["state"], "retained_last_valid");
-    assert_eq!(failed["links"][0]["weight"], 1);
+    assert_eq!(failed["disposition"]["state"], "mapped");
+    assert_eq!(failed["links"][0]["weight"], 2);
     assert_eq!(failed["total_links"], 1);
     f.data(701, peer);
 
@@ -413,6 +414,126 @@ fn mapped_reload_with_a_missing_receiver_family_allows_same_hash_generation_corr
     assert_eq!(corrected["links"][0]["weight"], 2);
     assert_eq!(corrected["links"][1]["link_id"], "corrected-v6");
     assert_eq!(corrected["bind_map_status"]["state"], "active");
+}
+
+/// The receiver has no IPv6 address, so the IPv6 row is left out as at a start
+/// and the row next to it still joins.
+#[test]
+fn mapped_reload_leaves_out_only_the_row_the_receiver_has_no_address_for() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (peer, group) = f.register_group();
+    f.data(711, peer);
+    let before = f.stats();
+    fs::write(f.path("v4-only"), []).unwrap();
+    f.write_map(
+        "127.0.0.1\n::1\n127.0.0.2\n",
+        2,
+        &["incumbent", "v6-only", "returned"],
+    );
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    let returned = f.replacement_reg2(&group, Ipv4Addr::new(127, 0, 0, 2));
+    f.confirm(returned);
+    let partial = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(partial["total_links"], 2);
+    assert_eq!(partial["links"][0]["link_id"], "incumbent");
+    assert_eq!(
+        partial["links"][0]["srtla_ack_epoch"],
+        before["links"][0]["srtla_ack_epoch"]
+    );
+    assert_eq!(partial["links"][1]["link_id"], "returned");
+    assert_eq!(partial["bind_map_status"], json!({"state":"degraded"}));
+    assert_eq!(partial["disposition"]["state"], "mapped");
+    assert_eq!(partial["applied_bind_map"], serde_json::Value::Null);
+    assert!(f.log().contains("failed to add uplink ::1 on lo"));
+
+    fs::remove_file(f.path("map")).unwrap();
+    f.hup();
+    let refused = f.wait_stats(|s| s["bind_map_status"]["reason"] == "missing_file");
+    assert_eq!(refused["disposition"]["state"], "mapped");
+    assert_eq!(refused["total_links"], 2);
+
+    // The left-out modem gets an IPv4 address.
+    let complete = "127.0.0.1\n127.0.0.3\n127.0.0.2\n";
+    f.write_map(complete, 3, &["incumbent", "v6-only", "returned"]);
+    f.hup();
+    let translated = f.replacement_reg2(&group, Ipv4Addr::new(127, 0, 0, 3));
+    f.confirm(translated);
+    let full = f.wait_stats(|s| s["total_links"] == 3 && s["links"][1]["connected"] == true);
+    assert_eq!(full["links"][1]["link_id"], "v6-only");
+    assert_eq!(full["bind_map_status"], json!({"state":"active"}));
+    assert_eq!(full["applied_bind_map"], applied_map(3, complete));
+}
+
+/// A modem that had IPv4 comes back with IPv6 only. Its old address has left
+/// the list, so that socket goes once the kept link has delivered.
+#[test]
+fn a_link_that_moved_to_a_family_the_receiver_lacks_leaves_and_can_return() {
+    let f = Fixture::spawn(true, "127.0.0.1\n127.0.0.2\n", &["kept", "moved"]);
+    let (kept, group) = f.register_group();
+    let moved = f.replacement_reg2(&group, Ipv4Addr::new(127, 0, 0, 2));
+    f.confirm(moved);
+    f.wait_stats(|s| s["active_links"] == 2);
+
+    fs::write(f.path("v4-only"), []).unwrap();
+    f.release_dns();
+    f.write_map("127.0.0.1\n::1\n", 2, &["kept", "moved"]);
+    f.hup();
+    let left = f.wait_stats(|s| s["total_links"] == 1);
+    assert_eq!(left["links"][0]["link_id"], "kept");
+    assert_eq!(left["bind_map_status"], json!({"state":"degraded"}));
+    assert_eq!(left["disposition"]["state"], "mapped");
+    f.data(731, kept);
+
+    f.write_map("127.0.0.1\n127.0.0.3\n", 3, &["kept", "moved"]);
+    f.hup();
+    let back = f.replacement_reg2(&group, Ipv4Addr::new(127, 0, 0, 3));
+    f.confirm(back);
+    let full = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(full["links"][1]["link_id"], "moved");
+    assert_eq!(full["bind_map_status"], json!({"state":"active"}));
+}
+
+#[test]
+fn mapped_reload_with_an_unreachable_row_is_still_refused_for_any_other_fault() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let peer = f.register();
+    f.data(741, peer);
+    let before = f.stats();
+    fs::write(f.path("v4-only"), []).unwrap();
+    f.release_dns();
+    let refusals: [(&str, &[&str], &str); 3] = [
+        (
+            "127.0.0.1 7\n192.0.2.1\n::1\n",
+            &["incumbent", "unavailable", "v6-only"],
+            "failed to add uplink 192.0.2.1",
+        ),
+        (
+            "127.0.0.1 7\n::1\n::ffff:127.0.0.1\n",
+            &["incumbent", "v6-only", "alias"],
+            "ambiguous effective socket bind",
+        ),
+        // No other row is left to apply.
+        ("::1\n", &["incumbent"], "failed to add uplink ::1"),
+    ];
+    for (generation, (ips, ids, cause)) in (2_u32..).zip(refusals) {
+        f.write_map(ips, generation.into(), ids);
+        f.hup();
+        f.wait_log(&format!(
+            "mapped reload refused; retaining live sockets: {cause}"
+        ));
+        let after = f.wait_next_stats(|_| true);
+        assert_eq!(after["total_links"], 1, "{cause}: {after}");
+        for key in ["link_id", "weight", "srtla_ack_epoch", "connected"] {
+            assert_eq!(after["links"][0][key], before["links"][0][key], "{key}");
+        }
+        assert_eq!(after["bind_map_status"], json!({"state":"degraded"}));
+        assert_eq!(after["disposition"]["state"], "retained_last_valid");
+        assert_eq!(after["applied_bind_map"], applied_map(1, IPV4));
+        f.data(740 + generation, peer);
+    }
+    assert!(!f.log().contains("connection changes applied successfully"));
 }
 
 #[test]
