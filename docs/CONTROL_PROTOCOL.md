@@ -185,9 +185,10 @@ Topics currently implemented:
 `applied_bind_map` in the control snapshot names the committed list at the
 time the displayed links were sampled. It contains `generation` and
 `ips_file_sha256` from the sidecar, or is null when no complete map is in
-force. The startup read and committed reloads establish this identity. A
-queued reload or a refused replacement leaves the applied identity alone.
-Older snapshots omit the field. The stats-file format is unchanged.
+force, also after a reload that had to leave a row out. The startup read and
+committed reloads establish this identity. A queued reload or a refused
+replacement leaves the applied identity alone. Older snapshots omit the field.
+The stats-file format is unchanged.
 
 Subscriptions live for the life of the connection. Dropping the socket cancels every subscription it owns.
 

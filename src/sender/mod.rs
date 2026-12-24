@@ -396,7 +396,7 @@ pub async fn run_sender_with_receiver(
                 io.egress.set_birth_map(generation);
             }
         }
-        link_source.finish_startup(update, links.len(), connections.len());
+        link_source.finish(update, links.len(), connections.len());
     }
     // Until the first housekeeping sample, `get_stats` must already report the
     // committed startup mode rather than the default `absent`.
@@ -512,6 +512,8 @@ pub async fn run_sender_with_receiver(
     #[cfg(unix)]
     macro_rules! commit_reload {
         ($plan:expr, $staged:expr, $update:expr) => {{
+            let plan = $plan;
+            let requested = plan.requested;
             shared_stats.observe_session_bytes(&connections);
             connections::apply_reload(
                 connections::ReloadPool {
@@ -521,13 +523,13 @@ pub async fn run_sender_with_receiver(
                     seq_tracker: &mut seq_tracker,
                     reg: &mut reg,
                 },
-                $plan,
+                plan,
                 $staged,
             );
             // Whatever the applied list kept is not leaving any more.
             connections::fence_leaving(&mut connections, &conn_io, pending_changes.as_deref());
             if let Some(update) = $update {
-                link_source.commit(update);
+                link_source.finish(update, requested, connections.len());
             }
             info!("connection changes applied successfully");
             sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
@@ -749,11 +751,15 @@ pub async fn run_sender_with_receiver(
     macro_rules! apply_prepared_reload {
         ($plan:expr, $answer:expr) => {{
             check_reload_shutdown!();
-            let plan = $plan;
+            let mut plan = $plan;
+            let answer = $answer;
             let update = pending_map.take();
+            if update.as_ref().is_some_and(links::MapUpdate::is_candidate) {
+                plan.leave_out_unreachable(answer.as_ref(), &receiver);
+            }
             #[cfg(target_os = "linux")]
             let birth = update.as_ref().and_then(links::MapUpdate::generation);
-            let staged = connections::stage_reload(&plan, $answer, (&receiver, &binder));
+            let staged = connections::stage_reload(&plan, answer, (&receiver, &binder));
             #[cfg(target_os = "linux")]
             let staged = staged.map(|opened| {
                 let mut opened = opened?;

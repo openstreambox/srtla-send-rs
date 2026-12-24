@@ -405,11 +405,19 @@ move already dropped a family from the running bond.
 
 A coherent, nonempty replacement becomes the generation baseline only after all
 required new sockets can open. The sender stages those sockets without changing
-the live pool. If a socket cannot open, lacks a receiver address, or aliases
-another row's effective bind, the sender drops the staged sockets and leaves the
-old sockets, registration and weights alone. An alias error does not trigger
-an automatic retry. When comparing a corrected pair, neither a failed
-replacement nor a partial startup is a committed generation.
+the live pool. If a socket cannot open or aliases another row's effective bind,
+the sender drops the staged sockets and leaves the old sockets, registration and
+weights alone. An alias error does not trigger an automatic retry.
+
+A row whose address family the receiver has no address for cannot be dialed at
+all, so it does not hold back the others. As at startup, the sender leaves it
+out, logs it and applies the other rows; the report is that of an incomplete
+startup until a pair is applied in full. If the link still has a socket from the
+previous list, that socket leaves like the one of a removed row. With no other
+row left, the replacement is refused.
+
+When comparing a corrected pair, neither a failed or partly applied replacement
+nor a partial startup is a committed generation.
 
 When a coherent reload applies directly and retains a usable registered uplink,
 each new socket starts a REG2 send for that group when the map is applied. The
@@ -497,7 +505,7 @@ of spawn by `capabilities.bind_map: false` (§7), never by a status field.
 
 | Value | Meaning |
 |---|---|
-| `mapped` | Mapped sockets are in force. With `degraded`, these are working startup rows from a pair that was only partly applied. |
+| `mapped` | Mapped sockets are in force. With `degraded`, these are the working rows of a pair that was only partly applied. |
 | `retained_last_valid` | A reload was rejected; the existing live pool from a previously fully applied map was kept as-is. |
 | `legacy_unique_only` | Legacy behavior with no collision exclusions, or no mapped sockets could be started. |
 | `startup_collision_excluded` | Degraded at startup with at least one collision group; representatives run, the rest are excluded and reported. |

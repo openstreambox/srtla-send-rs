@@ -107,6 +107,9 @@ pub(super) struct ReloadPool<'a> {
 
 pub(super) struct ReloadPlan {
     pub pinned: crate::net::ResolvedAddrs,
+    /// Rows in the list, also those that `leave_out_unreachable` takes out.
+    #[cfg(unix)]
+    pub requested: usize,
     desired: SmallVec<UplinkSpec, 4>,
     claimed: SmallVec<Option<u64>, 4>,
     ambiguous_keys: HashSet<SocketKey>,
@@ -133,6 +136,8 @@ impl ReloadPlan {
         let ambiguous_keys = ambiguous_mapped_keys(&desired);
         Self {
             pinned,
+            #[cfg(unix)]
+            requested: desired.len(),
             desired,
             claimed,
             ambiguous_keys,
@@ -140,11 +145,59 @@ impl ReloadPlan {
     }
 
     pub(super) fn needs_lookup(&self) -> bool {
-        self.desired.iter().zip(&self.claimed).any(|(spec, id)| {
-            id.is_none()
-                && !self.ambiguous_keys.contains(&spec.effective_bind_key())
-                && select_remote_for_source(&self.pinned, spec.ip).is_err()
-        })
+        self.unreachable(&self.pinned).next().is_some()
+    }
+
+    /// The rows still to dial whose address family `answers` lack. An alias is
+    /// not one of them: no receiver address makes it dialable.
+    fn unreachable(&self, answers: &[SocketAddr]) -> impl Iterator<Item = (usize, anyhow::Error)> {
+        self.desired
+            .iter()
+            .zip(&self.claimed)
+            .enumerate()
+            .filter(|(_, (spec, id))| {
+                id.is_none() && !self.ambiguous_keys.contains(&spec.effective_bind_key())
+            })
+            .filter_map(|(row, (spec, _))| {
+                let error = select_remote_for_source(answers, spec.ip).err()?;
+                Some((row, error))
+            })
+    }
+
+    /// The pinned addresses, plus those of a family they lack from a lookup.
+    fn answers(&self, fresh: Option<&crate::net::ResolvedAddrs>) -> crate::net::ResolvedAddrs {
+        let mut answers = self.pinned.clone();
+        answers.extend(
+            fresh
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|addr| select_remote_for_source(&self.pinned, addr.ip()).is_err()),
+        );
+        answers
+    }
+
+    /// Leave out the rows the receiver has no address for, as startup does. If
+    /// that is every row, the plan stays as it is and staging it fails.
+    #[cfg(unix)]
+    pub(super) fn leave_out_unreachable(
+        &mut self,
+        fresh: Option<&crate::net::ResolvedAddrs>,
+        receiver: &Receiver,
+    ) {
+        let unreachable: SmallVec<_, 4> = self.unreachable(&self.answers(fresh)).collect();
+        if unreachable.len() == self.desired.len() {
+            return;
+        }
+        // From the back, so that the remaining row numbers stay valid.
+        for (row, error) in unreachable.into_iter().rev() {
+            let spec = self.desired.remove(row);
+            self.claimed.remove(row);
+            warn!(
+                "failed to add uplink {} -> {receiver}: {error}",
+                spec.origin()
+            );
+        }
     }
 
     /// A registered link is about to be dropped, so something else must show it
@@ -313,14 +366,7 @@ pub(super) fn stage_reload<'a>(
     fresh: Option<crate::net::ResolvedAddrs>,
     target: (&'a Receiver, &'a Arc<dyn UplinkBinder>),
 ) -> impl Iterator<Item = Result<Option<OpenedUplink>>> + 'a {
-    let mut answers = plan.pinned.clone();
-    if let Some(fresh) = fresh {
-        answers.extend(
-            fresh
-                .into_iter()
-                .filter(|addr| select_remote_for_source(&plan.pinned, addr.ip()).is_err()),
-        );
-    }
+    let answers = plan.answers(fresh.as_ref());
     plan.desired
         .iter()
         .zip(&plan.claimed)

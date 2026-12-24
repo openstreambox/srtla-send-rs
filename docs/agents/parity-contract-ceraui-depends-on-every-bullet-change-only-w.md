@@ -133,7 +133,9 @@
   adopted is dropped, and the generation rule is checked at adoption against the mapping
   applied by then. Adoption, not readiness, fences older work. A rejected read
   cannot replay configured rows on a mapped bond; a coherent replacement only
-  commits after all required sockets open (ADR-003 §§4.3, 6). Without `--bind-map`,
+  commits after all required sockets open. Only a row in a family the receiver has
+  no address for is left out, logged and reported as after an incomplete startup
+  (ADR-003 §§4.3, 6). Without `--bind-map`,
   SIGHUP is upstream's best-effort reload plus the join and the guard below.
 - An applied reload, mapped or plain, that keeps a usable uplink in the
   established group starts that group's REG2 on each new socket at apply time,
