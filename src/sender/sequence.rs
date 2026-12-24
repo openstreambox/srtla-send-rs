@@ -95,6 +95,9 @@ pub struct SequenceTracker {
     conn_ids: Vec<u64>,
     /// Currently active `(conn_id, slot)` pairs (typically 2-6 uplinks).
     active_slots: SmallVec<(u64, u16), 8>,
+    /// SRT socket id of the encoder in the session these sequences belong to,
+    /// `None` until its handshake was seen.
+    pub(crate) srt_socket: Option<u32>,
     #[cfg(unix)]
     payloads: Option<PayloadRing>,
 }
@@ -112,6 +115,7 @@ impl SequenceTracker {
             entries: None,
             conn_ids: Vec::new(),
             active_slots: SmallVec::new(),
+            srt_socket: None,
             #[cfg(unix)]
             payloads: None,
         }

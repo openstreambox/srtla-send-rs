@@ -315,6 +315,15 @@ pub(crate) async fn handle_uplink_packet_at(
         .await
         {
             Ok(mut incoming) => {
+                // The receiver repeats the last ACK of a session the encoder
+                // has given up until that session's idle timeout. Its number
+                // says nothing about the packets of the current session.
+                if seq_tracker.srt_socket.is_some()
+                    && srtla_protocol::ControlPacket::destination_socket(&packet.bytes)
+                        != seq_tracker.srt_socket
+                {
+                    incoming.ack_numbers.clear();
+                }
                 // Flush the deferred immediate-REG1 effect on this link's socket.
                 if let Some(pkt) = incoming.reg1_send.take()
                     && let Some(io) = conn_io.get(&connections[idx].conn_id)
@@ -612,8 +621,10 @@ pub async fn handle_srt_datagram(
         }
         ClientVerdict::Accept { repinned: false } => {}
     }
-    if let Some(isn) = session_isn {
-        note_srt_session_start(isn, connections, last_session_isn, seq_tracker);
+    if let Some(isn) = session_isn
+        && note_srt_session_start(isn, connections, last_session_isn, seq_tracker)
+    {
+        seq_tracker.srt_socket = srtla_protocol::ControlPacket::handshake_socket(pkt);
     }
     let seq = srtla_protocol::SrtData::sequence_number(pkt);
     if !registration_complete {

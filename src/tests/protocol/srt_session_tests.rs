@@ -4,10 +4,18 @@
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use smallvec::SmallVec;
+    use srtla_core::registration::SrtlaRegistrationManager;
     use srtla_core::seq::NO_ACK_YET;
 
-    use crate::sender::{SequenceTracker, note_srt_session_start};
-    use crate::test_helpers::create_test_connections;
+    use crate::config::DynamicConfig;
+    use crate::sender::{
+        ClientDedup, ForwardingPath, SequenceTracker, UplinkPacket, handle_uplink_packet,
+        note_srt_session_start,
+    };
+    use crate::test_helpers::{create_test_conn_io_map, create_test_connections};
 
     /// A caller induction as libsrt sends it, built by hand because the
     /// protocol crate's handshake builder is private to its tests.
@@ -76,5 +84,84 @@ mod tests {
         ));
         assert_eq!(seq_tracker.get(12, 1_080), Some(connections[0].conn_id));
         assert!(connections[0].has_queued_packets());
+    }
+
+    /// An SRT ACK for the caller's socket `socket`: all before `seq` arrived.
+    fn srt_ack(socket: u32, seq: u32) -> Vec<u8> {
+        let mut pkt = vec![0u8; 44];
+        pkt[0..2].copy_from_slice(&srtla_protocol::SRT_TYPE_ACK.to_be_bytes());
+        pkt[12..16].copy_from_slice(&socket.to_be_bytes());
+        pkt[16..20].copy_from_slice(&seq.to_be_bytes());
+        pkt
+    }
+
+    /// The receiver keeps a session the encoder has given up until its idle
+    /// timeout, and repeats the last ACK for as long. After a cut of a few
+    /// seconds that ACK reaches the sender behind the next session's start.
+    #[tokio::test]
+    async fn a_late_ack_of_the_previous_session_leaves_the_new_one_alone() {
+        const OLD_SOCKET: u32 = 0x0101;
+        const NEW_SOCKET: u32 = 0x0202;
+        const ISN: u32 = 1_000;
+
+        let mut connections = create_test_connections(2).await;
+        let mut conn_io = create_test_conn_io_map(&connections);
+        let mut seq_tracker = SequenceTracker::new();
+        let mut path = ForwardingPath::default();
+        let mut last_selected = None;
+        let config = DynamicConfig::new();
+        let mut reg = SrtlaRegistrationManager::new();
+        let mut dedup = ClientDedup::new();
+        let (instant_tx, _instant_rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let now = srtla_core::utils::now_ms();
+
+        let mut at = now;
+        for (port, isn, socket) in [(4_001, 900_000, OLD_SOCKET), (4_002, ISN, NEW_SOCKET)] {
+            let mut induction = caller_induction(isn);
+            induction[40..44].copy_from_slice(&socket.to_be_bytes());
+            path.forward(
+                &induction,
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                &mut connections,
+                &mut conn_io,
+                &mut last_selected,
+                &mut seq_tracker,
+                &config.snapshot(),
+                at,
+            )
+            .await;
+            at += 2_000;
+        }
+
+        let mut in_flight = Vec::new();
+        for ack in [srt_ack(OLD_SOCKET, 900_500), srt_ack(NEW_SOCKET, ISN + 10)] {
+            handle_uplink_packet(
+                UplinkPacket {
+                    conn_id: connections[0].conn_id,
+                    generation: conn_io[&connections[0].conn_id].socket.generation(),
+                    bytes: SmallVec::from_slice_copy(&ack),
+                },
+                &mut connections,
+                &conn_io,
+                &mut reg,
+                &instant_tx,
+                &mut dedup,
+                None,
+                &listener,
+                &mut seq_tracker,
+                &config.snapshot(),
+                &config,
+            )
+            .await;
+            if in_flight.is_empty() {
+                for seq in ISN..ISN + 10 {
+                    connections[1].queue_data_packet(&[0; 64], Some(seq), at);
+                }
+                let _ = connections[1].take_batch(at);
+            }
+            in_flight.push(connections[1].in_flight_packets);
+        }
+        assert_eq!(in_flight, [10, 0], "sent in the new session, then ACKed");
     }
 }
