@@ -305,6 +305,18 @@ impl ControlPacket {
         }
         Some(be32(body, 8)? & 0x7fff_ffff)
     }
+
+    /// The SRT socket id a caller names in its handshake `buf`. The peer puts
+    /// it in [`Self::destination_socket`] of everything it sends back.
+    pub fn handshake_socket(buf: &[u8]) -> Option<u32> {
+        be32(buf, SRT_CONTROL_HEADER_LEN + 24)
+    }
+
+    /// The SRT socket id the packet `buf` is addressed to.
+    #[inline]
+    pub fn destination_socket(buf: &[u8]) -> Option<u32> {
+        be32(buf, 12)
+    }
 }
 
 #[cfg(test)]

@@ -342,6 +342,23 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_is_addressed_to_the_socket_of_the_callers_handshake() {
+        let mut induction = caller_induction(7);
+        induction[40..44].copy_from_slice(&0x0a0b_0c0du32.to_be_bytes());
+        let mut ack = vec![0u8; 44];
+        ack[0..2].copy_from_slice(&SRT_TYPE_ACK.to_be_bytes());
+        ack[12..16].copy_from_slice(&0x0a0b_0c0du32.to_be_bytes());
+        assert_eq!(
+            ControlPacket::handshake_socket(&induction),
+            Some(0x0a0b_0c0d)
+        );
+        assert_eq!(ControlPacket::destination_socket(&ack), Some(0x0a0b_0c0d));
+
+        assert_eq!(ControlPacket::handshake_socket(&induction[..43]), None);
+        assert_eq!(ControlPacket::destination_socket(&ack[..15]), None);
+    }
+
+    #[test]
     fn session_start_ignores_a_conclusion() {
         let pkt = with_isn(
             handshake(
