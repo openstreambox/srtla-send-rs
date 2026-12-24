@@ -30,6 +30,10 @@ pub const GROUP_CHECK_SILENCE_MS: u64 = 2_000;
 /// slack a late tick gets, as for the keepalive.
 const GROUP_CHECK_MIN_GAP_MS: u64 = 500;
 
+/// How long a REG1 has for its answer before the uplinks are asked for another
+/// one to send it on: about one housekeeping tick, with the same slack.
+const REG1_ANSWER_MS: u64 = 500;
+
 /// A group check for the shell to transmit: `request` on each of `links`.
 pub struct GroupCheck {
     pub request: [u8; SRTLA_TYPE_REG2_LEN],
@@ -89,6 +93,9 @@ pub struct SrtlaRegistrationManager {
     broadcast_reg2_pending: bool,
     pub(crate) reg1_target_conn: Option<u64>,
     pub(crate) reg1_next_send_at_ms: u64,
+    /// Set from a REG1 until the receiver answers one: how often every uplink
+    /// has been asked with REG2 since the last REG1.
+    reg1_unanswered: Option<u32>,
     probing_state: ProbingState,
     probe_id: [u8; SRTLA_ID_LEN],
     probe_results: SmallVec<ProbeResult, 4>,
@@ -150,6 +157,7 @@ impl SrtlaRegistrationManager {
             broadcast_reg2_pending: false,
             reg1_target_conn: None,
             reg1_next_send_at_ms: 0,
+            reg1_unanswered: None,
             probing_state: default_probing_state(),
             probe_id: new_probe_id(),
             probe_results: new_probe_results(),
@@ -203,6 +211,7 @@ impl SrtlaRegistrationManager {
         self.broadcast_reg2_pending = false;
         self.reg1_target_conn = None;
         self.reg1_next_send_at_ms = 0;
+        self.reg1_unanswered = None;
         self.forget_joins();
         self.connected_snapshot.clear();
         self.group_checks.clear();
@@ -259,6 +268,7 @@ impl SrtlaRegistrationManager {
         self.pending_timeout_at_ms = now + REG2_TIMEOUT * 1000;
         // Allow the driver to retry at a 1s cadence while waiting on REG2
         self.reg1_next_send_at_ms = now + 1000;
+        self.reg1_unanswered = Some(0);
         pkt
     }
 
@@ -493,6 +503,17 @@ impl SrtlaRegistrationManager {
     ) -> RegDriverSends {
         let mut sends = RegDriverSends::default();
 
+        // A lost REG1, a lost answer or an uplink that does not work must not
+        // hold the group start for the whole reply wait. Ask on every uplink
+        // each tick: a REG_NGP shows one that can take the next REG1.
+        if self.active_connections == 0
+            && now + REG2_TIMEOUT * 1000 >= self.pending_timeout_at_ms + REG1_ANSWER_MS
+            && let Some(asked) = &mut self.reg1_unanswered
+        {
+            *asked += 1;
+            self.broadcast_reg2_pending = true;
+        }
+
         // If nothing connected yet, send REG1. Prefer target from REG_NGP; otherwise,
         // pick the first uplink.
         if self.active_connections == 0 {
@@ -504,6 +525,7 @@ impl SrtlaRegistrationManager {
                     self.pending_timeout_at_ms = now + REG2_TIMEOUT * 1000;
                     // throttle retries until next REG_NGP/timeout
                     self.reg1_next_send_at_ms = now + REG2_TIMEOUT * 1000;
+                    self.reg1_unanswered = Some(0);
                     sends.reg1 = Some((conn_id, pkt));
                 } else if self.pending_reg2_conn.is_some() {
                     debug!(
@@ -646,6 +668,26 @@ impl SrtlaRegistrationManager {
             return true;
         }
 
+        // The REG1 has no answer, but this uplink got one to a question asked
+        // after it, so the next REG1 leaves here. The uplink that still waits
+        // gets its turn at the second question: its REG1 may have arrived, and
+        // the receiver refuses another one from the same address.
+        if self.active_connections == 0
+            && !self.reg3_since_snapshot
+            && let Some(waiting) = self.pending_reg2_conn
+            && self
+                .reg1_unanswered
+                .is_some_and(|asked| asked > u32::from(waiting == conn_id))
+        {
+            self.pending_reg2_conn = None;
+            self.pending_timeout_at_ms = 0;
+            if let Some(recovery) = &mut self.group_recovery
+                && recovery.conn_id == waiting
+            {
+                recovery.conn_id = conn_id;
+            }
+        }
+
         // Accepting REG2 clears pending_reg2_conn before the uplinks can
         // join. A later reply to the old group's REG2 must not start another
         // group while the broadcast is queued or the REG3 wait is still open.
@@ -712,6 +754,7 @@ impl SrtlaRegistrationManager {
             // stop sending REG1 until next REG_NGP
             self.reg1_target_conn = None;
             self.reg1_next_send_at_ms = 0;
+            self.reg1_unanswered = None;
         }
     }
 
@@ -749,6 +792,7 @@ impl SrtlaRegistrationManager {
         self.has_connected = true;
         self.group_admitted = true;
         self.reg3_since_snapshot = true;
+        self.reg1_unanswered = None;
         if !self.group_registration_in_progress() && !self.is_probing() {
             self.pending_timeout_at_ms = 0;
         }
@@ -791,6 +835,7 @@ impl SrtlaRegistrationManager {
             self.reg1_target_conn = None;
             // Wait for a fresh REG_NGP to select the next REG1 target
             self.reg1_next_send_at_ms = now_ms + REG2_TIMEOUT * 1000;
+            self.reg1_unanswered = None;
         } else {
             debug!("REG_ERR for uplink {:x} while awaiting REG3", conn_id);
         }
@@ -1167,6 +1212,140 @@ mod tests {
         reg.handle_probe_response(8, now + 10);
         assert!(reg.check_probing_complete(now + 10));
         assert_eq!(reg.selected_conn_id(), Some(8));
+    }
+
+    const NGP: [u8; 2] = SRTLA_TYPE_REG_NGP.to_be_bytes();
+
+    fn new_links<const N: usize>(ids: [u64; N], now: u64) -> [SrtlaConnection; N] {
+        ids.map(|id| {
+            SrtlaConnection::new_registering(
+                id,
+                id.to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                now,
+            )
+        })
+    }
+
+    /// A REG_NGP arrives on `conn_id`. Returns whether REG1 leaves there at once.
+    fn hears_ngp(reg: &mut SrtlaRegistrationManager, conn_id: u64, now: u64) -> bool {
+        reg.process_registration_packet(conn_id, &NGP, now);
+        reg.reg1_if_ngp_immediate(conn_id, now).is_some()
+    }
+
+    #[test]
+    fn a_dead_first_uplink_does_not_hold_the_group_start_for_the_whole_reply_wait() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let start = 10_000;
+        let mut links = new_links([7, 8], start);
+        assert_eq!(reg.start_probing(&mut links, start).len(), 2);
+
+        // No uplink answered the probes, so REG1 goes to the first one.
+        let silent = start + 2_000;
+        assert!(reg.check_probing_complete(silent));
+        let sends = reg.reg_driver_pending_sends(&links, silent);
+        assert_eq!(sends.reg1.map(|(id, _)| id), Some(7));
+        assert!(sends.broadcast_reg2.is_none());
+        assert!(!hears_ngp(&mut reg, 8, silent + 100), "REG1 is fresh");
+
+        // Still no answer at the next tick: every uplink is asked.
+        let ask = silent + 1_000;
+        let sends = reg.reg_driver_pending_sends(&links, ask);
+        assert!(sends.reg1.is_none());
+        assert_eq!(
+            sends.broadcast_reg2.map(|b| b.packet),
+            Some(reg.current_group_reg2())
+        );
+
+        // The second one works by now, so it registers the group.
+        assert!(hears_ngp(&mut reg, 8, ask + 40));
+        assert_eq!(reg.pending_reg2_conn(), Some(8));
+        assert!(!hears_ngp(&mut reg, 7, ask + 60), "one REG1 at a time");
+
+        let mut id = *reg.srtla_id();
+        id[SRTLA_ID_LEN / 2..].fill(0xa5);
+        let group = RegPacket::reg2(&id);
+        reg.process_registration_packet(8, &group, ask + 80);
+        assert_eq!(
+            reg.take_reg2_broadcast(&links).map(|b| b.packet),
+            Some(group)
+        );
+        // The group has its id. Nothing asks during the REG3 wait.
+        let sends = reg.reg_driver_pending_sends(&links, ask + 1_000);
+        assert!(sends.reg1.is_none() && sends.broadcast_reg2.is_none());
+    }
+
+    #[test]
+    fn the_uplink_with_the_waiting_reg1_repeats_it_after_a_second_question() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let links = new_links([7], 10_000);
+        let start = 20_000;
+        assert!(hears_ngp(&mut reg, 7, start));
+
+        // The REG1 may have arrived and only its answer be lost. The receiver
+        // refuses a second one from the same address, so another uplink gets
+        // the first chance.
+        assert!(
+            reg.reg_driver_pending_sends(&links, start + 1_000)
+                .broadcast_reg2
+                .is_some()
+        );
+        assert!(!hears_ngp(&mut reg, 7, start + 1_040));
+        assert!(
+            reg.reg_driver_pending_sends(&links, start + 2_000)
+                .broadcast_reg2
+                .is_some()
+        );
+        assert!(hears_ngp(&mut reg, 7, start + 2_040));
+        assert_eq!(reg.pending_reg2_conn(), Some(7));
+    }
+
+    #[test]
+    fn the_questions_go_on_after_the_reply_wait_until_the_receiver_answers() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let links = new_links([7, 8], 10_000);
+        let start = 20_000;
+        assert!(hears_ngp(&mut reg, 7, start));
+        for second in 1..8 {
+            let now = start + second * 1_000;
+            reg.clear_pending_if_timed_out(now);
+            assert!(
+                reg.reg_driver_pending_sends(&links, now)
+                    .broadcast_reg2
+                    .is_some(),
+                "no question {second} s after the REG1"
+            );
+        }
+        assert!(hears_ngp(&mut reg, 8, start + 7_040));
+
+        // A refusal is an answer: wait for the uplinks' own retries.
+        let reg_err = SRTLA_TYPE_REG_ERR.to_be_bytes();
+        reg.process_registration_packet(8, &reg_err, start + 7_080);
+        for second in 8..14 {
+            let sends = reg.reg_driver_pending_sends(&links, start + second * 1_000);
+            assert!(sends.reg1.is_none() && sends.broadcast_reg2.is_none());
+        }
+    }
+
+    #[test]
+    fn a_slow_answer_to_reg1_beats_the_answers_to_the_question_after_it() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let links = new_links([7, 8], 10_000);
+        let start = 20_000;
+        assert!(hears_ngp(&mut reg, 7, start));
+        let _ = reg.reg_driver_pending_sends(&links, start + 1_000);
+
+        let mut id = *reg.srtla_id();
+        id[SRTLA_ID_LEN / 2..].fill(0xa5);
+        reg.process_registration_packet(7, &RegPacket::reg2(&id), start + 1_400);
+        assert_eq!(*reg.srtla_id(), id);
+        let _ = reg.take_reg2_broadcast(&links);
+        for conn_id in [8, 7] {
+            assert!(
+                !hears_ngp(&mut reg, conn_id, start + 2_400),
+                "a second group"
+            );
+        }
     }
 
     #[test]

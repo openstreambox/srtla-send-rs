@@ -245,6 +245,36 @@ async fn a_reg_ngp_to_a_group_check_registers_again_at_once() {
 }
 
 #[tokio::test]
+async fn an_unanswered_reg1_moves_to_the_uplink_that_answers_the_next_question() {
+    let mut bond = Bond::silent_for([2_300, 2_600]).await;
+    let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+    bond.tick(NOW).await;
+    bond.hears(1, &ngp, NOW + 30).await;
+    let lost = NOW + 30;
+    assert_eq!(bond.fixture.reg.pending_reg2_conn(), Some(bond.id(1)));
+    let _ = bond.registration_sends().await;
+
+    // The REG1 or its answer is lost. The next tick asks on both uplinks.
+    let question = bond.fixture.reg.current_group_reg2();
+    bond.tick(NOW + 1_000).await;
+    assert_eq!(
+        bond.registration_sends().await,
+        bond.both_sources(&question)
+    );
+    bond.hears(0, &ngp, NOW + 1_030).await;
+    let sends = bond.registration_sends().await;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, bond.source(0));
+    assert!(RegPacket::is_reg1(&sends[0].1));
+
+    // The recovery goes with it, on the deadline it already had.
+    let deadline = lost + srtla_protocol::REG2_TIMEOUT * 1_000;
+    let reg = &bond.fixture.reg;
+    assert_eq!(reg.group_recovery_uplink(deadline - 1), Some(bond.id(0)));
+    assert_eq!(reg.group_recovery_uplink(deadline), None);
+}
+
+#[tokio::test]
 async fn a_reg_ngp_no_check_asked_for_does_not_end_the_group() {
     let mut bond = Bond::silent_for([3_000, 3_000]).await;
     let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
