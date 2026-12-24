@@ -526,7 +526,9 @@ impl SrtlaConnection {
     ///
     /// For the same reason a pulled link is held while a latched sibling is
     /// proving delivery again, so the stream goes to the link that proves it
-    /// can deliver rather than to the one that just went quiet.
+    /// can deliver rather than to the one that just went quiet. The same goes
+    /// for a latched link that proves nothing: after a cut of every path, the
+    /// first one back carries the stream and not the ones that are still dead.
     #[inline]
     pub(crate) fn apply_stall_gate_decision(
         &mut self,
@@ -535,7 +537,7 @@ impl SrtlaConnection {
         any_recovering: bool,
     ) {
         let gated = if self.stall_latched() {
-            any_healthy || (any_pulled && !self.is_recovering_latch())
+            any_healthy || ((any_pulled || any_recovering) && !self.is_recovering_latch())
         } else {
             (any_healthy || any_recovering) && (self.silence_pulled || self.proof_pulled)
         };

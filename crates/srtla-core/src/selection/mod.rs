@@ -461,6 +461,58 @@ mod tests {
         assert!(!timed_out.can_carry_payload(now));
     }
 
+    /// Every path was cut at once, so every link is latched. One path comes
+    /// back and echoes keepalives; the stream goes there, not into the links
+    /// that are still silent, however much better those score.
+    #[test]
+    fn a_latched_link_that_proves_again_carries_before_its_silent_latched_siblings() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for mode in [SchedulingMode::Classic, SchedulingMode::Enhanced] {
+            let config = ConfigSnapshot {
+                mode,
+                ..ConfigSnapshot::default()
+            };
+            let now = now_ms();
+            let mut connections = rt.block_on(create_test_connections(3));
+            for conn in connections.iter_mut() {
+                conn.stall_latched_since_ms = now - 2_000;
+                conn.last_received = Some(now - 4_000);
+                conn.last_ack_or_rtt_sample_ms = now - 4_000;
+            }
+            connections[0].window = 60_000;
+
+            // Nothing proves delivery yet: the gate fails open.
+            assert_eq!(
+                select_connection_idx(&mut connections, None, now, &config),
+                Some(0),
+                "{mode:?}: with every link silent the best score carries"
+            );
+            assert!(!connections.iter().any(|c| c.is_stall_gated()));
+
+            // The path of link 2 answers a keepalive again.
+            connections[2].last_received = Some(now);
+            connections[2].last_ack_or_rtt_sample_ms = now;
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(0), now, &config),
+                Some(2),
+                "{mode:?}: the link that proves delivery carries"
+            );
+            assert!(connections[2].stall_latched(), "still serving its dwell");
+            assert!(connections[0].is_stall_gated() && connections[1].is_stall_gated());
+
+            // It proves nothing more: the gate opens again.
+            let later = now + config.stall_ack_stale_ms;
+            for conn in connections.iter_mut() {
+                conn.last_received = Some(now);
+            }
+            assert_eq!(
+                select_connection_idx(&mut connections, Some(2), later, &config),
+                Some(0),
+                "{mode:?}: a proof that was not renewed holds no sibling"
+            );
+        }
+    }
+
     #[test]
     fn test_enhanced_switches_immediately_when_clearly_better() {
         // Regression guard for the removed switch cooldown. Selection must be
