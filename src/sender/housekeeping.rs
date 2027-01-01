@@ -181,9 +181,11 @@ pub async fn handle_housekeeping(
 
     // Check for connection failures and output appropriate error messages
     // This matches the C implementation's connection_housekeeping logic
+    // A link that never registered is no sign of life, although each retry gives
+    // it a new startup grace.
     let active_connections = connections
         .iter()
-        .filter(|c| !c.is_timed_out(current_ms))
+        .filter(|c| c.connected && !c.is_timed_out(current_ms))
         .count();
 
     if connections.is_empty() {
@@ -1009,6 +1011,42 @@ mod tests {
             fired.is_err(),
             "without drift the pre-existing all-failed error must still fire"
         );
+    }
+
+    /// Every retry gives a link that never registered a new grace period. That is
+    /// no sign of life: a bond that started on a dead address, for example one
+    /// from an old NAT64 prefix, must still follow DNS to the right one. A grace
+    /// period ends close to a tick, so a few milliseconds either way must not matter.
+    #[tokio::test]
+    async fn a_bond_that_never_registered_follows_dns() {
+        for late in [0, 1, 2, 5] {
+            let new = remote(9);
+            let mut fixture = RehomeFixture::new(remote(1)).await;
+            fixture.reg.has_connected = false;
+            let t0 = now_ms();
+            for conn in fixture.connections.iter_mut() {
+                conn.connected = false;
+                conn.last_received = None;
+                conn.reconnection.connection_established_ms = 0;
+                conn.reconnection.last_reconnect_attempt_ms = 0;
+                conn.reset_startup_grace(t0);
+            }
+            let resolver = StubResolver::new(vec![Some(vec![new])]);
+            let mut gate = RehomeGate::with_resolver(true, resolver);
+
+            let mut ticks = 0;
+            while gate.rehome_count() == 0 && ticks < 90 {
+                ticks += 1;
+                let now = t0 + ticks * 1_000 + (ticks % 2) * late;
+                // Between the window and the move each tick reports the failure.
+                let _ = fixture.tick_for(&mut gate, now, Some("127.0.0.1")).await;
+            }
+            for reader in fixture.reader_handles.values() {
+                reader.handle.abort();
+            }
+            assert!(ticks <= 17, "{late} ms late: moved after {ticks} s");
+            assert_eq!(fixture.remotes(), vec![new]);
+        }
     }
 
     /// A dead bond must not be re-homed before the existing all-failed window
