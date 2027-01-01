@@ -160,6 +160,19 @@ impl ReloadPlan {
         })
     }
 
+    /// The host no longer has the source address of any link this plan drops, so
+    /// none of them can carry the stream again.
+    #[cfg(unix)]
+    pub(super) fn drops_only_lost_sources(&self, connections: &[SrtlaConnection]) -> bool {
+        connections
+            .iter()
+            .filter(|conn| !self.keeps(conn.conn_id))
+            .all(|conn| {
+                std::net::UdpSocket::bind((conn.local_ip, 0))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+            })
+    }
+
     #[cfg(unix)]
     pub(super) fn keeps(&self, conn_id: u64) -> bool {
         self.claimed.contains(&Some(conn_id))
@@ -822,6 +835,30 @@ mod tests {
         assert!(crate::net::select_remote_for_source(&[v4a], v6.ip()).is_err());
         assert!(crate::net::select_remote_for_source(&[v6], v4a.ip()).is_err());
         assert!(crate::net::select_remote_for_source(&[], v4a.ip()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_protects_a_dropped_link_while_its_source_address_exists() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let wanted = specs_from_ips(&["127.0.0.99".parse().unwrap()], &[]);
+        let plan = ReloadPlan::inspect(&connections, &conn_io, &wanted);
+
+        // 192.0.2.0/24 and 2001:db8::/32 are for documentation: no host has them.
+        for (sources, all_lost) in [
+            (["127.0.0.1", "127.0.0.2"], false),
+            (["192.0.2.77", "127.0.0.2"], false),
+            (["192.0.2.77", "2001:db8::77"], true),
+        ] {
+            for (conn, source) in connections.iter_mut().zip(sources) {
+                conn.local_ip = source.parse().unwrap();
+            }
+            assert_eq!(
+                plan.drops_only_lost_sources(&connections),
+                all_lost,
+                "{sources:?}"
+            );
+        }
     }
 
     const RELOAD_HOST: &str = "rec.example.com";
