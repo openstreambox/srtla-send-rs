@@ -102,8 +102,8 @@ fn observe_route(io: &ConnIo) -> RouteHealth {
 fn report_route_transition(label: &str, before: RouteHealth, after: RouteHealth) {
     match classify_route_transition(before, after) {
         RouteTransition::Blackholed => warn!(
-            "{label}: egress interface lost its default route; traffic pinned to it is silently \
-             blackholed (sendto keeps succeeding) — link health is now route={}",
+            "{label}: egress interface lost its default route; traffic pinned to it cannot reach \
+             the receiver — link health is now route={}",
             after.as_str()
         ),
         RouteTransition::Restored => info!(

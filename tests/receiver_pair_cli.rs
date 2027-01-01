@@ -180,7 +180,7 @@ fn without_the_flag_an_ipv6_receiver_still_dry_runs() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(0), "{stdout}");
     assert!(
-        stdout.contains("receiver ::1:5000 resolves to 1 address(es):\n  [::1]:5000\n"),
+        stdout.contains("receiver [::1]:5000 resolves to 1 address(es):\n  [::1]:5000\n"),
         "{stdout}"
     );
 }
