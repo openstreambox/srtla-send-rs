@@ -438,7 +438,10 @@ not enough: inbound traffic keeps a link registered after its send path has
 died, and a reply to an earlier packet says nothing about that. A survivor that
 is still joining may finish within the deadline; a healthy one answers within
 about one keepalive interval. With none of these by the deadline, the reload is
-refused.
+refused, unless the host no longer has the source address of any uplink it
+drops. Those sockets cannot carry the stream again, so the reload is applied
+with a warning, and normal registration retries and receiver lookups go on from
+the new sockets.
 
 The sender leaves the departing links eligible for payload while it waits.
 When an existing survivor can carry payload, the sender can copy eligible

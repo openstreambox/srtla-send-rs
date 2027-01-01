@@ -661,7 +661,8 @@ pub async fn run_sender_with_receiver(
             let plan = $plan;
             let mut staged = $staged;
             let mut update = $update;
-            let protect_incumbent = plan.needs_handoff(&connections, &conn_io);
+            let protect_incumbent = plan.needs_handoff(&connections, &conn_io)
+                && !plan.drops_only_lost_sources(&connections);
             repair_mapped_removal!(&plan, &mut update.repair_budget, $proof_after);
             let live_survivor = plan.has_live_survivor(&connections, &conn_io, $proof_after);
             if !live_survivor
@@ -1169,6 +1170,16 @@ pub async fn run_sender_with_receiver(
                 match result {
                     Ok(()) => {
                         info!("mapped handoff confirmed on the current receiver group");
+                        commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update, Some(waiting.asked_ms));
+                    }
+                    // The replaced links lost their addresses, so their sockets
+                    // are not worth keeping, confirmed replacement or not.
+                    Err(error)
+                        if waiting.order == link_source.adopted_order()
+                            && waiting.still_current((&connections, &conn_io), rehome.rehome_count(), &reg)
+                            && waiting.plan.drops_only_lost_sources(&connections) =>
+                    {
+                        warn!("mapped handoff unconfirmed, but the replaced links lost their addresses; applying it: {error:#}");
                         commit_mapped_reload!(waiting.plan, waiting.staged, waiting.update, Some(waiting.asked_ms));
                     }
                     Err(error) => {
