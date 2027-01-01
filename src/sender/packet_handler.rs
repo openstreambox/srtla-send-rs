@@ -1285,22 +1285,23 @@ mod tests {
         };
         use crate::test_helpers::create_test_connection;
 
-        /// An uplink whose peer can never be reached: `2001:db8::/32` is the RFC
-        /// 3849 documentation prefix, so it is never globally routed, and the
-        /// socket's loopback source address cannot reach a global destination
-        /// either. `sendmmsg` therefore answers `ENETUNREACH` deterministically,
-        /// without needing a privileged interface to be torn down under the test.
+        /// An uplink whose peer can never be reached: an IPv6-only socket refuses
+        /// an IPv4-mapped destination before it looks up a route. `sendmmsg`
+        /// therefore answers `ENETUNREACH` whether or not the host has an IPv6
+        /// default route, and without needing a privileged interface to be torn
+        /// down under the test.
         ///
         /// `iface` is what makes the link *mapped*: the same failing socket with
         /// `None` is the legacy link, which is the control the ADR-003 assertion
         /// needs.
         fn unreachable_egress_conn_io(iface: Option<&str>) -> ConnIo {
             let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+            socket.set_only_v6(true).unwrap();
             socket
                 .bind(&"[::1]:0".parse::<SocketAddr>().unwrap().into())
                 .unwrap();
             socket.set_nonblocking(true).unwrap();
-            let remote: SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+            let remote: SocketAddr = "[::ffff:192.0.2.1]:9".parse().unwrap();
             let iface = iface.map(|name| IfaceName::parse(name).expect("fixture interface name"));
             ConnIo {
                 socket: Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
