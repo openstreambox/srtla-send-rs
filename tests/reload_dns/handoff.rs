@@ -77,6 +77,26 @@ fn mapped_handoff_times_out_without_losing_data_and_same_rows_can_retry() {
 }
 
 #[test]
+fn a_join_request_that_gets_no_answer_is_sent_again() {
+    let f = Fixture::start(true, IPV4, Some("incumbent"));
+    let (_, group) = f.register_group();
+    f.write_map(REPLACEMENT, 2, &["replacement"]);
+    f.hup();
+
+    // The first packet from a new address is the one a network loses most often.
+    let lost = f.replacement_reg2(&group, NEW_IP);
+    let again = f.replacement_reg2(&group, NEW_IP);
+    assert_eq!(again, lost, "the staged socket itself asks again");
+
+    f.confirm(again);
+    f.keepalive_peer(again);
+    let applied = f.wait_stats(|s| s["links"][0]["link_id"] == "replacement");
+    assert_eq!(applied["active_links"], 1);
+    assert_eq!(applied["bind_map_status"]["state"], "active");
+    f.data(861, again);
+}
+
+#[test]
 fn a_newer_adopted_refusal_fences_staged_registration() {
     let f = Fixture::start(true, IPV4, Some("incumbent"));
     let (old, group) = f.register_group();

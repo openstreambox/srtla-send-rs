@@ -431,11 +431,12 @@ died, and a reply to an earlier packet says nothing about that. A survivor that
 is still joining may finish within the deadline; a healthy one answers within
 about one keepalive interval. With none of these by the deadline, the reload is
 refused.
-The bounded check sends ordinary REG2 with the existing group and requires a
-valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
-A reply from a different address or port needs a fresh, exact echo of one
-standard keepalive sent to the dialed endpoint on that socket. The C relay
-looks up the registered source tuple before echoing the unchanged payload.
+The bounded check sends ordinary REG2 with the existing group, repeats it every
+second without an answer, and requires a valid REG3 on that staged socket. A
+reply from the dialed endpoint is enough. A reply from a different address or
+port needs a fresh, exact echo of one standard keepalive sent to the dialed
+endpoint on that socket. The C relay looks up the registered source tuple before
+echoing the unchanged payload.
 The extra check shares the original deadline; no echo means no switch. It
 changes neither normal uplink reception nor receiver routing. A newer adopted read, receiver
 change, shutdown or deadline invalidates the attempt. Failed confirmation

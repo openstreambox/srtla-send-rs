@@ -16,7 +16,7 @@ use srtla_protocol::{
     Keepalive, MIN_CONTROL_PKT_LEN, REG3_TIMEOUT, RegPacket, SRTLA_TYPE_REG_ERR,
     SRTLA_TYPE_REG2_LEN, SRTLA_TYPE_REG3_LEN,
 };
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 use super::connections::{ReloadPlan, StagedUplinks};
 use super::links::MapUpdate;
@@ -24,6 +24,9 @@ use super::uplink::{ConnIoMap, has_live_registration};
 
 type Request = [u8; SRTLA_TYPE_REG2_LEN];
 type JoinAttempt = Pin<Box<dyn Future<Output = Result<Witness>> + Send>>;
+
+/// How long a staged socket waits for an answer before it asks again.
+const REPEAT_REG2: Duration = Duration::from_secs(1);
 
 pub(super) struct Handoff {
     pub plan: ReloadPlan,
@@ -75,11 +78,14 @@ impl Handoff {
                 let mut challenge = None;
                 loop {
                     ensure!(Instant::now() < deadline, "handoff registration timed out");
-                    let (n, from) = socket
-                        .get_ref()
-                        .recv_from(&mut buf)
-                        .await
-                        .context("receiving staged registration")?;
+                    let answer = socket.get_ref().recv_from(&mut buf);
+                    let Ok(received) = timeout(REPEAT_REG2, answer).await else {
+                        // One lost packet must not refuse the whole switch. A
+                        // failed send counts as lost; the deadline bounds both.
+                        let _ = socket.send(&request, remote).await;
+                        continue;
+                    };
+                    let (n, from) = received.context("receiving staged registration")?;
                     let packet = &buf[..n];
                     let reg_reply = unpad_control(packet, SRTLA_TYPE_REG3_LEN);
                     if RegPacket::is_reg3(reg_reply) {
