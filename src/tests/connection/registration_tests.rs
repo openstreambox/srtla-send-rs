@@ -40,6 +40,89 @@ mod tests {
     }
 
     #[test]
+    fn recovery_ngp_after_the_first_reg2_does_not_start_a_second_group() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        let first = 1;
+        let second = 2;
+        let start = 10_000;
+
+        reg.process_registration_packet(first, &ngp, start);
+        assert!(reg.reg1_if_ngp_immediate(first, start).is_some());
+
+        let mut group = reg.srtla_id;
+        group[SRTLA_ID_LEN / 2..].fill(0x5a);
+        let group_reg2 = RegPacket::reg2(&group);
+        reg.process_registration_packet(first, &group_reg2, start + 4);
+
+        reg.process_registration_packet(second, &ngp, start + 9);
+        assert!(
+            reg.reg1_if_ngp_immediate(second, start + 9).is_none(),
+            "a delayed REG_NGP must not start another group after REG2 was accepted"
+        );
+
+        let sends = reg.reg_driver_pending_sends(&[], start + 1_000);
+        assert!(sends.reg1.is_none());
+        assert_eq!(sends.broadcast_reg2, Some(group_reg2));
+
+        let deadline = start + 4 + REG3_TIMEOUT * 1_000;
+        reg.process_registration_packet(second, &ngp, deadline - 1);
+        assert!(reg.reg1_if_ngp_immediate(second, deadline - 1).is_none());
+
+        // No REG3 arrived. A fresh REG_NGP can drive recovery after the wait.
+        reg.process_registration_packet(second, &ngp, deadline);
+        assert!(reg.reg1_if_ngp_immediate(second, deadline).is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_reg3_wait_retries_during_socket_reconnect_backoff() {
+        let mut connections = [create_test_connection().await];
+        let id = connections[0].conn_id;
+        let start = 20_000;
+        connections[0].on_registered(start - 10_000);
+
+        let mut reg = SrtlaRegistrationManager::new();
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        for offset in [0, 1_000, 2_000, 3_000] {
+            let now = start + offset;
+            assert!(connections[0].try_begin_reconnect(now));
+            connections[0].reset_for_reconnect(now);
+            let _ = reg.build_reg2(id);
+            reg.update_active_connections(&connections);
+            let _ = reg.reg_driver_pending_sends(&connections, now);
+            reg.process_registration_packet(id, &ngp, now + 5);
+            let reg1 = reg.reg1_if_ngp_immediate(id, now + 5);
+            assert_eq!(reg1.is_some(), offset == 0);
+            if offset == 0 {
+                let mut group = reg.srtla_id;
+                group[SRTLA_ID_LEN / 2..].fill(0x5a);
+                reg.process_registration_packet(id, &RegPacket::reg2(&group), now + 10);
+            }
+        }
+
+        assert!(
+            reg.reg_driver_pending_sends(&connections, start + 4_000)
+                .broadcast_reg2
+                .is_none()
+        );
+        let retry = start + 5_000;
+        assert!(!connections[0].try_begin_reconnect(retry));
+        assert_eq!(
+            reg.reg_driver_pending_sends(&connections, retry)
+                .broadcast_reg2,
+            Some(reg.current_group_reg2()),
+            "the group join must retry at the first tick after expiry, even during socket backoff"
+        );
+        assert!(
+            reg.reg_driver_pending_sends(&connections, retry + 1)
+                .broadcast_reg2
+                .is_none()
+        );
+        reg.process_registration_packet(id, &ngp, retry + 5);
+        assert!(reg.reg1_if_ngp_immediate(id, retry + 5).is_some());
+    }
+
+    #[test]
     fn test_reg2_handling() {
         let mut reg = SrtlaRegistrationManager::new();
 
