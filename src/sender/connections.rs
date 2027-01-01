@@ -869,8 +869,19 @@ pub(super) fn pinned_remotes(
 /// the conservative reading: a GeoDNS or round-robin zone that still lists one
 /// of our addresses has not moved the receiver, it has merely reordered its
 /// answer, and re-homing on that would thrash the bond for nothing.
+///
+/// A family the answer covers also counts on its own. An A record that stays says
+/// nothing about the IPv6 uplinks of a dead bond, whose NAT64 prefix may be new.
 pub(super) fn receiver_moved(current: &[SocketAddr], fresh: &[SocketAddr]) -> bool {
-    !current.is_empty() && current.iter().all(|c| dns_drift_detected(*c, fresh))
+    let gone = |family: fn(&SocketAddr) -> bool| {
+        fresh.iter().any(family)
+            && current.iter().any(family)
+            && current
+                .iter()
+                .filter(|c| family(c))
+                .all(|c| dns_drift_detected(*c, fresh))
+    };
+    gone(|_| true) || gone(SocketAddr::is_ipv4) || gone(SocketAddr::is_ipv6)
 }
 
 /// Detect-only check that the receiver's hostname still resolves to the address
