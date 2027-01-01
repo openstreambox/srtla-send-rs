@@ -449,11 +449,12 @@ successor while the incumbent is still live, the sender retains the incumbent.
 An accepted group-loss response invalidates any provisional registration for
 that group before the receiver issues a new group ID.
 
-The bounded check sends ordinary REG2 with the existing group and requires a
-valid REG3 on that staged socket. A reply from the dialed endpoint is enough.
-A reply from a different address or port needs a fresh, exact echo of one
-standard keepalive sent to the dialed endpoint on that socket. The C relay
-looks up the registered source tuple before echoing the unchanged payload.
+The bounded check sends ordinary REG2 with the existing group, repeats it every
+second without an answer, and requires a valid REG3 on that staged socket. A
+reply from the dialed endpoint is enough. A reply from a different address or
+port needs a fresh, exact echo of one standard keepalive sent to the dialed
+endpoint on that socket. The C relay looks up the registered source tuple before
+echoing the unchanged payload.
 The extra check shares the original deadline; no echo means no switch. It
 changes neither normal uplink reception nor receiver routing. A newer adopted read, receiver
 change, shutdown or deadline invalidates the attempt. Failed confirmation
