@@ -858,9 +858,11 @@ mod tests {
         let plan = ReloadPlan::inspect(&connections, &conn_io, &wanted);
 
         // 192.0.2.0/24 and 2001:db8::/32 are for documentation: no host has them.
+        // Use 127.0.0.1 and ::1 rather than 127.0.0.2, which is not bound on macOS lo0.
         for (sources, all_lost) in [
-            (["127.0.0.1", "127.0.0.2"], false),
-            (["192.0.2.77", "127.0.0.2"], false),
+            (["127.0.0.1", "::1"], false),
+            (["192.0.2.77", "::1"], false),
+            (["2001:db8::77", "127.0.0.1"], false),
             (["192.0.2.77", "2001:db8::77"], true),
         ] {
             for (conn, source) in connections.iter_mut().zip(sources) {
