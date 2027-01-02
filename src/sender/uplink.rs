@@ -38,6 +38,9 @@ pub struct ConnIo {
     /// Last observed per-interface default-route invariant. Distinct from ACK
     /// liveness: a link can be ACK-live and route-blackholed at the same time.
     pub route_health: RouteHealth,
+    /// True while a native IPv6 socket's bound source address is absent from the
+    /// host, so sends are paused until the address returns or a reload replaces it.
+    pub source_lost: bool,
 }
 
 impl ConnIo {
@@ -59,6 +62,7 @@ impl ConnIo {
             spec: UplinkSpec::unmapped(ip),
             egress: EgressLifecycle::unmapped(),
             route_health: RouteHealth::Unknown,
+            source_lost: false,
         }
     }
 
@@ -71,6 +75,12 @@ impl ConnIo {
     /// (keepalive, REG1/REG2, REG2 probes) routes through here; the DATA path
     /// (`net::send_all_datagrams`, `sendmmsg`-based) deliberately bypasses it.
     pub async fn send_control_padded(&self, pkt: &[u8]) -> std::io::Result<usize> {
+        if self.source_lost {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "the socket's source address is no longer assigned",
+            ));
+        }
         if pkt.len() >= MIN_CONTROL_PKT_LEN {
             self.socket.try_send(pkt, self.remote)
         } else {
@@ -90,9 +100,9 @@ pub type ConnIoMap = HashMap<ConnectionId, ConnIo>;
 pub(super) fn has_live_registration(conn: &SrtlaConnection, io: &ConnIoMap, now: u64) -> bool {
     conn.connected
         && !conn.is_timed_out(now)
-        && io
-            .get(&conn.conn_id)
-            .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
+        && io.get(&conn.conn_id).is_some_and(|entry| {
+            !entry.egress.is_removed() && !entry.egress.needs_rebind() && !entry.source_lost
+        })
 }
 
 pub struct UplinkPacket {

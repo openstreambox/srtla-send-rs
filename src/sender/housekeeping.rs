@@ -346,6 +346,7 @@ pub(super) async fn retry_write(
     if io.socket.generation() != write.generation
         || io.egress.needs_rebind()
         || io.egress.is_removed()
+        || io.source_lost
     {
         return;
     }
