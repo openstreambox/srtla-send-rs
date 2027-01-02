@@ -183,8 +183,12 @@ impl RehomeGate {
             );
             return false;
         }
+        let gone = current
+            .iter()
+            .find(|c| !fresh.contains(c))
+            .unwrap_or(&pinned);
         warn!(
-            "re-homing the whole bond: {receiver_host} no longer resolves to {pinned} and every \
+            "re-homing the whole bond: {receiver_host} no longer resolves to {gone} and every \
              uplink has been down for {dead_for_ms}ms; moving {} uplink(s) to [{}] and \
              re-registering from scratch",
             connections.len(),
@@ -479,6 +483,17 @@ mod tests {
     }
 
     #[test]
+    fn receiver_moved_looks_at_each_family_on_its_own() {
+        let [old, new] = [6000, 6001].map(v6);
+        // A new NAT64 prefix is a move, although the A record stays.
+        assert!(receiver_moved(&[addr(1), old], &[addr(1), new]));
+        assert!(receiver_moved(&[addr(1), old], &[addr(2), old]));
+        // Both still listed, or no answer in that family: not a move.
+        assert!(!receiver_moved(&[addr(1), old], &[addr(1), new, old]));
+        assert!(!receiver_moved(&[addr(1), old], &[addr(1)]));
+    }
+
+    #[test]
     fn probe_slot_is_rate_limited_and_respects_the_opt_out() {
         let mut gate = RehomeGate::new(true);
         assert!(
@@ -714,17 +729,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn re_home_drops_uplinks_whose_family_the_answer_lacks() {
+    /// Add an IPv6 uplink that dials `[::1]:5000`; returns its id.
+    async fn add_ipv6_uplink(bond: &mut Bond) -> ConnectionId {
         use crate::net::{SourceIpBinder, UplinkBinder};
         use crate::sender::connections::create_connections_from_ips;
 
-        let mut bond = Bond::new(addr(1)).await;
         let binder: Arc<dyn UplinkBinder> = Arc::new(SourceIpBinder);
         let added = create_connections_from_ips(
             &[IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)],
             &[],
-            &["[::1]:5000".parse().unwrap()],
+            &[v6(5000)],
             "::1",
             5000,
             &binder,
@@ -732,8 +746,28 @@ mod tests {
         )
         .await;
         assert_eq!(added.len(), 1);
-        let v6_id = added[0].conn_id;
+        let id = added[0].conn_id;
         bond.connections.extend(added);
+        id
+    }
+
+    #[tokio::test]
+    async fn re_home_follows_one_family_while_the_other_stays() {
+        let mut bond = Bond::new(addr(1)).await;
+        let v6_id = add_ipv6_uplink(&mut bond).await;
+        let resolver = StubResolver::new(vec![Some(vec![addr(1), v6(6000)])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver);
+
+        assert!(run_try_rehome(&mut bond, &mut gate, now_ms()).await);
+        assert_eq!(bond.connections.len(), 3, "no uplink is dropped");
+        assert_eq!(bond.conn_io[&v6_id].remote, v6(6000));
+        assert!(bond.remotes().contains(&addr(1)), "IPv4 stays where it was");
+    }
+
+    #[tokio::test]
+    async fn re_home_drops_uplinks_whose_family_the_answer_lacks() {
+        let mut bond = Bond::new(addr(1)).await;
+        let v6_id = add_ipv6_uplink(&mut bond).await;
 
         let resolver = StubResolver::new(vec![Some(vec![addr(2)])]);
         let mut gate = RehomeGate::with_resolver(true, resolver);

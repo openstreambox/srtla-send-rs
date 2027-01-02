@@ -15,7 +15,7 @@
 //! dangerous) feature.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Whether the interface backing a link still has a default route.
 ///
@@ -164,6 +164,87 @@ fn route_health_for(
         Some(table) if parse(&table).contains(iface) => RouteHealth::DefaultRoutePresent,
         Some(_) => RouteHealth::NoDefaultRoute,
         None => RouteHealth::Unknown,
+    }
+}
+
+/// Path of the kernel's IPv6 interface address table.
+const PROC_NET_IF_INET6: &str = "/proc/net/if_inet6";
+
+/// Whether a socket's bound native IPv6 source address is still assigned on the host.
+///
+/// Unlike IPv4, Linux allows a connected UDPv6 socket to keep sending packets from a
+/// source address after that address has been removed from its interface. Observing
+/// `/proc/net/if_inet6` on housekeeping ticks lets the sender stop emitting traffic
+/// from a removed IPv6 address before a reload replaces the bind map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceAddressHealth {
+    /// Not observed (IPv4, IPv4-mapped, unspecified, or `/proc/net/if_inet6` unreadable).
+    Unknown,
+    /// The address is currently assigned (and on the expected interface when mapped).
+    Present,
+    /// The address is no longer assigned.
+    Absent,
+}
+
+/// Parse `/proc/net/if_inet6` into `(address, iface_name)` pairs.
+///
+/// Each row is `<32-hex-addr> <ifindex> <prefixlen> <scope> <flags> <ifname>`.
+#[must_use]
+pub fn parse_if_inet6_addrs(table: &str) -> Vec<(Ipv6Addr, String)> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let hex_addr = fields.next()?;
+            let _ifindex = fields.next()?;
+            let _prefix_len = fields.next()?;
+            let _scope = fields.next()?;
+            let _flags = fields.next()?;
+            let iface = fields.next()?;
+            if hex_addr.len() != 32 {
+                return None;
+            }
+            let bits = u128::from_str_radix(hex_addr, 16).ok()?;
+            Some((Ipv6Addr::from(bits), iface.to_string()))
+        })
+        .collect()
+}
+
+/// Observe whether `source` is currently assigned on the host (and on `iface`
+/// when mapped for a non-loopback address).
+///
+/// Returns [`SourceAddressHealth::Unknown`] for IPv4, IPv4-mapped, or unspecified
+/// addresses, or when `/proc/net/if_inet6` cannot be read.
+#[must_use]
+pub fn observe_ipv6_source_address(source: IpAddr, iface: Option<&str>) -> SourceAddressHealth {
+    source_address_health_for(source, iface, |path| std::fs::read_to_string(path).ok())
+}
+
+fn source_address_health_for(
+    source: IpAddr,
+    iface: Option<&str>,
+    read: impl FnOnce(&str) -> Option<String>,
+) -> SourceAddressHealth {
+    let IpAddr::V6(v6) = source.to_canonical() else {
+        return SourceAddressHealth::Unknown;
+    };
+    if v6.is_unspecified() {
+        return SourceAddressHealth::Unknown;
+    }
+    let Some(table) = read(PROC_NET_IF_INET6) else {
+        return SourceAddressHealth::Unknown;
+    };
+    let entries = parse_if_inet6_addrs(&table);
+    let present = match iface {
+        Some(expected) if !v6.is_loopback() => entries
+            .iter()
+            .any(|(addr, dev)| *addr == v6 && dev == expected),
+        _ => entries.iter().any(|(addr, _)| *addr == v6),
+    };
+    if present {
+        SourceAddressHealth::Present
+    } else {
+        SourceAddressHealth::Absent
     }
 }
 
@@ -385,5 +466,62 @@ wwan0	0008A8C0	00000000	0001	0	0	700	00FFFFFF	0	0	0
         if std::fs::read_to_string(PROC_NET_ROUTE).is_err() {
             assert_eq!(observe_default_route("eth0"), RouteHealth::Unknown);
         }
+    }
+
+    const IF_INET6_TABLE: &str = r"00000000000000000000000000000001 01 80 10 80       lo
+20010db800a000000000000000000100 03 40 00 80    wwan0
+fe800000000000000000000000000001 03 40 20 80    wwan0
+";
+
+    #[test]
+    fn if_inet6_reports_present_and_absent_ipv6_addresses() {
+        let present: IpAddr = "2001:db8:a0::100".parse().unwrap();
+        let removed: IpAddr = "2001:db8:a0::200".parse().unwrap();
+
+        assert_eq!(
+            source_address_health_for(present, Some("wwan0"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Present
+        );
+        assert_eq!(
+            source_address_health_for(present, Some("wwan1"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Absent
+        );
+        assert_eq!(
+            source_address_health_for(present, None, |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Present
+        );
+        assert_eq!(
+            source_address_health_for(removed, Some("wwan0"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Absent
+        );
+        assert_eq!(
+            source_address_health_for(removed, None, |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Absent
+        );
+    }
+
+    #[test]
+    fn if_inet6_ignores_ipv4_mapped_unspecified_and_unreadable_proc() {
+        let v4: IpAddr = "10.0.0.1".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let unspec: IpAddr = "::".parse().unwrap();
+        let v6: IpAddr = "2001:db8:a0::100".parse().unwrap();
+
+        assert_eq!(
+            source_address_health_for(v4, Some("wwan0"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Unknown
+        );
+        assert_eq!(
+            source_address_health_for(v4_mapped, Some("wwan0"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Unknown
+        );
+        assert_eq!(
+            source_address_health_for(unspec, Some("wwan0"), |_| Some(IF_INET6_TABLE.into())),
+            SourceAddressHealth::Unknown
+        );
+        assert_eq!(
+            source_address_health_for(v6, Some("wwan0"), |_| None),
+            SourceAddressHealth::Unknown
+        );
     }
 }

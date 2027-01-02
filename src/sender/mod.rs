@@ -959,6 +959,16 @@ pub async fn run_sender_with_receiver(
                         info!("mapped handoff confirmed on the current receiver group");
                         commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
                     }
+                    // The replaced links lost their addresses, so their sockets
+                    // are not worth keeping, confirmed replacement or not.
+                    Err(error)
+                        if waiting.order == link_source.adopted_order()
+                            && waiting.same_bond((&connections, &conn_io), rehome.rehome_count(), &reg)
+                            && waiting.plan.drops_only_lost_sources(&connections) =>
+                    {
+                        warn!("mapped handoff unconfirmed, but the replaced links lost their addresses; applying it: {error:#}");
+                        commit_reload!(waiting.plan, waiting.staged, Some(waiting.update));
+                    }
                     Err(error) => {
                         warn!("mapped handoff refused; retaining live sockets: {error:#}");
                         link_source.admission_failed();

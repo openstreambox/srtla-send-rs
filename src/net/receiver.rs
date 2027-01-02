@@ -82,17 +82,26 @@ impl Receiver {
     /// as given, or the pair literal that uplink dials.
     pub(crate) fn label_host(&self, remote: SocketAddr) -> Cow<'_, str> {
         match (self, remote.ip()) {
-            (Self::Host { host, .. }, _) => Cow::Borrowed(host),
+            (Self::Host { host, .. }, _) => bracketed(host),
             (Self::Pair { .. }, IpAddr::V4(ip)) => Cow::Owned(ip.to_string()),
             (Self::Pair { .. }, IpAddr::V6(ip)) => Cow::Owned(format!("[{ip}]")),
         }
     }
 }
 
+/// The host as it stands in front of `:port`: an IPv6 literal needs brackets.
+fn bracketed(host: &str) -> Cow<'_, str> {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 impl fmt::Display for Receiver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Host { host, port } => write!(f, "{host}:{port}"),
+            Self::Host { host, port } => write!(f, "{}:{port}", bracketed(host)),
             Self::Pair { ipv4, ipv6, port } => write!(f, "{ipv4}:{port} and [{ipv6}]:{port}"),
         }
     }
@@ -124,6 +133,17 @@ mod tests {
         assert_eq!(
             host.label_host("[2001:db8::5]:5000".parse().unwrap()),
             "rec.example"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_literal_host_has_brackets_in_front_of_its_port() {
+        let host = Receiver::host("2001:db8::5", 5000);
+        assert_eq!(host.lookup_host(), Some("2001:db8::5"));
+        assert_eq!(host.to_string(), "[2001:db8::5]:5000");
+        assert_eq!(
+            host.label_host("[2001:db8::5]:5000".parse().unwrap()),
+            "[2001:db8::5]"
         );
     }
 
