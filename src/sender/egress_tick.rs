@@ -21,8 +21,8 @@ use super::connections::{reconnect_uplink, recover_connection};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
 use crate::net::{
-    EgressPoll, RouteHealth, RouteTransition, SystemIfaceResolver, classify_route_transition,
-    observe_default_route_for,
+    EgressPoll, RouteHealth, RouteTransition, SourceAddressHealth, SystemIfaceResolver,
+    classify_route_transition, observe_default_route_for, observe_ipv6_source_address,
 };
 
 /// What housekeeping should do next for this link.
@@ -61,6 +61,48 @@ pub async fn handle_egress(
     // burn the backoff. It waits for the interface or a reload, not a retry.
     if io.egress.is_removed() {
         return TickFlow::Skip;
+    }
+
+    // Unlike IPv4, Linux lets a bound UDPv6 socket keep emitting packets after
+    // its local address is deleted from the interface. Pause sends once the
+    // address disappears and rebind if the same address comes back.
+    if let Ok(local_addr) = io.socket.get_ref().local_addr() {
+        match observe_ipv6_source_address(
+            local_addr.ip(),
+            io.egress.iface().map(crate::bind_map::IfaceName::as_str),
+        ) {
+            SourceAddressHealth::Absent => {
+                if !io.source_lost {
+                    io.source_lost = true;
+                    warn!(
+                        "{}: source address {} is no longer assigned; pausing sends until it                          returns or a reload names another",
+                        conn.label,
+                        local_addr.ip()
+                    );
+                    recover_connection(conn, seq_tracker);
+                }
+                return TickFlow::Skip;
+            }
+            SourceAddressHealth::Present if io.source_lost => {
+                io.source_lost = false;
+                let label = conn.label.clone();
+                conn.record_reconnect_attempt(now_ms);
+                info!(
+                    "{label}: source address {} returned; rebinding socket",
+                    local_addr.ip()
+                );
+                if let Err(e) =
+                    reconnect_uplink(conn, io, receiver_host, seq_tracker, reg, now_ms).await
+                {
+                    warn!("{label}: failed to rebind after source address returned: {e}");
+                    recover_connection(conn, seq_tracker);
+                    return TickFlow::Skip;
+                }
+                restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+                return TickFlow::Rebound;
+            }
+            SourceAddressHealth::Present | SourceAddressHealth::Unknown => {}
+        }
     }
 
     if !(io.egress.needs_rebind() && conn.should_attempt_reconnect(now_ms)) {

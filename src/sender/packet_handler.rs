@@ -1117,6 +1117,10 @@ async fn flush_connection(
     what: &str,
     now: u64,
 ) {
+    if io.source_lost {
+        recover_connection(conn, seq_tracker);
+        return;
+    }
     if let Err(e) = send_connection_batch(conn, &io.socket, now).await {
         // ADR-003: on a device-bound socket, `ENODEV`/`ENETUNREACH` says the
         // *binding* is dead, not that this particular send was unlucky —
@@ -1315,6 +1319,7 @@ mod tests {
                 },
                 egress: EgressLifecycle::for_spec(iface.as_ref()),
                 route_health: RouteHealth::Unknown,
+                source_lost: false,
             }
         }
 

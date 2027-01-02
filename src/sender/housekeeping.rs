@@ -184,7 +184,10 @@ pub async fn handle_housekeeping(
         && let Some(conn) = connections.iter().find(|c| c.conn_id == conn_id)
         && let Some(io) = conn_io.get(&conn.conn_id)
         && let Err(e) = io.try_send_reg1(&pkt, conn_id, reg, current_ms)
-        && e.kind() != ErrorKind::WouldBlock
+        && !matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::AddrNotAvailable
+        )
     {
         warn!("Failed to send REG1 to uplink {conn_id:x}: {e:?}");
     }
@@ -292,8 +295,11 @@ pub(super) fn broadcast_reg2(
         match io.try_send_control_padded(&broadcast.packet) {
             Ok(_) => debug!("REG2 → uplink {} sent", conn.label),
             Err(e) => {
-                if e.kind() == ErrorKind::WouldBlock {
-                    debug!("{}: REG2 not sent, the socket is full", conn.label);
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::AddrNotAvailable
+                ) {
+                    debug!("{}: REG2 not sent: {e}", conn.label);
                 } else {
                     warn!("{}: failed to send REG2: {e}", conn.label);
                 }
@@ -319,7 +325,7 @@ fn retry_unsent_joins(
             continue;
         };
         let sent = match conn_io.get(&conn_id) {
-            Some(io) if !io.egress.is_removed() && !io.egress.needs_rebind() => {
+            Some(io) if !io.egress.is_removed() && !io.egress.needs_rebind() && !io.source_lost => {
                 io.try_send_control_padded(&reg.current_group_reg2())
             }
             _ => Err(ErrorKind::NotConnected.into()),

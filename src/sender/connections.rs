@@ -654,6 +654,7 @@ fn connect_uplink(
         spec: spec.clone(),
         egress,
         route_health,
+        source_lost: false,
     };
     Ok((conn, io))
 }
@@ -797,6 +798,7 @@ pub(super) fn rebuild_uplink_socket(
         io.remote,
     )?;
     io.egress = replacement;
+    io.source_lost = false;
 
     conn.reset_for_reconnect(now);
     // A reconnected link comes back with an empty packet log, so the tracker
@@ -1670,6 +1672,7 @@ mod tests {
                 spec,
                 egress,
                 route_health: RouteHealth::Unknown,
+                source_lost: false,
             };
             let mut conn = SrtlaConnection::new_registering(1, "lo".into(), ip, 0);
             let mut sequences = SequenceTracker::new();
