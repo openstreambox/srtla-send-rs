@@ -250,9 +250,16 @@
 - **Registration.** A transiently blocked REG1 starts no reply timeout.
   Retry an unsent initial REG2 with its original probe ID and socket generation
   before the original deadline. Measure from transmission and grant no REG3.
-  An unsent group join grants no REG3. Retry the affected member on socket
-  readiness, with the existing housekeeping tick as fallback. A successful
-  broadcast recipient does not need another request.
+  An unsent or failed group join grants no REG3 and revokes only a grant newly
+  armed by that attempt, preserving any pre-existing same-ID request. Accepting
+  a REG2 with a different full group ID clears prior-group REG3 grants and
+  deferred writes, while reissuing the same ID preserves them. A late REG_NGP
+  cannot preempt a queued or freshly-broadcast REG2 while waiting for REG3, and
+  confirming a group with REG3 clears any competing group-start state. A newer
+  valid plain IP list cancels a pending reload join just like an adopted bind-map
+  read. Retry the affected member on socket readiness, with the existing
+  housekeeping tick as fallback. A successful broadcast recipient does not need
+  another request.
 - **Scheduling modes are upstream's two:** `classic` and `enhanced` (default). No other
   value is accepted, pinned by `mode_accepts_only_the_upstream_value_set`.
 

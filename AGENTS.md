@@ -91,7 +91,7 @@ Eight Miri filters, cross-channel/OS lanes, privileged netns prerequisites, stal
 - Refuse SIGHUP with no valid IP or no surviving or opened link; clean SIGTERM/SIGINT exits 0 within the device's 10 s window, during startup too: a signal the runtime has seen is handled before the next uplink is set up.
 - Control frames are padded to at least 32 bytes; DATA is never padded.
 - Only classic/enhanced scheduling; never restore retired experimental modes or selectors.
-- Filter by packet capacity before ranking. Never count a queued retry as in flight or wait for a reply to a blocked registration write. See the parity contract.
+- Filter by packet capacity before ranking. Never count a queued retry as in flight or wait for a reply to a blocked registration write; group replacement clears prior-group REG3 grants while preserving same-ID grants, unsent or failed joins revoke only newly-armed grants, and late REG_NGP cannot preempt a fresh broadcast's REG3 window. See the parity contract.
 - Keep queue capacity out of carrier elections. Resume blocked initial probes only within the original round.
 - Keep CONN_TIMEOUT = 5 s; CeraUI supplies --conn-timeout-ms 15000. Never bake 15 s into the binary.
 - No bindings directory, npm package or binding tag namespace here; the TypeScript helper lives and is tested in CeraUI.

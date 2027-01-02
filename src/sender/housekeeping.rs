@@ -171,8 +171,20 @@ pub async fn handle_housekeeping(
     }
     if let Some(pkt) = sends.broadcast_reg2 {
         for (i, conn) in connections.iter().enumerate() {
-            if let Some(io) = conn_io.get(&conn.conn_id)
-                && send_registration(conn, io, reg, &pkt, DeferredRequest::Join, true).await
+            let newly_armed = sends.broadcast_newly_armed.contains(&conn.conn_id);
+            let Some(io) = conn_io.get(&conn.conn_id) else {
+                reg.cancel_unsent_join(conn.conn_id, newly_armed);
+                continue;
+            };
+            if send_registration(
+                conn,
+                io,
+                reg,
+                &pkt,
+                DeferredRequest::Join { newly_armed },
+                true,
+            )
+            .await
             {
                 debug!("REG2 → uplink #{i} sent");
             }
@@ -293,6 +305,9 @@ pub(super) async fn send_registration(
                     watch_writable,
                 });
             } else {
+                if let DeferredRequest::Join { newly_armed } = request {
+                    reg.cancel_unsent_join(conn.conn_id, newly_armed);
+                }
                 warn!("{}: registration send failed: {error}", conn.label);
             }
             false
@@ -347,23 +362,29 @@ pub(super) async fn retry_write(
     {
         return;
     }
-    let packet = match write.request {
+    let (packet, request) = match write.request {
         DeferredRequest::Probe => {
             let Some(probe) = reg.resume_probe(id, now) else {
                 return;
             };
-            probe
+            (probe, DeferredRequest::Probe)
         }
         DeferredRequest::Start => {
             if reg.selected_conn_id() != Some(id) || connections.iter().any(|c| c.connected) {
                 return;
             }
-            reg.build_reg1_for(id, now)
+            (reg.build_reg1_for(id, now), DeferredRequest::Start)
         }
-        DeferredRequest::Join if conn.connected => reg.current_group_reg2(),
-        DeferredRequest::Join => reg.build_reg2(id),
+        DeferredRequest::Join { .. } if conn.connected => (
+            reg.current_group_reg2(),
+            DeferredRequest::Join { newly_armed: false },
+        ),
+        DeferredRequest::Join { .. } => {
+            let (pkt, newly_armed) = reg.build_reg2_tracked(id);
+            (pkt, DeferredRequest::Join { newly_armed })
+        }
     };
-    send_registration(conn, io, reg, &packet, write.request, watch_writable).await;
+    send_registration(conn, io, reg, &packet, request, watch_writable).await;
 }
 
 async fn register_recovering_link(
@@ -384,9 +405,19 @@ async fn register_recovering_link(
         Some(_) => debug!("{label} recovering but another uplink is awaiting REG2; deferring"),
         None => {
             info!("{label} marked for recovery; re-sending REG2");
-            let pkt = reg.build_reg2(conn.conn_id);
+            let (pkt, newly_armed) = reg.build_reg2_tracked(conn.conn_id);
             if let Some(io) = io {
-                send_registration(conn, io, reg, &pkt, DeferredRequest::Join, true).await;
+                send_registration(
+                    conn,
+                    io,
+                    reg,
+                    &pkt,
+                    DeferredRequest::Join { newly_armed },
+                    true,
+                )
+                .await;
+            } else {
+                reg.cancel_unsent_join(conn.conn_id, newly_armed);
             }
         }
     }
@@ -854,6 +885,111 @@ mod tests {
         }
         assert_eq!(sources.len(), 2);
         assert_ne!(sources[0], sources[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_broadcast_on_new_group_rejects_delayed_old_reg3_until_retried() {
+        use std::sync::atomic::Ordering;
+
+        use srtla_protocol::{RegPacket, SRTLA_ID_LEN, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3};
+
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let mut gate = RehomeGate::new(false);
+        bond.keep_all_uplinks_live(10_000);
+        for link in &mut bond.connections {
+            link.connected = false;
+        }
+        let blocked = bond.connections[0].conn_id;
+        let ready = bond.connections[1].conn_id;
+
+        // Both links hold grants for old group A.
+        let _ = bond.reg.build_reg1_for(ready, 10_000);
+        let mut group_a = *bond.reg.srtla_id();
+        group_a[SRTLA_ID_LEN / 2..].fill(0xaa);
+        bond.reg
+            .process_registration_packet(ready, &RegPacket::reg2(&group_a), 10_050);
+        bond.tick(&mut gate, 10_100).await.unwrap();
+        assert!(bond.reg.is_awaiting_reg3(blocked));
+        assert!(bond.reg.is_awaiting_reg3(ready));
+
+        // Ready link negotiates new group B; blocked link's B send hits WouldBlock.
+        let _ = bond.reg.build_reg1_for(ready, 10_200);
+        let mut group_b = *bond.reg.srtla_id();
+        group_b[SRTLA_ID_LEN / 2..].fill(0xbb);
+        bond.reg
+            .process_registration_packet(ready, &RegPacket::reg2(&group_b), 10_250);
+        let blocked_socket = bond.conn_io[&blocked].socket.clone();
+        blocked_socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG2, Ordering::Relaxed);
+
+        bond.tick(&mut gate, 10_300).await.unwrap();
+        assert!(!bond.reg.is_awaiting_reg3(blocked));
+        assert!(bond.reg.is_awaiting_reg3(ready));
+
+        // Delayed REG3(A) on blocked link must be rejected; ready link accepts REG3(B).
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(
+            bond.reg
+                .process_registration_packet(blocked, &reg3, 10_350)
+                .is_none()
+        );
+        assert!(
+            bond.reg
+                .process_registration_packet(ready, &reg3, 10_360)
+                .is_some()
+        );
+
+        // Next tick retries blocked link's REG2(B) and arms its grant.
+        bond.tick(&mut gate, 11_300).await.unwrap();
+        assert!(bond.reg.is_awaiting_reg3(blocked));
+        assert!(
+            bond.reg
+                .process_registration_packet(blocked, &reg3, 11_350)
+                .is_some()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_or_missing_io_broadcast_revokes_only_newly_armed_grants() {
+        use std::sync::atomic::Ordering;
+
+        use srtla_protocol::SRTLA_TYPE_REG2;
+
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut bond = RehomeFixture::new(peer.local_addr().unwrap()).await;
+        let mut gate = RehomeGate::new(false);
+        bond.keep_all_uplinks_live(10_000);
+        for link in &mut bond.connections {
+            link.connected = false;
+        }
+        let missing_io = bond.connections[0].conn_id;
+        let existing_grant = bond.connections[1].conn_id;
+
+        // Pre-arm existing_grant for the same group ID; drop missing_io's socket.
+        bond.reg.arm_reg3_gate(existing_grant);
+        bond.conn_io.remove(&missing_io);
+        bond.conn_io[&existing_grant]
+            .socket
+            .refuse_control_once
+            .store(SRTLA_TYPE_REG2, Ordering::Relaxed);
+
+        bond.reg.set_broadcast_reg2_pending(true);
+        bond.tick(&mut gate, 10_000).await.unwrap();
+
+        assert!(
+            !bond.reg.is_awaiting_reg3(missing_io),
+            "a link with no I/O socket must not keep a newly-armed REG3 grant"
+        );
+        assert!(
+            bond.reg.is_awaiting_reg3(existing_grant),
+            "a refused same-ID broadcast must preserve a pre-existing grant"
+        );
     }
 
     /// A bond in the shape the re-home trigger cares about: uplinks on

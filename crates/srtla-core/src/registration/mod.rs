@@ -42,6 +42,11 @@ pub struct RegDriverSends {
     pub reg1: Option<(u64, [u8; SRTLA_TYPE_REG1_LEN])>,
     /// REG2 to broadcast to every uplink.
     pub broadcast_reg2: Option<[u8; SRTLA_TYPE_REG2_LEN]>,
+    /// Disconnected uplinks whose REG3 grant was newly armed by this broadcast
+    /// (not already awaiting REG3 for the same group ID). A blocked, failed, or
+    /// skipped send revokes only grants newly armed by this broadcast so
+    /// pre-existing same-ID requests stay intact.
+    pub broadcast_newly_armed: SmallVec<u64, 4>,
 }
 
 /// An unsent request is not a grant to accept a reply.
@@ -49,7 +54,7 @@ pub struct RegDriverSends {
 pub enum DeferredRequest {
     Probe,
     Start,
-    Join,
+    Join { newly_armed: bool },
 }
 
 pub struct DeferredWrite {
@@ -89,6 +94,10 @@ pub struct SrtlaRegistrationManager {
     /// Used only to keep a REG2 broadcast from re-arming the one-shot gate on
     /// an already-established, forwarding uplink.
     connected_snapshot: SmallVec<u64, 4>,
+    /// Deadline until which a freshly-negotiated REG2 broadcast owns recovery
+    /// while waiting for its first REG3, so a late REG_NGP from a prior group
+    /// cannot start a competing REG1 and turn away another uplink's valid REG3.
+    reg3_wait_until_ms: u64,
     out_of_phase: OutOfPhaseCounters,
 }
 
@@ -117,6 +126,7 @@ impl SrtlaRegistrationManager {
             probe_results: new_probe_results(),
             awaiting_reg3: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
+            reg3_wait_until_ms: 0,
             out_of_phase: OutOfPhaseCounters::default(),
         }
     }
@@ -160,6 +170,7 @@ impl SrtlaRegistrationManager {
         self.reg1_next_send_at_ms = 0;
         self.awaiting_reg3.clear();
         self.connected_snapshot.clear();
+        self.reg3_wait_until_ms = 0;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -176,14 +187,34 @@ impl SrtlaRegistrationManager {
     /// handshake window — deliberately the liveness-safe direction: over-arming
     /// can only admit a REG3 for an uplink we did try to register, whereas
     /// under-arming would silently refuse a legitimate registration.
-    fn arm_reg3_grant(&mut self, conn_id: u64) {
+    /// Returns `true` when this call newly armed the grant, and `false` when
+    /// `conn_id` already held an outstanding grant for the current group id.
+    fn arm_reg3_grant(&mut self, conn_id: u64) -> bool {
         if !self.awaiting_reg3.contains(&conn_id) {
             self.awaiting_reg3.push(conn_id);
+            true
+        } else {
+            false
         }
     }
 
     fn revoke_reg3_grant(&mut self, conn_id: u64) {
         self.awaiting_reg3.retain(|&id| id != conn_id);
+    }
+
+    fn has_deferred_join(&self) -> bool {
+        self.deferred
+            .iter()
+            .any(|write| matches!(write.request, DeferredRequest::Join { .. }))
+    }
+
+    fn maybe_clear_reg3_wait(&mut self) {
+        if !self.broadcast_reg2_pending
+            && self.awaiting_reg3.is_empty()
+            && !self.has_deferred_join()
+        {
+            self.reg3_wait_until_ms = 0;
+        }
     }
 
     fn is_connected_snapshot(&self, conn_id: u64) -> bool {
@@ -217,10 +248,24 @@ impl SrtlaRegistrationManager {
                 self.pending_timeout_at_ms = 0;
                 self.reg1_next_send_at_ms = 0;
             }
-            DeferredRequest::Join => self.revoke_reg3_grant(id),
+            DeferredRequest::Join { newly_armed } => {
+                if newly_armed {
+                    self.revoke_reg3_grant(id);
+                }
+            }
         }
         self.deferred.retain(|old| old.conn_id != id);
         self.deferred.push(write);
+    }
+
+    /// Roll back a REG2 send that did not leave its socket (hard send error or
+    /// missing I/O entry). Revokes the REG3 grant only when that attempt newly
+    /// armed it, preserving any pre-existing outstanding same-ID request.
+    pub fn cancel_unsent_join(&mut self, conn_id: u64, newly_armed: bool) {
+        if newly_armed {
+            self.revoke_reg3_grant(conn_id);
+            self.maybe_clear_reg3_wait();
+        }
     }
 
     /// Build a REG1 packet for `conn_id` and advance into the "awaiting REG2"
@@ -248,20 +293,30 @@ impl SrtlaRegistrationManager {
     /// must be able to complete a fresh handshake. Only the broadcast in
     /// [`Self::reg_driver_pending_sends`] skips established links.
     pub fn build_reg2(&mut self, conn_id: u64) -> [u8; SRTLA_TYPE_REG2_LEN] {
-        self.note_reg2_attempt(conn_id);
-        self.current_group_reg2()
+        self.build_reg2_tracked(conn_id).0
     }
 
-    /// Arm the existing grant for a REG2 send that was attempted, even on a
-    /// hard send error. A socket still waiting for readiness has not attempted it.
+    /// Build a REG2 packet for the current group and report whether this call
+    /// newly armed `conn_id`'s REG3 grant rather than preserving an existing
+    /// same-ID grant.
+    pub fn build_reg2_tracked(&mut self, conn_id: u64) -> ([u8; SRTLA_TYPE_REG2_LEN], bool) {
+        let newly_armed = self.note_reg2_attempt_tracked(conn_id);
+        (self.current_group_reg2(), newly_armed)
+    }
+
+    /// Arm the existing grant for a REG2 send that actually left its socket.
     pub fn note_reg2_attempt(&mut self, conn_id: u64) {
+        let _ = self.note_reg2_attempt_tracked(conn_id);
+    }
+
+    fn note_reg2_attempt_tracked(&mut self, conn_id: u64) -> bool {
         self.deferred.retain(|write| write.conn_id != conn_id);
         debug!("queueing REG2 for uplink {:x}", conn_id);
         info!(
             "REG2 → uplink {:x} ({} bytes)",
             conn_id, SRTLA_TYPE_REG2_LEN
         );
-        self.arm_reg3_grant(conn_id);
+        self.arm_reg3_grant(conn_id)
     }
 
     /// Build a join request without mutating the live registration grants.
@@ -389,10 +444,13 @@ impl SrtlaRegistrationManager {
                     );
                     continue;
                 }
-                self.arm_reg3_grant(conn.conn_id);
+                if self.arm_reg3_grant(conn.conn_id) {
+                    sends.broadcast_newly_armed.push(conn.conn_id);
+                }
             }
             sends.broadcast_reg2 = Some(pkt);
             self.broadcast_reg2_pending = false;
+            self.maybe_clear_reg3_wait();
         }
 
         sends
@@ -404,13 +462,21 @@ impl SrtlaRegistrationManager {
             return;
         }
 
-        if self.active_connections == 0 && self.pending_reg2_conn.is_none() {
+        let awaiting_broadcast_reg3 = self.reg3_wait_until_ms != 0
+            && now_ms < self.reg3_wait_until_ms
+            && (!self.awaiting_reg3.is_empty() || self.has_deferred_join());
+        if self.active_connections == 0
+            && !self.group_registration_in_progress()
+            && !awaiting_broadcast_reg3
+        {
+            self.reg3_wait_until_ms = 0;
             debug!("REG_NGP from uplink {:x} accepted as REG1 target", conn_id);
             self.reg1_target_conn = Some(conn_id);
             self.reg1_next_send_at_ms = now_ms;
         } else {
             debug!(
-                "REG_NGP from uplink {:x} ignored (active connections present or pending)",
+                "REG_NGP from uplink {:x} ignored (active connections present or registration in \
+                 flight)",
                 conn_id
             );
         }
@@ -436,13 +502,22 @@ impl SrtlaRegistrationManager {
                 return;
             }
             // server returns full id starting at byte 2
-            self.srtla_id.copy_from_slice(&buf[2..2 + SRTLA_ID_LEN]);
+            let id = &buf[2..2 + SRTLA_ID_LEN];
+            if self.srtla_id[..] != *id {
+                // Group replacement: prior-group grants and deferred writes
+                // cannot authorize a reply for this new id. Reissuing the same
+                // full id preserves outstanding same-ID requests.
+                self.awaiting_reg3.clear();
+                self.deferred.clear();
+            }
+            self.srtla_id.copy_from_slice(id);
             debug!(
                 "REG2 from uplink {:x} accepted; broadcasting to peers",
                 conn_id
             );
             self.pending_reg2_conn = None;
             self.pending_timeout_at_ms = now_ms + REG3_TIMEOUT * 1000;
+            self.reg3_wait_until_ms = now_ms + REG3_TIMEOUT * 1000;
             self.broadcast_reg2_pending = true;
             // stop sending REG1 until next REG_NGP
             self.reg1_target_conn = None;
@@ -474,6 +549,15 @@ impl SrtlaRegistrationManager {
         }
         self.revoke_reg3_grant(conn_id);
         self.has_connected = true;
+        // Confirming the group ends any competing group-start window so a late
+        // REG2 cannot overwrite the live group id.
+        self.reg3_wait_until_ms = 0;
+        self.pending_reg2_conn = None;
+        self.pending_timeout_at_ms = 0;
+        self.broadcast_reg2_pending = false;
+        self.reg1_target_conn = None;
+        self.deferred
+            .retain(|write| !matches!(write.request, DeferredRequest::Start));
         true
     }
 
@@ -518,6 +602,7 @@ impl SrtlaRegistrationManager {
         }
         // An awaiting-REG3 REG_ERR revokes only its own grant.
         self.revoke_reg3_grant(conn_id);
+        self.maybe_clear_reg3_wait();
 
         warn!("registration failed for connection {:x}", conn_id);
         true
@@ -548,7 +633,7 @@ impl SrtlaRegistrationManager {
         now: u64,
     ) -> Option<[u8; SRTLA_TYPE_REG1_LEN]> {
         if self.active_connections == 0
-            && self.pending_reg2_conn.is_none()
+            && !self.group_registration_in_progress()
             && self.reg1_target_conn == Some(conn_id)
             && now >= self.reg1_next_send_at_ms
         {
@@ -649,6 +734,7 @@ impl SrtlaRegistrationManager {
         self.awaiting_reg3.retain(|id| !removed.contains(id));
         self.connected_snapshot.retain(|id| !removed.contains(id));
         self.probe_results.retain(|r| !removed.contains(&r.conn_id));
+        self.maybe_clear_reg3_wait();
     }
 }
 
@@ -752,5 +838,209 @@ mod tests {
         assert_eq!(reg.pending_timeout_at_ms, 0);
         assert!(!reg.awaiting_reg3.contains(&7));
         assert!(reg.awaiting_reg3.contains(&8));
+    }
+
+    fn reg2_with_tail(reg: &SrtlaRegistrationManager, tail: u8) -> [u8; SRTLA_TYPE_REG2_LEN] {
+        let mut id = *reg.srtla_id();
+        id[SRTLA_ID_LEN / 2..].fill(tail);
+        RegPacket::reg2(&id)
+    }
+
+    fn dummy_conn(conn_id: u64) -> SrtlaConnection {
+        let mut conn = SrtlaConnection::new_registering(
+            conn_id,
+            format!("link-{conn_id}"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            1_000,
+        );
+        conn.connected = false;
+        conn
+    }
+
+    #[test]
+    fn group_replacement_clears_old_grants_and_deferred_writes() {
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let mut reg = SrtlaRegistrationManager::new();
+        let conns = [dummy_conn(7), dummy_conn(8)];
+
+        // Both uplinks send REG2 for group A, and link 8 also has a deferred write.
+        let _ = reg.build_reg1_for(7, 1_000);
+        let group_a = reg2_with_tail(&reg, 0xaa);
+        reg.process_registration_packet(7, &group_a, 1_100);
+        let _ = reg.reg_driver_pending_sends(&conns, 1_200);
+        assert!(reg.is_awaiting_reg3(7));
+        assert!(reg.is_awaiting_reg3(8));
+        reg.defer_write(DeferredWrite {
+            conn_id: 8,
+            generation: 1,
+            request: DeferredRequest::Join { newly_armed: false },
+            watch_writable: true,
+        });
+        assert_eq!(reg.deferred_writes().len(), 1);
+
+        // Link 7 negotiates a new group B (group replacement).
+        let _ = reg.build_reg1_for(7, 9_000);
+        let group_b = reg2_with_tail(&reg, 0xbb);
+        reg.process_registration_packet(7, &group_b, 9_100);
+
+        // Prior-group grants and deferred writes are gone even before B broadcasts.
+        assert!(!reg.is_awaiting_reg3(7));
+        assert!(!reg.is_awaiting_reg3(8));
+        assert!(reg.deferred_writes().is_empty());
+        assert!(
+            reg.process_registration_packet(8, &reg3, 9_150).is_none(),
+            "delayed REG3 from old group A must be rejected before B broadcasts"
+        );
+        assert_eq!(reg.out_of_phase_reg3(), 1);
+
+        // Broadcast B newly arms both disconnected uplinks.
+        let sends = reg.reg_driver_pending_sends(&conns, 9_200);
+        assert!(sends.broadcast_reg2.is_some());
+        assert_eq!(sends.broadcast_newly_armed.as_slice(), &[7, 8]);
+
+        // Link 8's broadcast send is cancelled (hard error or WouldBlock):
+        // its newly-armed grant is revoked while link 7 stays independent.
+        reg.cancel_unsent_join(8, true);
+        assert!(!reg.is_awaiting_reg3(8));
+        assert!(reg.is_awaiting_reg3(7));
+        assert!(
+            reg.process_registration_packet(8, &reg3, 9_250).is_none(),
+            "cancelled link 8 must still reject delayed REG3 from A"
+        );
+        assert!(
+            matches!(
+                reg.process_registration_packet(7, &reg3, 9_300),
+                Some(RegistrationEvent::Reg3)
+            ),
+            "independent link 7 must accept REG3 for B"
+        );
+    }
+
+    #[test]
+    fn same_id_reissue_preserves_existing_grants_across_cancelled_broadcast() {
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let mut reg = SrtlaRegistrationManager::new();
+        let conns = [dummy_conn(7), dummy_conn(8)];
+
+        // Establish group A and leave link 8 holding an outstanding REG2(A) grant.
+        let _ = reg.build_reg1_for(7, 1_000);
+        let group_a = reg2_with_tail(&reg, 0xaa);
+        reg.process_registration_packet(7, &group_a, 1_100);
+        let _ = reg.reg_driver_pending_sends(&conns, 1_200);
+        assert!(reg.process_registration_packet(7, &reg3, 1_300).is_some());
+        assert!(reg.is_awaiting_reg3(8));
+
+        // Link 7 re-negotiates REG1 -> receiver reissues the EXACT SAME group id A.
+        let _ = reg.build_reg1_for(7, 9_000);
+        reg.process_registration_packet(7, &group_a, 9_100);
+        assert!(
+            reg.is_awaiting_reg3(8),
+            "same-ID reissue must preserve link 8's existing grant"
+        );
+
+        let sends = reg.reg_driver_pending_sends(&conns, 9_200);
+        assert_eq!(
+            sends.broadcast_newly_armed.as_slice(),
+            &[7],
+            "only link 7 was newly armed; link 8 already held a same-ID grant"
+        );
+
+        // Deferring or cancelling link 8's redundant broadcast keeps its prior grant.
+        reg.defer_write(DeferredWrite {
+            conn_id: 8,
+            generation: 1,
+            request: DeferredRequest::Join { newly_armed: false },
+            watch_writable: true,
+        });
+        assert!(reg.is_awaiting_reg3(8));
+        reg.cancel_unsent_join(8, false);
+        assert!(reg.is_awaiting_reg3(8));
+        assert!(
+            matches!(
+                reg.process_registration_packet(8, &reg3, 9_250),
+                Some(RegistrationEvent::Reg3)
+            ),
+            "link 8's preserved same-ID grant must accept its REG3"
+        );
+    }
+
+    #[test]
+    fn late_reg_ngp_during_fresh_broadcast_does_not_preempt_valid_reg3() {
+        let ngp = SRTLA_TYPE_REG_NGP.to_be_bytes();
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let reg_err = SRTLA_TYPE_REG_ERR.to_be_bytes();
+        let mut reg = SrtlaRegistrationManager::new();
+        let conns = [dummy_conn(7), dummy_conn(8)];
+
+        // Link 7 negotiates group B.
+        let _ = reg.build_reg1_for(7, 1_000);
+        let group_b = reg2_with_tail(&reg, 0xbb);
+        reg.process_registration_packet(7, &group_b, 1_100);
+
+        // Late REG_NGP from link 8 while broadcast is still queued must be ignored.
+        reg.process_registration_packet(8, &ngp, 1_110);
+        assert_eq!(reg.reg1_target_conn(), None);
+        assert!(reg.reg1_if_ngp_immediate(8, 1_110).is_none());
+
+        // Broadcast REG2(B) runs on both links.
+        let _ = reg.reg_driver_pending_sends(&conns, 1_200);
+        assert!(reg.is_awaiting_reg3(7));
+        assert!(reg.is_awaiting_reg3(8));
+
+        // Late REG_NGP right after broadcast (inside REG3_TIMEOUT) must NOT start
+        // a competing REG1 that could overwrite group B or reject link 7's REG3.
+        reg.process_registration_packet(8, &ngp, 1_250);
+        assert_eq!(reg.reg1_target_conn(), None);
+        assert!(reg.reg1_if_ngp_immediate(8, 1_250).is_none());
+
+        // Link 7's valid REG3(B) succeeds immediately and clears the wait window.
+        assert!(matches!(
+            reg.process_registration_packet(7, &reg3, 1_260),
+            Some(RegistrationEvent::Reg3)
+        ));
+
+        // If every awaiting uplink gets REG_ERR during a fresh broadcast, the
+        // guard clears right away so a genuine REG_NGP can recover immediately.
+        let _ = reg.build_reg1_for(7, 10_000);
+        let group_c = reg2_with_tail(&reg, 0xcc);
+        reg.process_registration_packet(7, &group_c, 10_100);
+        let _ = reg.reg_driver_pending_sends(&conns, 10_200);
+        assert!(
+            reg.process_registration_packet(7, &reg_err, 10_210)
+                .is_some()
+        );
+        assert!(
+            reg.process_registration_packet(8, &reg_err, 10_210)
+                .is_some()
+        );
+        reg.process_registration_packet(8, &ngp, 10_220);
+        assert_eq!(reg.reg1_target_conn(), Some(8));
+        assert!(reg.reg1_if_ngp_immediate(8, 10_220).is_some());
+    }
+
+    #[test]
+    fn reg3_confirmation_clears_competing_reg1_state() {
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let mut reg = SrtlaRegistrationManager::new();
+        let group_b = reg2_with_tail(&reg, 0xbb);
+        let _ = reg.build_reg1_for(7, 1_000);
+        reg.process_registration_packet(7, &group_b, 1_100);
+        let conns = [dummy_conn(7), dummy_conn(8)];
+        let _ = reg.reg_driver_pending_sends(&conns, 1_200);
+        let expected_id = *reg.srtla_id();
+
+        // Simulate a stale pending REG1 slot left on link 8 before link 7's REG3 arrives.
+        reg.set_pending_reg2_conn(Some(8));
+        assert!(matches!(
+            reg.process_registration_packet(7, &reg3, 1_250),
+            Some(RegistrationEvent::Reg3)
+        ));
+        assert_eq!(reg.pending_reg2_conn(), None);
+
+        // A late REG2 for a third group C on link 8 must now be ignored.
+        let group_c = reg2_with_tail(&reg, 0xcc);
+        reg.process_registration_packet(8, &group_c, 1_260);
+        assert_eq!(*reg.srtla_id(), expected_id);
+        assert!(!reg.broadcast_reg2_pending());
     }
 }

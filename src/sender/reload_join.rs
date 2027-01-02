@@ -111,11 +111,15 @@ pub(super) async fn finish(
             let Poll::Ready(result) = attempt.send.as_mut().poll(cx) else {
                 return true;
             };
-            // The owner cannot process a reply between the send and its grant.
-            reg.note_reg2_attempt(attempt.id);
-            attempted = true;
-            if let Err(error) = result {
-                warn!(conn_id = attempt.id, %error, "Failed to send REG2 to added uplink");
+            match result {
+                Ok(_) => {
+                    // The owner cannot process a reply between the send and its grant.
+                    reg.note_reg2_attempt(attempt.id);
+                    attempted = true;
+                }
+                Err(error) => {
+                    warn!(conn_id = attempt.id, %error, "Failed to send REG2 to added uplink");
+                }
             }
             false
         });
@@ -208,5 +212,34 @@ mod tests {
                 "{invalidation:?}: only a sent REG2 may arm REG3",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_join_send_does_not_arm_a_reg3_grant() {
+        let incumbent = create_test_connection().await;
+        let id = incumbent.conn_id.wrapping_add(1);
+        let addition = SrtlaConnection::new_registering(
+            id,
+            "failing addition".into(),
+            incumbent.local_ip,
+            now_ms(),
+        );
+        let connections = [incumbent, addition];
+        let io = create_test_conn_io_map(&connections);
+        let mut reg = SrtlaRegistrationManager::new();
+        let mut join = ReloadJoin::start(&[id], (&connections, &io), (1, 1, &reg));
+        join.as_mut().unwrap().attempts[0].send =
+            Box::pin(async { Err(io::Error::from(io::ErrorKind::PermissionDenied)) });
+
+        finish(&mut join, (&connections, &io), (1, 1, &mut reg)).await;
+
+        assert!(
+            !reg.is_awaiting_reg3(id),
+            "a REG2 send that failed with a hard error must not arm REG3"
+        );
+        assert!(
+            reg.process_registration_packet(id, &SRTLA_TYPE_REG3.to_be_bytes(), now_ms())
+                .is_none()
+        );
     }
 }

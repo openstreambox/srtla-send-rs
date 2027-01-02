@@ -418,6 +418,53 @@ impl Fixture {
         }
     }
 
+    /// Listen on the IPv4 receiver for the full budget and fail if `forbidden` matches.
+    pub(super) fn expect_none_for(
+        &self,
+        budget: Duration,
+        forbidden: impl Fn(&[u8], SocketAddr) -> bool,
+    ) {
+        let deadline = Instant::now() + budget;
+        let mut buf = [0; 2048];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.receiver.set_read_timeout(Some(left)).unwrap();
+            let (n, from) = match self.receiver.recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => panic!("listening for unexpected datagrams: {error}"),
+            };
+            let packet = &buf[..n];
+            assert!(!forbidden(packet, from), "unexpected datagram from {from}");
+            if is_data(packet) {
+                self.stray_data.set(self.stray_data.get() + 1);
+            }
+            self.echo_keepalive(packet, from);
+        }
+    }
+
+    pub(super) fn reply_reg2_with_tail(
+        &self,
+        (mut packet, peer): (Vec<u8>, SocketAddr),
+        tail: u8,
+    ) -> Vec<u8> {
+        assert_eq!(packet.len(), 2 + SRTLA_ID_LEN);
+        packet[..2].copy_from_slice(&SRTLA_TYPE_REG2.to_be_bytes());
+        packet[2 + SRTLA_ID_LEN / 2..].fill(tail);
+        self.receiver.send_to(&packet, peer).unwrap();
+        packet
+    }
+
     fn echo_keepalive(&self, packet: &[u8], from: SocketAddr) {
         if self.peer.get().is_none_or(|peer| from == peer)
             && packet.starts_with(&SRTLA_TYPE_KEEPALIVE.to_be_bytes())
