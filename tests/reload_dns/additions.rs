@@ -1,6 +1,6 @@
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3};
 
@@ -385,5 +385,123 @@ fn late_reg_ngp_right_after_broadcast_does_not_reject_siblings_valid_reg3() {
     f.keepalive_peer(b_peers[&ip1]);
     f.wait_stats(|s| s["active_links"] == 1);
     f.data(1301, b_peers[&ip1]);
+    f.shutdown();
+}
+
+/// A registered group whose only link has just lost its adapter.
+fn dead_registered_group() -> (Fixture, Vec<u8>) {
+    let f = Fixture::start(true, IPV4, Some("radio"));
+    let (old, group) = f.register_group();
+    f.data(1201, old);
+    f.unplug_ipv4_loopback();
+    f.send_data(1202);
+    f.wait_log("egress fault interface_gone");
+    f.wait_stats(|s| s["active_links"] == 0);
+    (f, group)
+}
+
+fn readdress(f: &Fixture, ip: Ipv4Addr, generation: u64) -> (Vec<u8>, SocketAddr, Duration) {
+    f.write_map(&format!("{ip}\n"), generation, &["radio"]);
+    let listed = Instant::now();
+    f.hup();
+    let (first, from) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        peer.ip() == IpAddr::V4(ip) && packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    (first, from, listed.elapsed())
+}
+
+#[test]
+fn addition_to_a_dead_registered_group_joins_without_the_startup_grace() {
+    let (mut f, group) = dead_registered_group();
+    let (first, new, waited) = readdress(&f, Ipv4Addr::new(127, 0, 0, 2), 2);
+    assert_eq!(first, group, "first REG2 must rejoin the registered group");
+    let before_first_request = first_join_preceding_log(&f);
+    assert!(
+        !before_first_request.contains("initial registration timed out; retrying"),
+        "first REG2 on the added socket came from housekeeping retry, not the applied reload"
+    );
+    assert!(before_first_request.contains("added to a registered group with no answering link"));
+    eprintln!("wire REG2 from {new} {waited:?} after the listing SIGHUP");
+
+    f.confirm(new);
+    f.keepalive_peer(new);
+    let joined = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(joined["links"][0]["link_id"], "radio");
+    assert_eq!(joined["links"][0]["connected"], true);
+    f.data(1203, new);
+    assert_eq!(
+        f.log()
+            .split_once("connection changes applied successfully")
+            .unwrap()
+            .1
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        1,
+        "one REG2 for one addition"
+    );
+    f.shutdown();
+}
+
+#[test]
+fn add_remove_churn_on_a_dead_group_sends_one_reg2_per_addition() {
+    let (mut f, group) = dead_registered_group();
+    let (a, b) = (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3));
+    let moves = [a, b, a, b, a];
+    for (generation, ip) in (2..).zip(moves) {
+        let (first, from, waited) = readdress(&f, ip, generation);
+        assert_eq!(first, group);
+        eprintln!("generation {generation}: REG2 from {from} after {waited:?}");
+    }
+    f.expect_none_for(Duration::from_millis(1500), |packet, _| {
+        packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    let log = f.log();
+    let after_first_apply = log
+        .split_once("connection changes applied successfully")
+        .unwrap()
+        .1;
+    assert_eq!(
+        after_first_apply
+            .matches("queueing REG2 for uplink ")
+            .count(),
+        moves.len(),
+        "one REG2 per addition"
+    );
+    assert!(!after_first_apply.contains("initial registration timed out; retrying"));
+    f.shutdown();
+}
+
+#[test]
+fn a_pending_dead_group_join_does_not_hold_a_ready_sibling() {
+    let (mut f, group) = dead_registered_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_map("::1\n127.0.0.2\n", 2, &["pending", "ready"]);
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    eventually("IPv6 REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made IPv6 REG2 pending")
+            .then_some(())
+    });
+    let ready = Ipv4Addr::new(127, 0, 0, 2);
+    let (first, from) = f.recv_from(Duration::from_secs(2), |packet, peer| {
+        peer.ip() == IpAddr::V4(ready) && packet.starts_with(&SRTLA_TYPE_REG2.to_be_bytes())
+    });
+    assert_eq!(
+        first, group,
+        "ready sibling must rejoin the registered group"
+    );
+    assert!(f.path("pending-v6-reg2").exists());
+    assert_eq!(
+        f.log()
+            .matches("added to a registered group with no answering link")
+            .count(),
+        2
+    );
+    f.confirm(from);
+    f.keepalive_peer(from);
+    let joined = f.wait_stats(|s| s["active_links"] == 1);
+    assert_eq!(joined["links"][1]["link_id"], "ready");
     f.shutdown();
 }

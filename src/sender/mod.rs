@@ -513,11 +513,18 @@ pub async fn run_sender_with_receiver(
                 housekeeping::start_probes(&mut connections, &conn_io, &mut reg, now).await;
             }
             // Only new sockets join. A staged handoff winner is already registered.
-            reload_join = reload_join::ReloadJoin::start(
-                &added,
-                (&connections, &conn_io),
-                (link_source.adopted_order(), rehome.rehome_count(), &reg),
-            );
+            // When no link in an admitted group answers, each addition still sends
+            // one immediate REG2 instead of waiting out its startup grace.
+            let authority = (link_source.adopted_order(), rehome.rehome_count(), &reg);
+            reload_join =
+                reload_join::ReloadJoin::start(&added, (&connections, &conn_io), authority)
+                    .or_else(|| {
+                        reload_join::ReloadJoin::start_dead_group(
+                            &added,
+                            (&connections, &conn_io),
+                            authority,
+                        )
+                    });
         }};
     }
 
