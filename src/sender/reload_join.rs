@@ -154,6 +154,7 @@ pub(super) async fn finish(
                 entry.socket.generation() == attempt.generation
                     && !entry.egress.is_removed()
                     && !entry.egress.needs_rebind()
+                    && !entry.source_lost
             }) || !connections.iter().any(|conn| {
                 conn.conn_id == attempt.id && !conn.connected && !conn.is_timed_out(now)
             }) {
@@ -208,11 +209,11 @@ fn dead_group_additions(
         .iter()
         .copied()
         .filter(|&id| {
-            io.get(&id)
-                .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
-                && connections
-                    .iter()
-                    .any(|conn| conn.conn_id == id && !conn.connected)
+            io.get(&id).is_some_and(|entry| {
+                !entry.egress.is_removed() && !entry.egress.needs_rebind() && !entry.source_lost
+            }) && connections
+                .iter()
+                .any(|conn| conn.conn_id == id && !conn.connected)
         })
         .collect()
 }

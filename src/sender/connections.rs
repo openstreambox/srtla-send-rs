@@ -210,6 +210,19 @@ impl ReloadPlan {
         })
     }
 
+    /// The host no longer has the source address of any link this plan drops, so
+    /// none of them can carry the stream again.
+    #[cfg(unix)]
+    pub(super) fn drops_only_lost_sources(&self, connections: &[SrtlaConnection]) -> bool {
+        connections
+            .iter()
+            .filter(|conn| !self.keeps(conn.conn_id))
+            .all(|conn| {
+                std::net::UdpSocket::bind((conn.local_ip, 0))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+            })
+    }
+
     #[cfg(unix)]
     pub(super) fn keeps(&self, conn_id: u64) -> bool {
         self.claimed.contains(&Some(conn_id))
@@ -641,6 +654,7 @@ fn connect_uplink(
         spec: spec.clone(),
         egress,
         route_health,
+        source_lost: false,
     };
     Ok((conn, io))
 }
@@ -784,6 +798,7 @@ pub(super) fn rebuild_uplink_socket(
         io.remote,
     )?;
     io.egress = replacement;
+    io.source_lost = false;
 
     conn.reset_for_reconnect(now);
     // A reconnected link comes back with an empty packet log, so the tracker
@@ -856,8 +871,19 @@ pub(super) fn pinned_remotes(
 /// the conservative reading: a GeoDNS or round-robin zone that still lists one
 /// of our addresses has not moved the receiver, it has merely reordered its
 /// answer, and re-homing on that would thrash the bond for nothing.
+///
+/// A family the answer covers also counts on its own. An A record that stays says
+/// nothing about the IPv6 uplinks of a dead bond, whose NAT64 prefix may be new.
 pub(super) fn receiver_moved(current: &[SocketAddr], fresh: &[SocketAddr]) -> bool {
-    !current.is_empty() && current.iter().all(|c| dns_drift_detected(*c, fresh))
+    let gone = |family: fn(&SocketAddr) -> bool| {
+        fresh.iter().any(family)
+            && current.iter().any(family)
+            && current
+                .iter()
+                .filter(|c| family(c))
+                .all(|c| dns_drift_detected(*c, fresh))
+    };
+    gone(|_| true) || gone(SocketAddr::is_ipv4) || gone(SocketAddr::is_ipv6)
 }
 
 /// Detect-only check that the receiver's hostname still resolves to the address
@@ -981,6 +1007,30 @@ mod tests {
         assert!(crate::net::select_remote_for_source(&[v4a], v6.ip()).is_err());
         assert!(crate::net::select_remote_for_source(&[v6], v4a.ip()).is_err());
         assert!(crate::net::select_remote_for_source(&[], v4a.ip()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_protects_a_dropped_link_while_its_source_address_exists() {
+        let (mut connections, conn_io) = pinned_bond().await;
+        let wanted = specs_from_ips(&["127.0.0.99".parse().unwrap()], &[]);
+        let plan = ReloadPlan::inspect(&connections, &conn_io, &wanted);
+
+        // 192.0.2.0/24 and 2001:db8::/32 are for documentation: no host has them.
+        for (sources, all_lost) in [
+            (["127.0.0.1", "127.0.0.2"], false),
+            (["192.0.2.77", "127.0.0.2"], false),
+            (["192.0.2.77", "2001:db8::77"], true),
+        ] {
+            for (conn, source) in connections.iter_mut().zip(sources) {
+                conn.local_ip = source.parse().unwrap();
+            }
+            assert_eq!(
+                plan.drops_only_lost_sources(&connections),
+                all_lost,
+                "{sources:?}"
+            );
+        }
     }
 
     const RELOAD_HOST: &str = "rec.example.com";
@@ -1622,6 +1672,7 @@ mod tests {
                 spec,
                 egress,
                 route_health: RouteHealth::Unknown,
+                source_lost: false,
             };
             let mut conn = SrtlaConnection::new_registering(1, "lo".into(), ip, 0);
             let mut sequences = SequenceTracker::new();

@@ -39,6 +39,9 @@ pub struct ConnIo {
     /// Last observed per-interface default-route invariant. Distinct from ACK
     /// liveness: a link can be ACK-live and route-blackholed at the same time.
     pub route_health: RouteHealth,
+    /// True while a native IPv6 socket's bound source address is absent from the
+    /// host, so sends are paused until the address returns or a reload replaces it.
+    pub source_lost: bool,
 }
 
 impl ConnIo {
@@ -60,6 +63,7 @@ impl ConnIo {
             spec: UplinkSpec::unmapped(ip),
             egress: EgressLifecycle::unmapped(),
             route_health: RouteHealth::Unknown,
+            source_lost: false,
         }
     }
 
@@ -80,6 +84,12 @@ impl ConnIo {
     /// waiting for the socket. `WouldBlock` means no datagram was queued.
     /// `AddrNotAvailable` means the socket still talks to the previous receiver.
     pub fn try_send_control_padded(&self, pkt: &[u8]) -> io::Result<usize> {
+        if self.source_lost {
+            return Err(io::Error::new(
+                ErrorKind::AddrNotAvailable,
+                "the socket's source address is no longer assigned",
+            ));
+        }
         if !self.reaches_receiver() {
             return Err(io::Error::new(
                 ErrorKind::AddrNotAvailable,
@@ -132,7 +142,7 @@ pub(super) fn start_uplink_probes(
             reg.probe_not_sent(conn_id);
             continue;
         };
-        if !io.reaches_receiver() {
+        if !io.reaches_receiver() || io.source_lost {
             reg.exclude_from_probing(conn_id);
         } else if io
             .try_send_control_padded(&pkt)
@@ -147,9 +157,9 @@ pub(super) fn start_uplink_probes(
 pub(super) fn has_live_registration(conn: &SrtlaConnection, io: &ConnIoMap, now: u64) -> bool {
     conn.connected
         && !conn.is_timed_out(now)
-        && io
-            .get(&conn.conn_id)
-            .is_some_and(|entry| !entry.egress.is_removed() && !entry.egress.needs_rebind())
+        && io.get(&conn.conn_id).is_some_and(|entry| {
+            !entry.egress.is_removed() && !entry.egress.needs_rebind() && !entry.source_lost
+        })
 }
 
 pub struct UplinkPacket {

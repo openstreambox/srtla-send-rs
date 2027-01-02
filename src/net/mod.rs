@@ -27,8 +27,8 @@ pub use egress::{
 };
 pub use receiver::{RECEIVER_ENDPOINT_PAIR_VERSION, Receiver};
 pub use route::{
-    RouteHealth, RouteTransition, classify_route_transition, observe_default_route,
-    observe_default_route_for,
+    RouteHealth, RouteTransition, SourceAddressHealth, classify_route_transition,
+    observe_default_route, observe_default_route_for, observe_ipv6_source_address,
 };
 // Host-side binder for platforms that steer egress by network handle (Android).
 // Exported for library consumers; the CLI binary does not construct it. Unix

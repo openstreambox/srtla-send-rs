@@ -109,8 +109,13 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags,
     ssize_t (*next)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) =
         dlsym(RTLD_NEXT, "sendto");
     const char *freeze = getenv("RELOAD_FIXTURE_FREEZE_AFTER_REG2");
+    // A staged socket repeats its REG2, so wait for the incumbent's.
+    struct sockaddr_in source;
+    socklen_t source_size = sizeof(source);
     if (reg2 && freeze && addr->sa_family == AF_INET && access(freeze, F_OK) == 0 &&
-        !atomic_load(&frozen_ns)) {
+        !atomic_load(&frozen_ns) &&
+        getsockname(fd, (struct sockaddr *)&source, &source_size) == 0 &&
+        source.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
             clock_gate = freeze;

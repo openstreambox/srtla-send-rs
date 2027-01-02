@@ -150,8 +150,8 @@
   stays admitted. A plain IP-list replacement does not: it waits for the normal
   registration path.
 - A mapped reload that drops a registered link waits for a staged replacement to
-  register or a kept link to echo a keepalive sent after the request, else it is refused
-  (ADR-003 §6).
+  register or a kept link to echo a keepalive sent after the request, else it is refused,
+  unless every link it drops has lost its source address (ADR-003 §6).
 - **IP-list reload (`SIGHUP`)** keeps surviving uplinks' sockets and registrations (no
   re-handshake) and rebuilds the pool in file order. A reload resolving to zero valid
   source IPs is refused with a specific log and the stream keeps running on the
