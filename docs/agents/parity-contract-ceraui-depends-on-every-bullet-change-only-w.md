@@ -255,7 +255,10 @@
   a REG2 with a different full group ID clears prior-group REG3 grants and
   deferred writes, while reissuing the same ID preserves them. A late REG_NGP
   cannot preempt a queued or freshly-broadcast REG2 while waiting for REG3, and
-  confirming a group with REG3 clears any competing group-start state. A newer
+  confirming a group with REG3 clears any competing group-start state. An
+  addition to an admitted group with no answering link also starts one
+  immediate, independently polled REG2 at apply time; group admission clears on
+  group-ID replacement or re-home until REG3 confirms the new ID. A newer
   valid plain IP list cancels a pending reload join just like an adopted bind-map
   read. Retry the affected member on socket readiness, with the existing
   housekeeping tick as fallback. A successful broadcast recipient does not need

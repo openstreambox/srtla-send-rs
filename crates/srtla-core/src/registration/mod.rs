@@ -98,6 +98,10 @@ pub struct SrtlaRegistrationManager {
     /// while waiting for its first REG3, so a late REG_NGP from a prior group
     /// cannot start a competing REG1 and turn away another uplink's valid REG3.
     reg3_wait_until_ms: u64,
+    /// The receiver has answered REG3 to the current `srtla_id`, so a REG2
+    /// with it joins an existing group. Cleared when a re-home discards the
+    /// receiver-issued half, and when an accepted REG2 replaces the full id.
+    group_admitted: bool,
     out_of_phase: OutOfPhaseCounters,
 }
 
@@ -127,6 +131,7 @@ impl SrtlaRegistrationManager {
             awaiting_reg3: SmallVec::new(),
             connected_snapshot: SmallVec::new(),
             reg3_wait_until_ms: 0,
+            group_admitted: false,
             out_of_phase: OutOfPhaseCounters::default(),
         }
     }
@@ -171,6 +176,7 @@ impl SrtlaRegistrationManager {
         self.awaiting_reg3.clear();
         self.connected_snapshot.clear();
         self.reg3_wait_until_ms = 0;
+        self.group_admitted = false;
         // A fresh probe id: the probe REG2 is deliberately an id the receiver
         // cannot know, and the old one was minted against the old instance.
         self.probing_state = default_probing_state();
@@ -504,11 +510,12 @@ impl SrtlaRegistrationManager {
             // server returns full id starting at byte 2
             let id = &buf[2..2 + SRTLA_ID_LEN];
             if self.srtla_id[..] != *id {
-                // Group replacement: prior-group grants and deferred writes
-                // cannot authorize a reply for this new id. Reissuing the same
-                // full id preserves outstanding same-ID requests.
+                // Group replacement: prior-group grants, deferred writes, and
+                // group admission cannot carry over to this new id. Reissuing
+                // the same full id preserves them.
                 self.awaiting_reg3.clear();
                 self.deferred.clear();
+                self.group_admitted = false;
             }
             self.srtla_id.copy_from_slice(id);
             debug!(
@@ -549,6 +556,7 @@ impl SrtlaRegistrationManager {
         }
         self.revoke_reg3_grant(conn_id);
         self.has_connected = true;
+        self.group_admitted = true;
         // Confirming the group ends any competing group-start window so a late
         // REG2 cannot overwrite the live group id.
         self.reg3_wait_until_ms = 0;
@@ -682,6 +690,12 @@ impl SrtlaRegistrationManager {
                 .deferred
                 .iter()
                 .any(|write| matches!(write.request, DeferredRequest::Start))
+    }
+
+    /// A REG2 with the current id joins a group the receiver has already
+    /// admitted, and no group start owns the registration sends.
+    pub fn group_joinable(&self) -> bool {
+        self.group_admitted && !self.group_registration_in_progress()
     }
 
     pub fn clear_pending_if_timed_out(&mut self, now_ms_value: u64) -> Option<u64> {
@@ -1042,5 +1056,43 @@ mod tests {
         reg.process_registration_packet(8, &group_c, 1_260);
         assert_eq!(*reg.srtla_id(), expected_id);
         assert!(!reg.broadcast_reg2_pending());
+    }
+
+    #[test]
+    fn a_new_group_id_is_not_joinable_before_its_reg3() {
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        let mut reg = SrtlaRegistrationManager::new();
+        let _ = reg.build_reg1_for(7, 1_000);
+        let first = reg2_with_tail(&reg, 0xa5);
+        reg.process_registration_packet(7, &first, 1_100);
+        let _ = reg.reg_driver_pending_sends(&[], 1_200);
+        assert!(!reg.group_joinable(), "no REG3 for the first group yet");
+        reg.arm_reg3_grant(7);
+        assert!(reg.process_registration_packet(7, &reg3, 1_300).is_some());
+        assert!(reg.group_joinable());
+
+        // Every link lost, then a fresh REG1 exchange on the same receiver.
+        let _ = reg.build_reg1_for(7, 9_000);
+        assert!(!reg.group_joinable(), "a group start is in progress");
+        let same = reg2_with_tail(&reg, 0xa5);
+        reg.process_registration_packet(7, &same, 9_100);
+        let _ = reg.reg_driver_pending_sends(&[], 9_200);
+        assert!(reg.group_joinable(), "the receiver kept the same group");
+
+        let _ = reg.build_reg1_for(7, 19_000);
+        let second = reg2_with_tail(&reg, 0x5a);
+        reg.process_registration_packet(7, &second, 19_100);
+        let _ = reg.reg_driver_pending_sends(&[], 19_200);
+        assert!(!reg.group_registration_in_progress());
+        assert!(
+            !reg.group_joinable(),
+            "admission must not carry over to a new id"
+        );
+        reg.arm_reg3_grant(7);
+        assert!(reg.process_registration_packet(7, &reg3, 19_300).is_some());
+        assert!(reg.group_joinable());
+
+        reg.reset_for_rehome();
+        assert!(!reg.group_joinable(), "re-home discards group admission");
     }
 }
