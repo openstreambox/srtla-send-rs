@@ -1,8 +1,8 @@
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use srtla_protocol::SRTLA_TYPE_REG2;
+use srtla_protocol::{SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2, SRTLA_TYPE_REG3};
 
 use super::fixture::{Fixture, IPV4, eventually};
 
@@ -224,5 +224,166 @@ fn pending_mapped_join_does_not_hold_incumbent_data_or_a_ready_sibling() {
     let active = f.wait_stats(|s| s["active_links"] == 3);
     assert_eq!(active["links"][1]["link_id"], "pending");
     assert_eq!(active["links"][2]["link_id"], "ready");
+    f.shutdown();
+}
+
+#[test]
+fn a_newer_plain_list_fences_a_join_that_has_not_sent() {
+    let mut f = Fixture::start(false, IPV4, None);
+    let (old, _group) = f.register_group();
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.write_ips(
+        "127.0.0.1
+::1
+",
+    );
+    f.hup();
+    f.wait_log("fixture DNS enter 2");
+    f.release_dns();
+    eventually("IPv6 REG2 WouldBlock", || {
+        f.log()
+            .contains("fixture made IPv6 REG2 pending")
+            .then_some(())
+    });
+
+    // The next plain list drops the uplink whose join is still waiting to send.
+    f.write_ips(
+        "127.0.0.1
+",
+    );
+    f.hup();
+    f.wait_log("newer IP list read cancels the pending reload join");
+    fs::remove_file(f.path("pending-v6-reg2")).unwrap();
+    f.data(1012, old);
+    f.expect_no_ipv6();
+    f.shutdown();
+}
+
+#[test]
+fn group_replacement_rejects_delayed_old_reg3_when_ipv6_broadcast_is_blocked() {
+    let mut f = Fixture::pair(
+        "127.0.0.1
+",
+        &["init"],
+        "2000",
+    );
+    let (old, group_a) = f.register_group();
+    f.data(1201, old);
+
+    // Silence the initial link until active_links reaches 0.
+    f.keepalive_peer(std::net::SocketAddr::from(([127, 0, 0, 99], 9)));
+    f.wait_stats(|s| s["active_links"] == 0);
+
+    // Replace with ::1 + 127.0.0.2; wait for both to send REG2(A).
+    f.write_map(
+        "::1
+127.0.0.2
+",
+        2,
+        &["v6", "v4"],
+    );
+    f.hup();
+    let v4_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let (v4_pkt, v4_peer) = f.recv_from(Duration::from_secs(10), |packet, peer| {
+        peer.ip() == IpAddr::V4(v4_ip) && packet == group_a.as_slice()
+    });
+    assert_eq!(v4_pkt, group_a);
+    let (v6_pkt, v6_peer) = f.recv_ipv6(|packet, _| packet == group_a.as_slice());
+    assert_eq!(v6_pkt, group_a);
+
+    // Block only ::1's next REG2 (for group B broadcast), then tell v4 group A is gone.
+    fs::write(f.path("pending-v6-reg2"), []).unwrap();
+    f.padded_reply(v4_peer, SRTLA_TYPE_REG_NGP);
+
+    let (reg1, reg1_peer) = f.recv_from(Duration::from_secs(5), |packet, peer| {
+        peer.ip() == IpAddr::V4(v4_ip) && packet.starts_with(&SRTLA_TYPE_REG1.to_be_bytes())
+    });
+    let group_b = f.reply_reg2_with_tail((reg1, reg1_peer), 0xbb);
+
+    // Ready IPv4 sibling must send REG2(B) despite blocked IPv6.
+    let (b_pkt, b_v4_peer) = f.recv_from(Duration::from_secs(4), |packet, peer| {
+        peer.ip() == IpAddr::V4(v4_ip) && packet == group_b.as_slice()
+    });
+    assert_eq!(b_pkt, group_b);
+
+    // Withhold IPv4's REG3(B) and deliver ::1's delayed REG3 for old group A.
+    f.send_ipv6(&SRTLA_TYPE_REG3.to_be_bytes(), v6_peer);
+    f.send_data(1211);
+    f.expect_no_ipv6();
+    let stats = f.stats();
+    assert_eq!(
+        stats["active_links"], 0,
+        "delayed REG3(A) must not activate blocked IPv6 on group B"
+    );
+
+    // Unblock IPv6: it retries REG2(B), and both uplinks then register cleanly on group B.
+    fs::remove_file(f.path("pending-v6-reg2")).unwrap();
+    f.confirm(b_v4_peer);
+    f.keepalive_peer(b_v4_peer);
+    f.register_ipv6(&group_b);
+    let active = f.wait_stats(|s| s["active_links"] == 2);
+    assert_eq!(active["links"][0]["connected"], true);
+    assert_eq!(active["links"][1]["connected"], true);
+    f.shutdown();
+}
+
+#[test]
+fn late_reg_ngp_right_after_broadcast_does_not_reject_siblings_valid_reg3() {
+    let mut f = Fixture::pair(
+        "127.0.0.1
+127.0.0.2
+",
+        &["a", "b"],
+        "2000",
+    );
+    let (reg1, first_peer) = f.reg1();
+    let group_a = f.reply_reg2_with_tail((reg1, first_peer), 0xaa);
+    let mut initial_peers = std::collections::HashMap::new();
+    while initial_peers.len() < 2 {
+        let (_, peer) = f.recv_from(Duration::from_secs(6), |packet, _| {
+            packet == group_a.as_slice()
+        });
+        f.confirm(peer);
+        initial_peers.insert(peer.ip(), peer);
+    }
+    f.wait_stats(|s| s["active_links"] == 2);
+
+    // Silence both links past timeout so both reconnect and send REG2(A).
+    f.keepalive_peer(std::net::SocketAddr::from(([127, 0, 0, 99], 9)));
+    let mut reconnect_peers = std::collections::HashMap::new();
+    while reconnect_peers.len() < 2 {
+        let (_, peer) = f.recv_from(Duration::from_secs(10), |packet, from| {
+            packet == group_a.as_slice() && initial_peers.get(&from.ip()) != Some(&from)
+        });
+        reconnect_peers.insert(peer.ip(), peer);
+    }
+    let ip1 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let ip2 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+    // Link 1 gets REG_NGP -> negotiates group B -> broadcast sends REG2(B) on both.
+    f.padded_reply(reconnect_peers[&ip1], SRTLA_TYPE_REG_NGP);
+    let (reg1_b, reg1_b_peer) = f.recv_from(Duration::from_secs(5), |packet, _| {
+        packet.starts_with(&SRTLA_TYPE_REG1.to_be_bytes())
+    });
+    let group_b = f.reply_reg2_with_tail((reg1_b, reg1_b_peer), 0xbb);
+    let mut b_peers = std::collections::HashMap::new();
+    while b_peers.len() < 2 {
+        let (_, peer) = f.recv_from(Duration::from_secs(4), |packet, _| {
+            packet == group_b.as_slice()
+        });
+        b_peers.insert(peer.ip(), peer);
+    }
+
+    // Immediately deliver link 2's late REG_NGP from old group A: must NOT trigger REG1.
+    f.padded_reply(b_peers[&ip2], SRTLA_TYPE_REG_NGP);
+    f.expect_none_for(Duration::from_millis(200), |packet, _| {
+        packet.starts_with(&SRTLA_TYPE_REG1.to_be_bytes())
+    });
+
+    // Link 1's valid REG3(B) must be accepted immediately and carry DATA.
+    f.confirm(b_peers[&ip1]);
+    f.keepalive_peer(b_peers[&ip1]);
+    f.wait_stats(|s| s["active_links"] == 1);
+    f.data(1301, b_peers[&ip1]);
     f.shutdown();
 }
